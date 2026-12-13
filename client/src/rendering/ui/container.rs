@@ -21,7 +21,7 @@ use std::mem;
 use std::mem::offset_of;
 use std::sync::Arc;
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct SolidColorUniformData {
     color: Vec4,
@@ -36,7 +36,7 @@ pub struct ContainerBackground {
 }
 
 impl ContainerBackground {
-    pub fn new_raw<U: Copy>(
+    pub fn new_raw<U: bytemuck::Pod>(
         mat_pipe_res_name: &'static str,
         data: U,
         mesh: Option<Arc<RawVertexMesh>>,

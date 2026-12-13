@@ -127,25 +127,43 @@ impl GBufferStage {
                             index: 5,
                             layout: ImageLayout::DEPTH_STENCIL_READ,
                         }),
-                    // Transparent pass
+                    // Transparent pass (writes tail-blended albedo to gAlbedo)
                     Subpass::new()
                         .with_color(vec![AttachmentRef {
-                            index: 0,
+                            index: Self::ALBEDO_ATTACHMENT_ID,
                             layout: ImageLayout::COLOR_ATTACHMENT,
                         }])
                         .with_depth(AttachmentRef {
-                            index: 5,
+                            index: Self::DEPTH_ATTACHMENT_ID,
                             layout: ImageLayout::DEPTH_STENCIL_READ,
                         }),
                 ],
-                &[SubpassDependency {
-                    src_subpass: 0,
-                    dst_subpass: 1,
-                    src_stage_mask: PipelineStageFlags::PIXEL_SHADER,
-                    dst_stage_mask: PipelineStageFlags::PIXEL_SHADER,
-                    src_access_mask: AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
-                    dst_access_mask: AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
-                }],
+                &[
+                    SubpassDependency {
+                        src_subpass: 0,
+                        dst_subpass: 1,
+                        src_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                            | PipelineStageFlags::PIXEL_SHADER,
+                        dst_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                            | PipelineStageFlags::PIXEL_SHADER,
+                        src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | AccessFlags::MEMORY_READ
+                            | AccessFlags::MEMORY_WRITE,
+                        dst_access_mask: AccessFlags::COLOR_ATTACHMENT_READ
+                            | AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | AccessFlags::MEMORY_READ
+                            | AccessFlags::MEMORY_WRITE,
+                    },
+                    SubpassDependency {
+                        src_subpass: 1,
+                        dst_subpass: Subpass::EXTERNAL,
+                        src_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                            | PipelineStageFlags::PIXEL_SHADER,
+                        dst_stage_mask: PipelineStageFlags::PIXEL_SHADER,
+                        src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE | AccessFlags::SHADER_WRITE,
+                        dst_access_mask: AccessFlags::SHADER_READ,
+                    },
+                ],
             )
             .unwrap();
 
@@ -176,7 +194,15 @@ impl GBufferStage {
                         index: 1,
                         layout: ImageLayout::DEPTH_STENCIL_ATTACHMENT,
                     })],
-                &[],
+                &[SubpassDependency {
+                    src_subpass: 0,
+                    dst_subpass: Subpass::EXTERNAL,
+                    src_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
+                    dst_stage_mask: PipelineStageFlags::PIXEL_SHADER,
+                    src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    dst_access_mask: AccessFlags::SHADER_READ,
+                }],
             )
             .unwrap();
 
@@ -302,9 +328,10 @@ impl GBufferStage {
             let Some(vertex_mesh) = ctx.curr_vertex_meshes.get(renderable_id) else {
                 continue;
             };
-            let renderable = ctx.renderables.get(renderable_id).unwrap();
-
             let Some(mat_pipeline) = mat_pipelines.get(render_config.mat_pipeline as usize) else {
+                continue;
+            };
+            let Some(renderable) = ctx.renderables.get(renderable_id) else {
                 continue;
             };
             let pipeline = mat_pipeline.get_pipeline(self.overlay_pipe).unwrap();
@@ -378,7 +405,8 @@ impl RenderStage for GBufferStage {
                 signature: &params.signatures[&shader_variant::GBUFFER_TRANSPARENT],
                 subpass_index: 1,
                 cull: params.cull,
-                blend_attachments: &[Self::ALBEDO_ATTACHMENT_ID],
+                // Subpass 1 has a single color attachment at subpass index 0 (pointing to gAlbedo).
+                blend_attachments: &[0],
                 depth_test: true,
                 depth_write: false,
                 spec_consts: &[],
@@ -466,9 +494,8 @@ impl RenderStage for GBufferStage {
                 ctx.render_size,
                 Arc::clone(&self.render_pass),
                 Arc::clone(&depth_image),
-                Arc::clone(&overlay_depth_image),
             ),
-            |(render_size, render_pass, depth_image, overlay_depth_image), _| {
+            |(render_size, render_pass, depth_image), _| {
                 render_pass
                     .create_framebuffer(
                         *render_size,
@@ -504,7 +531,6 @@ impl RenderStage for GBufferStage {
                                 ),
                             ),
                             (5, ImageMod::OverrideImage(Arc::clone(depth_image))),
-                            (6, ImageMod::OverrideImage(Arc::clone(overlay_depth_image))),
                         ],
                     )
                     .unwrap()
@@ -611,7 +637,6 @@ impl RenderStage for GBufferStage {
                 ClearValue::ColorU32([0; 4]),
                 ClearValue::ColorU32([0; 4]),
                 ClearValue::Undefined,
-                ClearValue::Depth(0.0),
             ],
             true,
         );

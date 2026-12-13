@@ -133,30 +133,36 @@ impl<T: Copy> HostBuffer<T> {
     }
 
     pub fn read(&self, first_element: u64, elements: &mut [T]) {
-        if first_element + elements.len() as u64 > self.buffer.len {
+        if first_element
+            .checked_add(elements.len() as u64)
+            .map_or(true, |end| end > self.buffer.len)
+        {
             panic!(
-                "VkBuffer: index {} out of range for slice of length {}",
-                first_element + elements.len() as u64,
-                elements.len()
+                "VkBuffer: range {}..+{} out of bounds for buffer of length {}",
+                first_element,
+                elements.len(),
+                self.buffer.len
             );
         }
 
         if mem::size_of::<T>() == self.buffer.elem_size as usize {
             unsafe {
                 ptr::copy_nonoverlapping(
-                    (self.p_data as *const T).offset(first_element as isize),
+                    (self.p_data as *const T).add(first_element as usize),
                     elements.as_mut_ptr(),
                     elements.len(),
                 )
             };
         } else {
+            assert!(mem::size_of::<T>() <= self.buffer.elem_size as usize);
+            let elem_stride = self.buffer.elem_size as usize;
+            let elem_bytes = mem::size_of::<T>();
             for i in 0..elements.len() {
                 unsafe {
                     ptr::copy_nonoverlapping(
-                        (self.p_data as *const u8)
-                            .offset((first_element as isize + i as isize) * self.buffer.elem_size as isize),
-                        (elements.as_mut_ptr()).offset(first_element as isize + i as isize) as *mut u8,
-                        1,
+                        self.p_data.add((first_element as usize + i) * elem_stride),
+                        elements.as_mut_ptr().add(i) as *mut u8,
+                        elem_bytes,
                     );
                 }
             }
@@ -164,11 +170,15 @@ impl<T: Copy> HostBuffer<T> {
     }
 
     pub fn write(&mut self, first_element: u64, elements: &[T]) {
-        if first_element + elements.len() as u64 > self.buffer.len {
+        if first_element
+            .checked_add(elements.len() as u64)
+            .map_or(true, |end| end > self.buffer.len)
+        {
             panic!(
-                "VkBuffer: index {} out of range for slice of length {}",
-                first_element + elements.len() as u64,
-                elements.len()
+                "VkBuffer: range {}..+{} out of bounds for buffer of length {}",
+                first_element,
+                elements.len(),
+                self.buffer.len
             );
         }
 
@@ -176,18 +186,20 @@ impl<T: Copy> HostBuffer<T> {
             unsafe {
                 ptr::copy_nonoverlapping(
                     elements.as_ptr(),
-                    (self.p_data as *mut T).offset(first_element as isize),
+                    (self.p_data as *mut T).add(first_element as usize),
                     elements.len(),
                 )
             };
         } else {
+            assert!(mem::size_of::<T>() <= self.buffer.elem_size as usize);
+            let elem_stride = self.buffer.elem_size as usize;
+            let elem_bytes = mem::size_of::<T>();
             for i in 0..elements.len() {
                 unsafe {
                     ptr::copy_nonoverlapping(
-                        (elements.as_ptr()).offset(first_element as isize + i as isize) as *mut u8,
-                        self.p_data
-                            .offset((first_element as isize + i as isize) * self.buffer.elem_size as isize),
-                        1,
+                        elements.as_ptr().add(i) as *const u8,
+                        self.p_data.add((first_element as usize + i) * elem_stride),
+                        elem_bytes,
                     );
                 }
             }
@@ -213,9 +225,9 @@ impl<T: Copy> BufferHandleImpl for HostBuffer<T> {
     }
 }
 
-unsafe impl<T: Copy> Send for HostBuffer<T> {}
+unsafe impl<T: Copy + Send> Send for HostBuffer<T> {}
 
-unsafe impl<T: Copy> Sync for HostBuffer<T> {}
+unsafe impl<T: Copy + Sync> Sync for HostBuffer<T> {}
 
 pub struct DeviceBuffer {
     pub(crate) buffer: Arc<Buffer>,

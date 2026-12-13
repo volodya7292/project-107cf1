@@ -23,10 +23,11 @@ use std::mem;
 use std::sync::Arc;
 use vk_wrapper::buffer::BufferHandleImpl;
 use vk_wrapper::image::ImageParams;
+use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::{
     AccessFlags, Attachment, AttachmentRef, BindingRes, BufferUsageFlags, ClearValue, CmdList, Device,
     Format, Framebuffer, ImageLayout, ImageMod, ImageUsageFlags, LoadStore, Pipeline, PipelineStageFlags,
-    QueueType, RenderPass, Subpass, SubpassDependency,
+    QueueType, RenderPass, Sampler, SamplerFilter, SamplerMipmap, Subpass, SubpassDependency,
 };
 
 const TRANSLUCENCY_N_DEPTH_LAYERS: u32 = 4;
@@ -38,6 +39,7 @@ pub struct DepthStage {
     depth_render_pass: Arc<RenderPass>,
 
     depth_pyramid_pipeline: Arc<Pipeline>,
+    depth_pyramid_sampler: Arc<Sampler>,
     cull_pipeline: Arc<Pipeline>,
 
     shadow_map_render_pass: Arc<RenderPass>,
@@ -50,18 +52,20 @@ pub struct DepthStage {
     last_light_view: Mat4,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct CullObject {
     pub sphere: Vec4,
     pub id: u32,
 }
 
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct DepthPyramidConstants {
     out_size: Vec2,
 }
 
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct CullConstants {
     pyramid_size: Vec2,
@@ -102,14 +106,26 @@ impl DepthStage {
                             layout: ImageLayout::DEPTH_STENCIL_READ,
                         }),
                 ],
-                &[SubpassDependency {
-                    src_subpass: 0,
-                    dst_subpass: 1,
-                    src_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
-                    dst_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
-                    src_access_mask: AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
-                    dst_access_mask: AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
-                }],
+                &[
+                    SubpassDependency {
+                        src_subpass: 0,
+                        dst_subpass: 1,
+                        src_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
+                        dst_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
+                        src_access_mask: AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
+                        dst_access_mask: AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
+                    },
+                    SubpassDependency {
+                        src_subpass: 1,
+                        dst_subpass: Subpass::EXTERNAL,
+                        src_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
+                        dst_stage_mask: PipelineStageFlags::COMPUTE,
+                        src_access_mask: AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                            | AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | AccessFlags::INPUT_ATTACHMENT_READ,
+                        dst_access_mask: AccessFlags::SHADER_READ,
+                    },
+                ],
             )
             .unwrap();
 
@@ -141,6 +157,15 @@ impl DepthStage {
             .create_pipeline_signature(&[depth_pyramid_compute], &[])
             .unwrap();
         let depth_pyramid_pipeline = device.create_compute_pipeline(&depth_pyramid_signature).unwrap();
+        let depth_pyramid_sampler = device
+            .create_sampler(
+                SamplerFilter::NEAREST,
+                SamplerFilter::NEAREST,
+                SamplerMipmap::NEAREST,
+                SamplerClamp::CLAMP_TO_EDGE,
+                1.0,
+            )
+            .unwrap();
 
         // Cull pipeline
         // -----------------------------------------------------------------------------------------------------------------
@@ -154,6 +179,7 @@ impl DepthStage {
             device: Arc::clone(device),
             depth_render_pass,
             depth_pyramid_pipeline,
+            depth_pyramid_sampler,
             cull_pipeline,
             shadow_map_render_pass,
             depth_write_pipe: u32::MAX,
@@ -669,13 +695,13 @@ impl RenderStage for DepthStage {
                             if i == 0 {
                                 BindingRes::ImageView(
                                     Arc::clone(depth_image.view()),
-                                    None,
+                                    Some(Arc::clone(&self.depth_pyramid_sampler)),
                                     ImageLayout::SHADER_READ,
                                 )
                             } else {
                                 BindingRes::ImageView(
                                     Arc::clone(&depth_pyramid_views[i - 1]),
-                                    None,
+                                    Some(Arc::clone(&self.depth_pyramid_sampler)),
                                     ImageLayout::GENERAL,
                                 )
                             },
@@ -699,9 +725,20 @@ impl RenderStage for DepthStage {
                     cull_descriptor.create_binding(
                         0,
                         0,
-                        BindingRes::Image(Arc::clone(&depth_pyramid_image), None, ImageLayout::GENERAL),
+                        BindingRes::Image(
+                            Arc::clone(&depth_pyramid_image),
+                            Some(Arc::clone(&self.depth_pyramid_sampler)),
+                            ImageLayout::GENERAL,
+                        ),
                     ),
-                    cull_descriptor.create_binding(1, 0, BindingRes::Buffer(ctx.per_frame_ub.handle())),
+                    cull_descriptor.create_binding(
+                        1,
+                        0,
+                        BindingRes::BufferRange(
+                            ctx.per_frame_ub.handle(),
+                            0..mem::size_of::<FrameInfo>() as u64,
+                        ),
+                    ),
                     cull_descriptor.create_binding(2, 0, BindingRes::Buffer(cull_buffer.handle())),
                     cull_descriptor.create_binding(3, 0, BindingRes::Buffer(visibility_buffer.handle())),
                 ],
@@ -755,22 +792,16 @@ impl RenderStage for DepthStage {
 
         // Build depth pyramid
         // ----------------------------------------------------------------------------------------
-
+        // depth_image layout transition (DEPTH_STENCIL_READ -> SHADER_READ) and synchronization with
+        // COMPUTE are handled by depth_render_pass's external SubpassDependency.
         cl.barrier_image(
-            PipelineStageFlags::ALL_GRAPHICS,
+            PipelineStageFlags::TOP_OF_PIPE,
             PipelineStageFlags::COMPUTE,
-            &[
-                depth_image
-                    .barrier()
-                    .src_access_mask(AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .dst_access_mask(AccessFlags::SHADER_READ)
-                    .layout(ImageLayout::SHADER_READ),
-                depth_pyramid_image
-                    .barrier()
-                    .dst_access_mask(AccessFlags::SHADER_WRITE)
-                    .old_layout(ImageLayout::UNDEFINED)
-                    .new_layout(ImageLayout::GENERAL),
-            ],
+            &[depth_pyramid_image
+                .barrier()
+                .dst_access_mask(AccessFlags::SHADER_WRITE)
+                .old_layout(ImageLayout::UNDEFINED)
+                .new_layout(ImageLayout::GENERAL)],
         );
 
         cl.bind_pipeline(&self.depth_pyramid_pipeline);

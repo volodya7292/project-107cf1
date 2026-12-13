@@ -8,6 +8,8 @@ layout(location = 0) in Input {
     flat uint glyphIndex;
     vec4 color;
     float pxRange;
+    vec3 worldPos;
+    vec3 worldNormal;
 } vs_in;
 
 float median(float r, float g, float b) {

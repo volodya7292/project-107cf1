@@ -21,6 +21,7 @@ lazy_static = { workspace = true }
 dirs = { workspace = true }
 clipboard = { workspace = true }
 by_address = { workspace = true }
+bytemuck = { workspace = true }
 
 [build-dependencies]
 common = { path = "../common" }

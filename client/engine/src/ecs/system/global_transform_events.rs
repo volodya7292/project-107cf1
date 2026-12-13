@@ -29,8 +29,7 @@ impl SystemHandler for HierarchyCacheEvents {
             };
 
             let matrix = h_cache.transform_matrix_f32();
-            let matrix_bytes =
-                unsafe { slice::from_raw_parts(matrix.as_ptr() as *const u8, mem::size_of::<Mat4>()) };
+            let matrix_bytes = bytemuck::bytes_of(&matrix);
 
             uniform_data.0[MODEL_MATRIX_OFFSET..(MODEL_MATRIX_OFFSET + MODEL_MATRIX_SIZE)]
                 .copy_from_slice(matrix_bytes);

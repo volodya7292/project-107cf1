@@ -18,7 +18,7 @@ mod fancy {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub background_color: Vec4,
@@ -61,7 +61,7 @@ mod game_effects {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub filter: Vec4,
@@ -107,7 +107,7 @@ mod health_indicators {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub health_factor: f32,
@@ -151,7 +151,7 @@ mod hud_popup {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub background_color: Vec4,
@@ -194,7 +194,7 @@ mod item_slot {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub background_color: Vec4,
@@ -236,7 +236,7 @@ mod material_item {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         // pub background_color: Vec4,
@@ -278,7 +278,7 @@ mod model_3d {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Default, Copy, Clone)]
+    #[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub material_id: u32,
@@ -323,7 +323,7 @@ mod frametime_graph {
 
     pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
 
-    #[derive(Copy, Clone)]
+    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     #[repr(C)]
     pub struct UniformData {
         pub p50_ms: f32,

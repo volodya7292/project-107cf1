@@ -2,12 +2,43 @@ use crate::Instance;
 use crate::utils;
 use ash::vk;
 use common::log::{error, info, warn};
+use common::parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(crate) const VK_API_VERSION: u32 = vk::API_VERSION_1_2;
+
+static VALIDATION_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
+static VALIDATION_ABORT_ON_ERROR: AtomicBool = AtomicBool::new(true);
+static VALIDATION_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InstanceConfig {
+    pub enable_validation: bool,
+    pub enable_sync_validation: bool,
+    pub enable_best_practices: bool,
+    pub enable_headless_surface: bool,
+}
+
+pub fn validation_error_count() -> usize {
+    VALIDATION_ERROR_COUNT.load(Ordering::SeqCst)
+}
+
+pub fn reset_validation_error_count() {
+    VALIDATION_ERROR_COUNT.store(0, Ordering::SeqCst);
+    VALIDATION_ERRORS.lock().clear();
+}
+
+pub fn take_validation_errors() -> Vec<String> {
+    std::mem::take(&mut *VALIDATION_ERRORS.lock())
+}
+
+pub fn set_validation_abort_on_error(abort: bool) {
+    VALIDATION_ABORT_ON_ERROR.store(abort, Ordering::SeqCst);
+}
 
 #[derive(Debug)]
 pub enum InstanceError {
@@ -53,11 +84,18 @@ unsafe extern "system" fn vk_debug_callback(
     p_callback_data: *const vk::DebugUtilsMessengerCallbackDataEXT,
     _p_user_data: *mut c_void,
 ) -> vk::Bool32 {
-    unsafe {
-        let msg = CStr::from_ptr((*p_callback_data).p_message).to_string_lossy();
+    let _ = std::panic::catch_unwind(|| unsafe {
+        if p_callback_data.is_null() {
+            return;
+        }
+        let p_message = (*p_callback_data).p_message;
+        if p_message.is_null() {
+            return;
+        }
+        let msg = CStr::from_ptr(p_message).to_string_lossy();
 
         if !vk_debug_callback_filter(message_type, &msg) {
-            return vk::FALSE;
+            return;
         }
 
         let msg_type = match message_type {
@@ -71,14 +109,24 @@ unsafe extern "system" fn vk_debug_callback(
                 warn!(target: "vulkan", "[{}] {:?}", msg_type, msg)
             }
             vk::DebugUtilsMessageSeverityFlagsEXT::ERROR => {
+                VALIDATION_ERROR_COUNT.fetch_add(1, Ordering::SeqCst);
+                VALIDATION_ERRORS.lock().push(format!("[{}] {}", msg_type, msg));
                 error!(target: "vulkan", "[{}] {:?}", msg_type, msg);
-                panic!("Vulkan validation");
+                if VALIDATION_ABORT_ON_ERROR.load(Ordering::SeqCst)
+                    && std::env::var_os("VK_VALIDATION_CONTINUE").is_none()
+                {
+                    error!(
+                        target: "vulkan",
+                        "Aborting due to Vulkan validation error (set VK_VALIDATION_CONTINUE=1 to continue)."
+                    );
+                    std::process::abort();
+                }
             }
             _ => info!(target: "vulkan", "[{}] {:?}", msg_type, msg),
         }
+    });
 
-        vk::FALSE
-    }
+    vk::FALSE
 }
 
 pub fn enumerate_required_window_extensions(
@@ -154,11 +202,39 @@ impl Entry {
             .collect())
     }
 
+    fn enumerate_layer_extension_names(&self, layer_name: &CStr) -> Result<Vec<String>, vk::Result> {
+        Ok(self
+            .ash_entry
+            .enumerate_instance_extension_properties(Some(layer_name))?
+            .iter()
+            .map(|ext| unsafe { utils::c_ptr_to_string(ext.extension_name.as_ptr()) })
+            .collect())
+    }
+
     pub fn create_instance(
         self: &Arc<Self>,
         app_name: &str,
         window: Option<&dyn HasWindowHandle>,
     ) -> Result<Arc<Instance>, InstanceError> {
+        self.create_instance_with_config(
+            app_name,
+            window,
+            InstanceConfig {
+                enable_validation: cfg!(debug_assertions),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn create_instance_with_config(
+        self: &Arc<Self>,
+        app_name: &str,
+        window: Option<&dyn HasWindowHandle>,
+        config: InstanceConfig,
+    ) -> Result<Arc<Instance>, InstanceError> {
+        let want_validation =
+            config.enable_validation || config.enable_sync_validation || config.enable_best_practices;
+
         let c_app_name = CString::new(app_name).unwrap();
         let c_engine_name = CString::new("VULKAN").unwrap();
         let app_info = vk::ApplicationInfo::builder()
@@ -169,22 +245,55 @@ impl Entry {
         let required_extensions =
             window.map_or(Ok(vec![]), |window| enumerate_required_window_extensions(window))?;
         let available_layers = self.enumerate_instance_layer_names()?;
-        let available_extensions = self.enumerate_instance_extension_names()?;
+        let mut available_extensions = self.enumerate_instance_extension_names()?;
 
-        let mut required_layers: Vec<&str> = vec![];
+        let required_layers: Vec<&str> = vec![];
+        let mut preferred_layers: Vec<&str> = vec![];
         let mut required_extensions: Vec<&str> = required_extensions.iter().map(|a| a.as_ref()).collect();
         let mut preferred_extensions: Vec<&str> = vec!["VK_KHR_portability_enumeration"];
 
-        if cfg!(debug_assertions) {
-            preferred_extensions.push("VK_LAYER_KHRONOS_validation");
+        if want_validation {
+            preferred_layers.push("VK_LAYER_KHRONOS_validation");
             required_extensions.push("VK_EXT_debug_utils");
+        }
+        if config.enable_headless_surface {
+            preferred_extensions.push("VK_EXT_headless_surface");
         }
         required_extensions.push("VK_KHR_surface");
 
         // Filter layers
-        let enabled_layers = utils::filter_names(&available_layers, &required_layers, true).unwrap();
+        let mut enabled_layers = utils::filter_names(&available_layers, &required_layers, true).unwrap();
+        enabled_layers.extend(utils::filter_names(&available_layers, &preferred_layers, false).unwrap());
         let enabled_layers_raw: Vec<*const c_char> =
             enabled_layers.iter().map(|name| name.as_ptr()).collect();
+
+        let validation_layer_name = CString::new("VK_LAYER_KHRONOS_validation").unwrap();
+        let validation_layer_enabled = enabled_layers.contains(&validation_layer_name);
+
+        if want_validation && !validation_layer_enabled {
+            warn!(target: "vulkan", "VK_LAYER_KHRONOS_validation is not available; Vulkan validation disabled");
+        }
+
+        // Query extensions provided by the validation layer (e.g. VK_EXT_validation_features)
+        let mut validation_enables: Vec<vk::ValidationFeatureEnableEXT> = Vec::new();
+        if validation_layer_enabled {
+            if let Ok(layer_exts) = self.enumerate_layer_extension_names(&validation_layer_name) {
+                for ext in layer_exts {
+                    if !available_extensions.contains(&ext) {
+                        available_extensions.push(ext);
+                    }
+                }
+            }
+            if config.enable_sync_validation {
+                validation_enables.push(vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION);
+            }
+            if config.enable_best_practices {
+                validation_enables.push(vk::ValidationFeatureEnableEXT::BEST_PRACTICES);
+            }
+            if !validation_enables.is_empty() {
+                preferred_extensions.push("VK_EXT_validation_features");
+            }
+        }
 
         // Filter extensions
         let mut enabled_extensions =
@@ -193,6 +302,11 @@ impl Entry {
             .extend(utils::filter_names(&available_extensions, &preferred_extensions, false).unwrap());
         let enabled_extensions_raw: Vec<*const c_char> =
             enabled_extensions.iter().map(|name| name.as_ptr()).collect();
+
+        let validation_features_enabled = !validation_enables.is_empty()
+            && enabled_extensions.contains(&CString::new("VK_EXT_validation_features").unwrap());
+        let headless_surface_enabled =
+            enabled_extensions.contains(&CString::new("VK_EXT_headless_surface").unwrap());
 
         // Infos
         let mut info = vk::InstanceCreateInfo::builder()
@@ -216,18 +330,30 @@ impl Entry {
             )
             .pfn_user_callback(Some(vk_debug_callback));
 
+        let mut validation_features = vk::ValidationFeaturesEXT::builder()
+            .enabled_validation_features(&validation_enables);
+
         // Push extension structures
-        if cfg!(debug_assertions) {
+        if want_validation {
             info = info.push_next(&mut debug_msg_info);
+        }
+        if validation_features_enabled {
+            info = info.push_next(&mut validation_features);
         }
 
         let native_instance = unsafe { self.ash_entry.create_instance(&info, None)? };
 
         // Init DebugUtils extension & create DebugUtilsMessenger
-        let (debug_utils_ext, debug_utils_messenger) = if cfg!(debug_assertions) {
+        let (debug_utils_ext, debug_utils_messenger) = if want_validation {
             let debug_utils = ash::extensions::ext::DebugUtils::new(&self.ash_entry, &native_instance);
             let debug_utils_messenger =
-                unsafe { debug_utils.create_debug_utils_messenger(&debug_msg_info, None)? };
+                match unsafe { debug_utils.create_debug_utils_messenger(&debug_msg_info, None) } {
+                    Ok(messenger) => messenger,
+                    Err(err) => {
+                        unsafe { native_instance.destroy_instance(None) };
+                        return Err(err.into());
+                    }
+                };
             (Some(debug_utils), Some(debug_utils_messenger))
         } else {
             (None, None)
@@ -242,6 +368,9 @@ impl Entry {
             debug_utils_ext,
             debug_utils_messenger,
             surface_khr,
+            validation_layer_enabled,
+            sync_validation_enabled: validation_features_enabled && config.enable_sync_validation,
+            headless_surface_enabled,
         }))
     }
 }

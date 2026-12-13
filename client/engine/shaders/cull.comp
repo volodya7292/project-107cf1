@@ -78,12 +78,13 @@ void main() {
             ivec2 level_size = max(ivec2(1), ivec2(data.pyramid_size) >> level);
 
             vec2 depth_uv = clamp((proj_aabb.xy + proj_aabb.zw) * 0.5, 0, 1);
-            ivec2 depth_coord = ivec2(depth_uv * level_size - 0.5);
+            ivec2 max_coord = level_size - ivec2(1);
+            ivec2 depth_coord = clamp(ivec2(depth_uv * level_size - 0.5), ivec2(0), max_coord);
 
             float depth00 = texelFetch(depthPyramid, depth_coord, level).r;
-            float depth01 = texelFetch(depthPyramid, depth_coord + ivec2(0, 1), level).r;
-            float depth10 = texelFetch(depthPyramid, depth_coord + ivec2(1, 0), level).r;
-            float depth11 = texelFetch(depthPyramid, depth_coord + ivec2(1, 1), level).r;
+            float depth01 = texelFetch(depthPyramid, min(depth_coord + ivec2(0, 1), max_coord), level).r;
+            float depth10 = texelFetch(depthPyramid, min(depth_coord + ivec2(1, 0), max_coord), level).r;
+            float depth11 = texelFetch(depthPyramid, min(depth_coord + ivec2(1, 1), max_coord), level).r;
 
             float min_depth = min(min(depth00, depth11), min(depth10, depth01));
 

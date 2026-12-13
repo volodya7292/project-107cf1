@@ -199,7 +199,7 @@ fn calc_bobbing_displacement(walk_time: f64, walk_vel: f64, camera_orientation: 
     displacement
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct PostProcessDistortionsUniforms {
     inside_water: GLSLBool,

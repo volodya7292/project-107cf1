@@ -171,7 +171,8 @@ impl RenderStage for ComposeStage {
         cl.draw(3, 0);
         cl.end_render_pass();
 
-        if graphics_queue != present_queue {
+        let needs_queue_transfer = graphics_queue.family_index() != present_queue.family_index();
+        if needs_queue_transfer {
             cl.barrier_image(
                 PipelineStageFlags::ALL_GRAPHICS,
                 PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -189,7 +190,7 @@ impl RenderStage for ComposeStage {
 
         cl.end().unwrap();
 
-        let signal_semaphores = if graphics_queue == present_queue {
+        let signal_semaphores = if !needs_queue_transfer {
             vec![SignalSemaphore {
                 semaphore: Arc::clone(ctx.render_sw_image.completion_semaphore()),
                 signal_value: 0,

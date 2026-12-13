@@ -10,7 +10,7 @@ use entity_data::{EntityId, EntityStorage};
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 use vk_wrapper::{
-    CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, Semaphore, SignalSemaphore, Swapchain,
+    CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, QueueType, Semaphore, SignalSemaphore, Swapchain,
     SwapchainImage, WaitSemaphore,
 };
 
@@ -74,6 +74,9 @@ pub type RenderStageId = TypeId;
 
 pub(crate) trait RenderStage: Any + Send + Sync + 'static {
     fn name(&self) -> &'static str;
+    fn queue_type(&self) -> QueueType {
+        QueueType::Graphics
+    }
     fn num_pipeline_kinds(&self) -> u32 {
         0
     }

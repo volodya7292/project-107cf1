@@ -34,7 +34,7 @@ parking_lot = { version = "0.13", features = [
     "deadlock_detection",
 ] }
 rayon = "1.12"
-nalgebra = "0.35"
+nalgebra = { version = "0.35", features = ["bytemuck"] }
 nalgebra-glm = "0.21"
 tokio = { version = "1", features = ["rt", "time", "sync", "parking_lot"] }
 futures-lite = "2.7"
@@ -71,6 +71,7 @@ spirv-cross2 = { version = "0.7", features = [
 ], default-features = false }
 generational-arena = "0.2"
 by_address = "1.2"
+bytemuck = { version = "1", features = ["derive"] }
 bindgen = "0.73"
 cc = "1.14"
 cxx = "1.0"

@@ -57,17 +57,20 @@ impl Swapchain {
                 fence.native,
             )
         };
-        fence.wait().unwrap();
 
         match result {
-            Ok(a) => Ok((
-                SwapchainImage {
-                    image: Arc::clone(&self.images[a.0 as usize]),
-                    completion_semaphore: Arc::clone(&self.image_completion_semaphores[a.0 as usize]),
-                    index: a.0,
-                },
-                a.1,
-            )),
+            Ok(a) => {
+                fence.mark_pending();
+                fence.wait().unwrap();
+                Ok((
+                    SwapchainImage {
+                        image: Arc::clone(&self.images[a.0 as usize]),
+                        completion_semaphore: Arc::clone(&self.image_completion_semaphores[a.0 as usize]),
+                        index: a.0,
+                    },
+                    a.1,
+                ))
+            }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Err(Error::IncompatibleSurface),
             Err(e) => Err(Error::VkError(e)),
         }

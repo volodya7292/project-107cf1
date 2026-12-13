@@ -75,7 +75,7 @@ impl DeviceWrapper {
                 if let Some(debug_utils) = &self.adapter.instance.debug_utils_ext {
                     debug_utils.set_debug_utils_object_name(self.native.handle(), &info)
                 } else {
-                    unreachable!()
+                    Ok(())
                 }
             } else {
                 Ok(())
@@ -91,6 +91,7 @@ impl DeviceWrapper {
         clamp: SamplerClamp,
         max_anisotropy: f32,
     ) -> Result<Arc<Sampler>, vk::Result> {
+        let max_anisotropy = max_anisotropy.clamp(1.0, self.adapter.props.limits.max_sampler_anisotropy);
         let sampler_info = vk::SamplerCreateInfo::builder()
             .mag_filter(mag_filter.0)
             .min_filter(min_filter.0)
@@ -128,7 +129,9 @@ pub struct Device {
     pub(crate) wrapper: Arc<DeviceWrapper>,
     pub(crate) allocator: vma::VmaAllocator,
     pub(crate) host_mem_pool: vma::VmaPool,
+    pub(crate) host_memory_type_index: u32,
     pub(crate) device_mem_pool: vma::VmaPool,
+    pub(crate) device_memory_type_index: u32,
     pub(crate) total_used_dev_memory: Arc<AtomicUsize>,
     pub(crate) swapchain_khr: ash::extensions::khr::Swapchain,
     pub(crate) queues: Vec<Option<Arc<Queue>>>,
@@ -167,6 +170,7 @@ pub(crate) fn create_fence(device_wrapper: &Arc<DeviceWrapper>) -> Result<Fence,
     Ok(Fence {
         device_wrapper: Arc::clone(device_wrapper),
         native: unsafe { device_wrapper.native.create_fence(&create_info, None)? },
+        pending_signal: false,
     })
 }
 
@@ -228,7 +232,9 @@ impl Device {
             return Err(DeviceError::ZeroBufferSize);
         }
 
-        let bytesize = elem_size * len;
+        let bytesize = elem_size
+            .checked_mul(len)
+            .ok_or(DeviceError::VkError(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
 
         let buffer_info = vk::BufferCreateInfo::builder()
             .usage(usage.0)
@@ -239,13 +245,24 @@ impl Device {
 
         let (buffer, allocation, alloc_info) = unsafe {
             let native_buffer = self.wrapper.native.create_buffer(&buffer_info, None)?;
+            let mem_reqs = self.wrapper.native.get_buffer_memory_requirements(native_buffer);
 
             let mut alloc_create_info: vma::VmaAllocationCreateInfo = mem::zeroed();
             if mem_usage == MemoryUsage::Host {
                 alloc_create_info.flags = vma::VMA_ALLOCATION_CREATE_MAPPED_BIT;
-                alloc_create_info.pool = self.host_mem_pool;
-            } else {
+                if (mem_reqs.memory_type_bits & (1u32 << self.host_memory_type_index)) != 0 {
+                    alloc_create_info.pool = self.host_mem_pool;
+                } else {
+                    alloc_create_info.usage = vma::VMA_MEMORY_USAGE_UNKNOWN;
+                    alloc_create_info.preferredFlags = vk::MemoryPropertyFlags::HOST_CACHED.as_raw();
+                    alloc_create_info.requiredFlags =
+                        (vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).as_raw();
+                }
+            } else if (mem_reqs.memory_type_bits & (1u32 << self.device_memory_type_index)) != 0 {
                 alloc_create_info.pool = self.device_mem_pool;
+            } else {
+                alloc_create_info.usage = vma::VMA_MEMORY_USAGE_UNKNOWN;
+                alloc_create_info.requiredFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw();
             };
 
             let mut allocation: vma::VmaAllocation = mem::zeroed();
@@ -259,6 +276,7 @@ impl Device {
             );
 
             if result != vma::VK_SUCCESS {
+                self.wrapper.native.destroy_buffer(native_buffer, None);
                 return Err(vk::Result::from_raw(result).into());
             }
 
@@ -269,11 +287,19 @@ impl Device {
             );
 
             if result != vma::VK_SUCCESS {
+                self.wrapper.native.destroy_buffer(native_buffer, None);
+                vma::vmaFreeMemory(self.allocator, allocation);
                 return Err(vk::Result::from_raw(result).into());
             }
 
-            self.wrapper
-                .debug_set_object_name(vk::ObjectType::BUFFER, native_buffer.as_raw(), name)?;
+            if let Err(err) = self
+                .wrapper
+                .debug_set_object_name(vk::ObjectType::BUFFER, native_buffer.as_raw(), name)
+            {
+                self.wrapper.native.destroy_buffer(native_buffer, None);
+                vma::vmaFreeMemory(self.allocator, allocation);
+                return Err(err.into());
+            }
 
             (native_buffer, allocation, alloc_info)
         };
@@ -372,7 +398,7 @@ impl Device {
         size.1 = size.1.clamp(1, format_props.max_extent.height);
 
         let (extent, array_layers) = if params.ty == Image::TYPE_2D {
-            size.2 = size.2.min(format_props.max_array_layers);
+            size.2 = size.2.clamp(1, format_props.max_array_layers);
             (
                 vk::Extent3D {
                     width: size.0,
@@ -382,7 +408,7 @@ impl Device {
                 size.2,
             )
         } else {
-            size.2 = size.2.min(format_props.max_extent.height);
+            size.2 = size.2.clamp(1, format_props.max_extent.depth);
             (
                 vk::Extent3D {
                     width: size.0,
@@ -392,12 +418,13 @@ impl Device {
                 1,
             )
         };
-        let mut mip_levels = if params.preferred_mip_levels == 0 {
-            (size.0.max(size.1).max(size.2)).ilog2() + 1
+        let max_possible_mips = extent.width.max(extent.height).max(extent.depth).ilog2() + 1;
+        let max_valid_mips = max_possible_mips.min(format_props.max_mip_levels).max(1);
+        let mip_levels = if params.preferred_mip_levels == 0 {
+            max_valid_mips
         } else {
-            params.preferred_mip_levels
+            params.preferred_mip_levels.clamp(1, max_valid_mips)
         };
-        mip_levels = mip_levels.min(format_props.max_mip_levels);
 
         let tiling = vk::ImageTiling::OPTIMAL;
         let image_info = vk::ImageCreateInfo::builder()
@@ -414,9 +441,15 @@ impl Device {
 
         let (image, allocation, alloc_info) = unsafe {
             let native_image = self.wrapper.native.create_image(&image_info, None)?;
+            let mem_reqs = self.wrapper.native.get_image_memory_requirements(native_image);
 
             let mut alloc_create_info: vma::VmaAllocationCreateInfo = mem::zeroed();
-            alloc_create_info.pool = self.device_mem_pool;
+            if (mem_reqs.memory_type_bits & (1u32 << self.device_memory_type_index)) != 0 {
+                alloc_create_info.pool = self.device_mem_pool;
+            } else {
+                alloc_create_info.usage = vma::VMA_MEMORY_USAGE_UNKNOWN;
+                alloc_create_info.requiredFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw();
+            }
 
             let mut allocation: vma::VmaAllocation = mem::zeroed();
             let mut alloc_info: vma::VmaAllocationInfo = mem::zeroed();
@@ -429,6 +462,7 @@ impl Device {
             );
 
             if result != vma::VK_SUCCESS {
+                self.wrapper.native.destroy_image(native_image, None);
                 return Err(vk::Result::from_raw(result).into());
             }
 
@@ -436,11 +470,19 @@ impl Device {
                 vma::vmaBindImageMemory(self.allocator, allocation, native_image.as_raw() as vma::VkImage);
 
             if result != vma::VK_SUCCESS {
+                self.wrapper.native.destroy_image(native_image, None);
+                vma::vmaFreeMemory(self.allocator, allocation);
                 return Err(vk::Result::from_raw(result).into());
             }
 
-            self.wrapper
-                .debug_set_object_name(vk::ObjectType::IMAGE, native_image.as_raw(), name)?;
+            if let Err(err) = self
+                .wrapper
+                .debug_set_object_name(vk::ObjectType::IMAGE, native_image.as_raw(), name)
+            {
+                self.wrapper.native.destroy_image(native_image, None);
+                vma::vmaFreeMemory(self.allocator, allocation);
+                return Err(err.into());
+            }
 
             (native_image, allocation, alloc_info)
         };
@@ -547,6 +589,12 @@ impl Device {
                 .max(surface_capabs.min_image_extent.height),
         );
 
+        if size.0 == 0 || size.1 == 0 {
+            return Err(DeviceError::SwapchainError(
+                "Swapchain extent cannot be zero!".to_string(),
+            ));
+        }
+
         let mut s_format = surface_formats.iter().find(|&s_format| {
             matches!(
                 s_format.format,
@@ -570,14 +618,12 @@ impl Device {
 
         let present_mode = if vsync {
             vk::PresentModeKHR::FIFO
+        } else if surface_present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else if surface_present_modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+            vk::PresentModeKHR::IMMEDIATE
         } else {
-            let mailbox_mode = surface_present_modes
-                .iter()
-                .find(|&mode| *mode == vk::PresentModeKHR::MAILBOX);
-            match mailbox_mode {
-                Some(a) => *a,
-                None => vk::PresentModeKHR::IMMEDIATE,
-            }
+            vk::PresentModeKHR::FIFO
         };
 
         let mut create_info = vk::SwapchainCreateInfoKHR::builder()
@@ -597,14 +643,18 @@ impl Device {
             .present_mode(present_mode)
             .clipped(true);
 
-        if let Some(old_swapchain) = &old_swapchain {
-            create_info = create_info.old_swapchain(*old_swapchain.wrapper.native.lock());
+        let old_swapchain_guard = old_swapchain.as_ref().map(|s| s.wrapper.native.lock());
+        if let Some(old_native) = old_swapchain_guard.as_deref() {
+            create_info = create_info.old_swapchain(*old_native);
         }
+
+        let native_swapchain = unsafe { self.swapchain_khr.create_swapchain(&create_info, None)? };
+        drop(old_swapchain_guard);
 
         let swapchain_wrapper = Arc::new(SwapchainWrapper {
             device: Arc::clone(self),
             _surface: Arc::clone(surface),
-            native: Mutex::new(unsafe { self.swapchain_khr.create_swapchain(&create_info, None)? }),
+            native: Mutex::new(native_swapchain),
         });
 
         let images: Result<Vec<Arc<Image>>, DeviceError> = unsafe {
@@ -695,14 +745,12 @@ impl Device {
         macro_rules! binding_image {
             ($res: ident, $desc_type: ident) => {{
                 let type_desc = compiler.type_description($res.type_id)?;
-                let is_array = match type_desc.inner {
-                    spirv_cross2::reflect::TypeInner::Image(img) => match img.class {
-                        spirv_cross2::reflect::ImageClass::Sampled { arrayed, .. } => arrayed,
-                        spirv_cross2::reflect::ImageClass::Texture { arrayed, .. } => arrayed,
-                        spirv_cross2::reflect::ImageClass::Storage { .. } => false,
-                    },
-                    _ => false,
-                };
+                // Descriptor arrays are represented as `TypeInner::Array`, NOT `ImageClass::arrayed`
+                // (which denotes a single `sampler2DArray` descriptor).
+                let is_descriptor_array = matches!(
+                    type_desc.inner,
+                    spirv_cross2::reflect::TypeInner::Array { .. }
+                );
                 (
                     BindingLoc::new(
                         compiler
@@ -719,7 +767,7 @@ impl Device {
                     ShaderBindingDescription {
                         stage_flags: stage,
                         binding_type: BindingType(vk::DescriptorType::$desc_type),
-                        count: if is_array { 65536 } else { 1 },
+                        count: if is_descriptor_array { 65536 } else { 1 },
                         readable: compiler
                             .decoration($res.id, spirv_cross2::spirv::Decoration::NonReadable)?
                             .is_none(),
@@ -1105,7 +1153,7 @@ impl Device {
                 }
             }
 
-            push_constants_size += shader.push_constants_size;
+            push_constants_size = push_constants_size.max(shader.push_constants_size);
         }
 
         // MAX 4 descriptor sets
@@ -1217,9 +1265,10 @@ impl Device {
     pub fn load_pipeline_cache(&self, data: &[u8]) -> Result<(), vk::Result> {
         let mut pipeline_cache = self.pipeline_cache.lock();
 
-        unsafe { self.wrapper.native.destroy_pipeline_cache(*pipeline_cache, None) };
         let create_info = vk::PipelineCacheCreateInfo::builder().initial_data(data);
-        *pipeline_cache = unsafe { self.wrapper.native.create_pipeline_cache(&create_info, None)? };
+        let new_cache = unsafe { self.wrapper.native.create_pipeline_cache(&create_info, None)? };
+        unsafe { self.wrapper.native.destroy_pipeline_cache(*pipeline_cache, None) };
+        *pipeline_cache = new_cache;
 
         Ok(())
     }
@@ -1254,8 +1303,7 @@ impl Device {
                 size: 4,
             })
             .collect();
-        let spec_data_u8 =
-            unsafe { slice::from_raw_parts(spec_data.as_ptr() as *const u8, spec_data.len() * 4) };
+        let spec_data_u8: &[u8] = bytemuck::cast_slice(&spec_data);
 
         let specialization = vk::SpecializationInfo::builder()
             .map_entries(&spec_infos)
@@ -1481,14 +1529,11 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        let _ = self.wait_idle();
         let pipeline_cache = self.pipeline_cache.lock();
 
         unsafe {
             self.wrapper.native.destroy_pipeline_cache(*pipeline_cache, None);
-            // self.allocator
-            //     .lock()
-            //     .cleanup(AshMemoryDevice::wrap(&self.wrapper.native));
-
             vma::vmaDestroyPool(self.allocator, self.host_mem_pool);
             vma::vmaDestroyPool(self.allocator, self.device_mem_pool);
             vma::vmaDestroyAllocator(self.allocator);

@@ -21,6 +21,8 @@ impl Format {
     pub const RGB32_UINT: Self = Self(vk::Format::R32G32B32_UINT);
     pub const RGBA8_UNORM: Self = Self(vk::Format::R8G8B8A8_UNORM);
     pub const RGBA8_SRGB: Self = Self(vk::Format::R8G8B8A8_SRGB);
+    pub const BGRA8_UNORM: Self = Self(vk::Format::B8G8R8A8_UNORM);
+    pub const BGRA8_SRGB: Self = Self(vk::Format::B8G8R8A8_SRGB);
     pub const RGBA16_UNORM: Self = Self(vk::Format::R16G16B16A16_UNORM);
     pub const RGBA16_FLOAT: Self = Self(vk::Format::R16G16B16A16_SFLOAT);
     pub const RGBA32_FLOAT: Self = Self(vk::Format::R32G32B32A32_SFLOAT);
@@ -65,7 +67,9 @@ lazy_static! {
         (Format::R32_UINT, FormatFeatureFlags::VERTEX_BUFFER),
         (Format::R32_FLOAT, FormatFeatureFlags::VERTEX_BUFFER),
         (Format::RG32_FLOAT, FormatFeatureFlags::VERTEX_BUFFER),
+        (Format::RG32_UINT, FormatFeatureFlags::VERTEX_BUFFER),
         (Format::RGB32_FLOAT, FormatFeatureFlags::VERTEX_BUFFER),
+        (Format::RGB32_UINT, FormatFeatureFlags::VERTEX_BUFFER),
         (Format::RGBA8_UNORM, FormatFeatureFlags::VERTEX_BUFFER),
         (Format::RGBA32_FLOAT, FormatFeatureFlags::VERTEX_BUFFER),
         (Format::RGBA32_UINT, FormatFeatureFlags::VERTEX_BUFFER),
@@ -93,6 +97,7 @@ lazy_static! {
         (Format::R32_FLOAT, 4),
         (Format::RG8_UNORM, 2),
         (Format::RG16_UNORM, 4),
+        (Format::RG16_FLOAT, 4),
         (Format::RG32_FLOAT, 8),
         (Format::RG32_UINT, 8),
         (Format::RGB16_FLOAT, 6),
@@ -100,6 +105,8 @@ lazy_static! {
         (Format::RGB32_UINT, 12),
         (Format::RGBA8_UNORM, 4),
         (Format::RGBA8_SRGB, 4),
+        (Format::BGRA8_UNORM, 4),
+        (Format::BGRA8_SRGB, 4),
         (Format::RGBA16_UNORM, 8),
         (Format::RGBA16_FLOAT, 8),
         (Format::RGBA32_FLOAT, 16),

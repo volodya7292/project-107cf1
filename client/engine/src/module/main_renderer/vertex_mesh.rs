@@ -154,13 +154,13 @@ impl VertexMember for Vec4 {
 
 impl VertexMember for UVec2 {
     fn vk_format() -> Format {
-        Format::RGBA32_UINT
+        Format::RG32_UINT
     }
 }
 
 impl VertexMember for UVec3 {
     fn vk_format() -> Format {
-        Format::RGBA32_UINT
+        Format::RGB32_UINT
     }
 }
 

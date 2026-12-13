@@ -55,8 +55,9 @@ impl SystemHandler for GpuBuffersUpdate<'_> {
                 let src_buffer = mesh.staging_buffer.as_ref().unwrap();
                 let dst_buffer = mesh.buffer.as_ref().unwrap();
 
-                // Multiple entities may use the same mesh, process it only once
+                // Multiple entities may use the same mesh, copy it only once but still commit all entities.
                 if !processed_meshes.insert(src_buffer.as_ptr()) {
+                    self.pending_vertex_mesh_updates.insert(*entity, mesh);
                     continue;
                 }
 

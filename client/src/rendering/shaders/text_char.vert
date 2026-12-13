@@ -13,6 +13,8 @@ layout(location = 0) out Output {
     uint glyphIndex;
     vec4 color;
     float pxRange;
+    vec3 worldPos;
+    vec3 worldNormal;
 } vs_out;
 
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_FRAME_INFO, scalar) uniform FrameData {
@@ -37,6 +39,9 @@ void main() {
     // Negate inOffset.y because text starts at top-left origin, but we need bottom-left
     vec2 pos2d = unit_pos * inScale + vec2(inOffset.x, -inOffset.y);
     vec4 worldPos = model * vec4(pos2d, 0.0, 1.0);
+    vs_out.worldPos = worldPos.xyz;
+    // Glyph quads lie in the model's XY plane; the cross product stays exact under non-uniform scale
+    vs_out.worldNormal = cross(vec3(model[0]), vec3(model[1]));
 
     gl_Position = info.camera.proj_view * worldPos;
 }

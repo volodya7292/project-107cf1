@@ -8,7 +8,7 @@
 //! 5. Render translucent objects: match depths with respective colors.
 //! 6. Compose solid and translucent colors.
 
-mod texture_atlas;
+pub(crate) mod texture_atlas;
 
 #[macro_use]
 pub mod material_pipeline;
@@ -19,11 +19,11 @@ pub mod component;
 pub mod constants;
 pub(crate) mod gpu_executor;
 pub mod material;
-mod resource_manager;
+pub(crate) mod resource_manager;
 pub(crate) mod resources;
 pub mod shader;
-mod stage;
-mod stage_manager;
+pub(crate) mod stage;
+pub(crate) mod stage_manager;
 
 // Notes
 // --------------------------------------------
@@ -187,6 +187,8 @@ pub struct MainRenderer {
     material_updates: HashMap<u32, MaterialInfo>,
     vertex_meshes_to_update: HashMap<EntityId, Arc<RawVertexMesh>>,
     vertex_meshes_pending_updates: HashMap<EntityId, Arc<RawVertexMesh>>,
+    /// Keeps meshes referenced by in-flight transfer/staging jobs alive until `execute_to_completion` finishes.
+    in_flight_meshes: Vec<Arc<RawVertexMesh>>,
 
     /// Entities ordered in respect to children order inside `Children` components:
     /// global parents are not in order, but all the children are.
@@ -253,7 +255,7 @@ impl TextureAtlasType {
     }
 }
 
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct CameraInfo {
     pos: Vec4,
@@ -266,14 +268,14 @@ struct CameraInfo {
     fovy: f32,
 }
 
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct LightInfo {
     proj_view: Mat4,
     dir: Vec4,
 }
 
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub(crate) struct FrameInfo {
     camera: CameraInfo,
@@ -285,7 +287,7 @@ pub(crate) struct FrameInfo {
     time: f32,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct MaterialInfo {
     pub(crate) diffuse_tex_id: u32,
@@ -306,7 +308,11 @@ impl MaterialInfo {
         let mut info = MaterialInfo {
             diffuse_tex_id: u32::MAX,
             specular_tex_id: u32::MAX,
-            normal_tex_id: normal_tex_id as u32,
+            normal_tex_id: if normal_tex_id == constants::TEXTURE_ID_NONE {
+                u32::MAX
+            } else {
+                normal_tex_id as u32
+            },
             diffuse: Default::default(),
             specular: Default::default(),
             emission,
@@ -385,7 +391,7 @@ lazy_static! {
         "pipeline_cache"
     };
 
-    static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 9] = [
+    pub(crate) static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 9] = [
         // Per frame info
         (
             BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_FRAME_INFO),
@@ -551,9 +557,9 @@ pub trait UniformsBlock: Send + Sync + 'static {
     fn as_raw(&self) -> &[u8];
 }
 
-impl<T: Copy + Send + Sync + 'static> UniformsBlock for T {
+impl<T: bytemuck::Pod + Send + Sync + 'static> UniformsBlock for T {
     fn as_raw(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self as *const _ as *const u8, mem::size_of_val(self)) }
+        bytemuck::bytes_of(self)
     }
 }
 
@@ -788,7 +794,7 @@ impl MainRenderer {
             },
             Box::new(ComposeStage::new(&device)),
         ];
-        if graphics_queue != present_queue {
+        if graphics_queue.family_index() != present_queue.family_index() {
             stages.push(Box::new(PresentQueueTransitionStage::new(&device)))
         }
 
@@ -829,6 +835,7 @@ impl MainRenderer {
             material_updates: Default::default(),
             vertex_meshes_to_update: HashMap::with_capacity(1024),
             vertex_meshes_pending_updates: HashMap::with_capacity(1024),
+            in_flight_meshes: Vec::with_capacity(256),
             ordered_entities: Vec::with_capacity(N_MAX_OBJECTS),
             res: resources,
             update_handlers: vec![],
@@ -1033,23 +1040,31 @@ impl MainRenderer {
                     continue;
                 }
 
-                let (copy_size, used_size) = {
-                    let copy_size = match update {
-                        BufferUpdate::WithOffset(update) => update.data.len(),
-                        BufferUpdate::Regions(update) => update.data.len(),
+                let (aligned_offset, copy_size, used_size) = {
+                    let (align, copy_size) = match update {
+                        BufferUpdate::WithOffset(update) => (1u64, update.data.len() as u64),
+                        BufferUpdate::Regions(update) => (1u64, update.data.len() as u64),
                         BufferUpdate::FromStaging(_) => {
                             unreachable!()
                         }
-                        BufferUpdate::Image(update) => update.data.len(),
-                    } as u64;
+                        BufferUpdate::Image(update) => {
+                            let texel_size = FORMAT_SIZES
+                                .get(&update.image.format())
+                                .copied()
+                                .unwrap_or(4) as u64;
+                            (texel_size.max(4), update.data.len() as u64)
+                        }
+                    };
                     assert!(copy_size <= staging_size);
-                    (copy_size, curr_offset + copy_size)
+                    let aligned_offset = ((curr_offset + align - 1) / align) * align;
+                    (aligned_offset, copy_size, aligned_offset + copy_size)
                 };
 
                 if used_size > staging_size {
                     curr_offset = 0;
                     break;
                 }
+                curr_offset = aligned_offset;
 
                 match update {
                     BufferUpdate::WithOffset(update) => {
@@ -1230,7 +1245,12 @@ impl MainRenderer {
         }
         timings.transfer_sync = (Instant::now() - t_xfer0).as_secs_f64();
 
-        // Before updating new buffers, collect all the completed updates to commit them
+        // Before updating new buffers, collect all the completed updates to commit them.
+        // Retain Arcs in `in_flight_meshes` until `execute_to_completion` finishes waiting on
+        // `transfer_jobs.sync` (and transitively `transfer_jobs.work`), preventing GPU UAF if
+        // an entity is removed or replaced before the GPU transfer completes.
+        self.in_flight_meshes
+            .extend(self.vertex_meshes_pending_updates.values().cloned());
         let mut completed_updates = self.vertex_meshes_pending_updates.clone();
         self.vertex_meshes_pending_updates.clear();
 
@@ -1285,6 +1305,7 @@ impl MainRenderer {
         // Collect immediate vertex mesh updates
         for (entity, mesh) in vertex_mesh_system.to_immediately_update_buffers {
             if let Some(staging_buffer) = &mesh.staging_buffer {
+                self.in_flight_meshes.push(Arc::clone(&mesh));
                 buffer_updates.push(BufferUpdate::FromStaging(BufferUpdate3 {
                     src_buffer: staging_buffer.handle(),
                     dst_buffer: mesh.buffer.as_ref().unwrap().handle(),
@@ -1421,10 +1442,7 @@ impl MainRenderer {
                 BufferUpdate::WithOffset(BufferUpdate1 {
                     buffer: self.res.per_frame_ub.handle(),
                     dst_offset: idx as u64 * self.res.per_frame_ub.element_size(),
-                    data: unsafe {
-                        slice::from_raw_parts(info as *const _ as *const u8, mem::size_of_val(info))
-                            .to_smallvec()
-                    },
+                    data: bytemuck::bytes_of(info).to_smallvec(),
                 })
             }));
         }
@@ -1449,8 +1467,7 @@ impl MainRenderer {
                 })
                 .collect();
 
-            let data =
-                unsafe { slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * mat_size as usize) };
+            let data: &[u8] = bytemuck::cast_slice(&data);
 
             buffer_updates.push(BufferUpdate::Regions(BufferUpdate2 {
                 buffer: self.res.material_buffer.handle(),
@@ -1506,6 +1523,9 @@ impl MainRenderer {
                 .execute_to_completion(&stage_ctx, &initial_waits)
                 .unwrap();
         }
+        // All GPU jobs waited on by `initial_waits` (transfer_jobs.work/sync and staging_job)
+        // have completed; safe to drop retained mesh buffers now.
+        self.in_flight_meshes.clear();
         let t1 = Instant::now();
 
         timings.stages = self.stage_manager.last_stage_timings().to_vec();
@@ -1526,13 +1546,23 @@ impl MainRenderer {
         if self.surface_changed {
             Surface::update(&*ctx.window.borrow(), Some(self.backing_scale as f64)).unwrap();
             let surf_size = adapter.get_surface_size(&self.surface).unwrap();
+            let surf_size = if surf_size.0 == u32::MAX || surf_size.1 == u32::MAX {
+                let win_size = real_window_size(&ctx.window.borrow()).real();
+                (win_size.x, win_size.y)
+            } else {
+                surf_size
+            };
+            if surf_size.0 == 0 || surf_size.1 == 0 {
+                return timings;
+            }
             self.surface_size = glm::vec2(surf_size.0, surf_size.1);
             // Keep render_size locked 1:1 with the physical surface extent to avoid fractional resampling
-            if self.surface_size.x > 0 && self.surface_size.y > 0 {
-                self.render_size = self.surface_size;
-                self.active_camera
-                    .set_aspect(self.render_size.x, self.render_size.y);
-            }
+            self.render_size = self.surface_size;
+            self.active_camera
+                .set_aspect(self.render_size.x, self.render_size.y);
+
+            // Ensure no in-flight presentation or GPU work still references the old swapchain.
+            device.wait_idle().unwrap();
 
             self.swapchain = Some(Arc::new(
                 device
@@ -1604,6 +1634,11 @@ impl MainRenderer {
     fn on_resize(&mut self, new_wsi_size: WSISize<u32>) {
         let new_render_size = new_wsi_size.real();
         let new_backing_scale = new_wsi_size.backing_scale();
+        if new_render_size.x == 0 || new_render_size.y == 0 {
+            self.surface_changed = true;
+            return;
+        }
+
         let surface_needs_update = self.swapchain.is_none()
             || new_render_size != self.render_size
             || (new_backing_scale - self.backing_scale).abs() > 1e-4;
@@ -1642,10 +1677,12 @@ impl EngineModule for MainRenderer {
 
 impl Drop for MainRenderer {
     fn drop(&mut self) {
-        // Safe pipeline cache
-        let pl_cache = self.device.get_pipeline_cache().unwrap();
-        fs::write(*PIPELINE_CACHE_FILENAME, pl_cache).unwrap();
+        let _ = self.device.wait_idle();
+        self.in_flight_meshes.clear();
 
-        self.device.wait_idle().unwrap();
+        // Save pipeline cache
+        if let Ok(pl_cache) = self.device.get_pipeline_cache() {
+            let _ = fs::write(*PIPELINE_CACHE_FILENAME, pl_cache);
+        }
     }
 }

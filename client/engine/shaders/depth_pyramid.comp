@@ -13,6 +13,9 @@ layout(push_constant) uniform PushConstants {
 
 void main() {
     ivec2 out_ooord = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(out_ooord, ivec2(outSize)))) {
+        return;
+    }
     vec2 in_uv = (vec2(out_ooord) + 0.5) / outSize;
 
     vec4 depths = textureGather(inDepth, in_uv, 0);

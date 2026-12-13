@@ -5,7 +5,7 @@ use common::parking_lot::Mutex;
 use common::types::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use vk_wrapper::{Device, DeviceError, QueueType, WaitSemaphore};
+use vk_wrapper::{Device, DeviceError, WaitSemaphore};
 
 struct StageInfo {
     execution_dependencies: HashSet<RenderStageId>,
@@ -63,7 +63,7 @@ fn partition_dependencies(
 
 impl StageManager {
     /// Valid usage: Later stages must not be dependencies of previous stages.
-    pub(super) fn new(device: &Arc<Device>, stages: Vec<Box<dyn RenderStage>>) -> Self {
+    pub(crate) fn new(device: &Arc<Device>, stages: Vec<Box<dyn RenderStage>>) -> Self {
         let stages: HashMap<_, _> = stages
             .into_iter()
             .map(|v| (v.as_ref().type_id(), Mutex::new(v)))
@@ -111,10 +111,17 @@ impl StageManager {
         let mut submits = vec![SubmitStages { stages: vec![] }];
 
         for stage_id in partitioned.into_iter().flatten() {
-            if record_dependencies
+            let stage_queue_type = stages[&stage_id].lock().queue_type();
+            let last_batch = submits.last().unwrap();
+            let queue_type_changed = last_batch
+                .stages
+                .last()
+                .map_or(false, |prev_id| stages[prev_id].lock().queue_type() != stage_queue_type);
+            let has_record_deps = record_dependencies
                 .get(&stage_id)
-                .map_or(false, |deps| !deps.is_empty())
-            {
+                .map_or(false, |deps| !deps.is_empty());
+
+            if !last_batch.stages.is_empty() && (has_record_deps || queue_type_changed) {
                 submits.push(SubmitStages { stages: vec![] });
             }
             submits.last_mut().unwrap().stages.push(stage_id);
@@ -122,14 +129,13 @@ impl StageManager {
 
         let stages_infos: HashMap<_, _> = stages
             .iter()
-            .map(|(id, _)| {
+            .map(|(id, stage)| {
+                let stage = stage.lock();
                 (
                     *id,
                     StageInfo {
                         execution_dependencies: execution_dependencies.get(id).cloned().unwrap_or_default(),
-                        job: Mutex::new(
-                            GPUJob::new(stages[id].lock().name(), device, QueueType::Graphics).unwrap(),
-                        ),
+                        job: Mutex::new(GPUJob::new(stage.name(), device, stage.queue_type()).unwrap()),
                     },
                 )
             })
@@ -197,9 +203,13 @@ impl StageManager {
                             .map(|dep_id| {
                                 let dep_info = &self.stages_infos[dep_id];
                                 let dep_job = dep_info.job.lock();
-                                // TODO: fix this shrubbery. Wait value (that is +1 inside wait_semaphore_next())
-                                //   must be calculated automatically inside `device.run_jobs_sync()` function.
-                                dep_job.wait_semaphore_next()
+                                // Dependencies submitted in the same batch haven't incremented completion_value yet;
+                                // dependencies from earlier batches already completed and incremented completion_value.
+                                if submit_batch.stages.contains(dep_id) {
+                                    dep_job.wait_semaphore_next()
+                                } else {
+                                    dep_job.wait_semaphore()
+                                }
                             })
                             .chain(run_result.wait_semaphores.iter().cloned())
                             .collect();
@@ -246,8 +256,7 @@ impl StageManager {
     }
 
     fn wait_idle(&self) {
-        let queue = self.device.get_queue(QueueType::Graphics);
-        queue.wait_idle().unwrap();
+        let _ = self.device.wait_idle();
     }
 }
 

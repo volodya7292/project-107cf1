@@ -21,6 +21,10 @@ impl RenderStage for PresentQueueTransitionStage {
         "present_queue_transition"
     }
 
+    fn queue_type(&self) -> QueueType {
+        QueueType::Present
+    }
+
     fn execution_dependencies(&self) -> Vec<RenderStageId> {
         vec![RenderStageId::of::<ComposeStage>()]
     }

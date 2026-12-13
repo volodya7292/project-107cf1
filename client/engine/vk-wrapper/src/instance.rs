@@ -16,9 +16,36 @@ pub struct Instance {
     pub(crate) debug_utils_ext: Option<ash::extensions::ext::DebugUtils>,
     pub(crate) debug_utils_messenger: Option<vk::DebugUtilsMessengerEXT>,
     pub(crate) surface_khr: ash::extensions::khr::Surface,
+    pub(crate) validation_layer_enabled: bool,
+    pub(crate) sync_validation_enabled: bool,
+    pub(crate) headless_surface_enabled: bool,
 }
 
 impl Instance {
+    pub fn is_validation_layer_enabled(&self) -> bool {
+        self.validation_layer_enabled
+    }
+
+    pub fn is_sync_validation_enabled(&self) -> bool {
+        self.sync_validation_enabled
+    }
+
+    pub fn is_headless_surface_enabled(&self) -> bool {
+        self.headless_surface_enabled
+    }
+
+    pub fn create_headless_surface(self: &Arc<Self>) -> Result<Arc<Surface>, vk::Result> {
+        if !self.headless_surface_enabled {
+            return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+        }
+        let headless_fn = ash::extensions::ext::HeadlessSurface::new(&self.entry.ash_entry, &self.native);
+        let create_info = vk::HeadlessSurfaceCreateInfoEXT::builder();
+        let native = unsafe { headless_fn.create_headless_surface(&create_info, None)? };
+        Ok(Arc::new(Surface {
+            instance: Arc::clone(self),
+            native,
+        }))
+    }
     pub fn create_surface<H>(self: &Arc<Self>, window: &H) -> Result<Arc<Surface>, vk::Result>
     where
         H: HasWindowHandle + HasDisplayHandle,
@@ -79,7 +106,7 @@ impl Instance {
             RawWindowHandle::AppKit(handle) => {
                 let layer = unsafe { metal::metal_layer_from_handle(handle) };
                 let layer = match layer {
-                    metal::Layer::Allocated(layer) => layer as *mut _,
+                    metal::Layer::Allocated(layer) | metal::Layer::Existing(layer) => layer as *mut _,
                     _ => return Err(vk::Result::ERROR_INITIALIZATION_FAILED),
                 };
 

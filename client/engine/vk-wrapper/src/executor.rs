@@ -176,8 +176,8 @@ pub struct GPUJoinHandle {
 
 impl GPUJoinHandle {
     fn join_ref(&mut self) -> GPUContext {
-        let ctx = self.owned_context.take().unwrap();
-        ctx.finish_fence.wait().unwrap();
+        let mut ctx = self.owned_context.take().unwrap();
+        ctx.finish_fence.wait_if_pending().unwrap();
         ctx
     }
 
@@ -192,7 +192,9 @@ impl GPUJoinHandle {
 
 impl Drop for GPUJoinHandle {
     fn drop(&mut self) {
-        self.join_ref();
+        if let Some(mut ctx) = self.owned_context.take() {
+            let _ = ctx.finish_fence.wait_if_pending();
+        }
     }
 }
 

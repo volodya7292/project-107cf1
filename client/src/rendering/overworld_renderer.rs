@@ -29,8 +29,8 @@ use engine::vkw;
 use entity_data::EntityId;
 use smallvec::SmallVec;
 use std::collections::hash_map;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic};
 
 pub struct OverworldRenderer {
     default_queue: Arc<SafeThreadPool>,
@@ -58,13 +58,21 @@ struct BooleanFlag {
 
 impl BooleanFlag {
     fn signal(&self) {
-        self.value.store(true, MO_RELAXED);
+        self.value.store(true, atomic::Ordering::Release);
         self.event.notify_waiters();
     }
 
     async fn wait(&self) {
-        while !self.value.load(MO_RELAXED) {
-            self.event.notified().await;
+        loop {
+            if self.value.load(atomic::Ordering::Acquire) {
+                return;
+            }
+            let mut notified = std::pin::pin!(self.event.notified());
+            notified.as_mut().enable();
+            if self.value.load(atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 }

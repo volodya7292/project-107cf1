@@ -15,7 +15,9 @@
 #endif
 
 #ifdef ENGINE_PIXEL_SHADER_UI
+#if RENDER_DEPTH_ONLY == 0
 layout(location = 0) out vec4 outAlbedo;
+#endif
 #else
 #if RENDER_DEPTH_ONLY == 0 || RENDER_CLOSEST_DEPTHS == 1
 // This helps filtering solids particularly in RENDER_CLOSEST_DEPTHS stage
@@ -23,11 +25,15 @@ layout(location = 0) out vec4 outAlbedo;
 layout(early_fragment_tests) in;
 #endif 
 #if RENDER_DEPTH_ONLY == 0
+#if RENDER_GBUFFER_TRANSPARENCY == 1
+layout(location = 0) out vec4 outAlbedo;
+#else
 layout(location = 0) out vec4 outPosition;
 layout(location = 1) out vec4 outAlbedo;
 layout(location = 2) out vec4 outSpecular;
 layout(location = 3) out vec4 outEmission;
 layout(location = 4) out vec4 outNormal;
+#endif
 #endif // RENDER_DEPTH_ONLY == 0
 #endif
 
@@ -81,7 +87,9 @@ vec4 textureAtlas(in sampler2D atlas, uint tile_width, vec2 tex_coord, uint tile
 
 #ifdef ENGINE_PIXEL_SHADER_UI
 void writeOutput(vec4 albedo) {
+#if RENDER_DEPTH_ONLY == 0
     outAlbedo = albedo;
+#endif
 }
 #else
 #if RENDER_DEPTH_ONLY == 0
@@ -169,10 +177,12 @@ void writeClosestDepths() {}
 
 void writeOutput(vec3 position, vec4 albedo, vec4 specular, vec3 emission, vec3 normal) {
 #if RENDER_DEPTH_ONLY == 0
-    outPosition.rgb = position;
+#if RENDER_GBUFFER_TRANSPARENCY == 0
+    outPosition = vec4(position, 1.0);
     outSpecular = specular;
-    outEmission.rgb = emission;
-    outNormal.xy = normalToSphericalAngles(normal);
+    outEmission = vec4(emission, 1.0);
+    outNormal = vec4(normalToSphericalAngles(normal), 0.0, 0.0);
+#endif
     writeOutputAlbedo(albedo);
 #endif
 

@@ -17,10 +17,9 @@ pub struct GPUBufferResource {
 }
 
 impl GPUBufferResource {
-    pub fn new<T: Copy>(name: impl Into<String>, source_data: &[T]) -> Arc<Self> {
-        let size = std::mem::size_of_val(source_data);
-        let byte_slice = unsafe { slice::from_raw_parts(source_data.as_ptr() as *const u8, size) };
-        assert!(size > 0);
+    pub fn new<T: bytemuck::Pod>(name: impl Into<String>, source_data: &[T]) -> Arc<Self> {
+        let byte_slice = bytemuck::cast_slice(source_data);
+        assert!(!byte_slice.is_empty());
 
         Arc::new(GPUBufferResource {
             new_source_data: Mutex::new(Some(byte_slice.to_vec())),
@@ -62,10 +61,9 @@ pub struct GPUImageResource {
 impl GPUImageResource {
     pub fn new(name: impl Into<String>, params: ImageParams, source_data: Vec<u8>) -> Arc<Self> {
         assert!(!source_data.is_empty());
-        let byte_slice = unsafe { slice::from_raw_parts(source_data.as_ptr(), source_data.len()) };
 
         Arc::new(GPUImageResource {
-            new_source_data: Mutex::new(Some(byte_slice.to_vec())),
+            new_source_data: Mutex::new(Some(source_data)),
             params,
             image: Mutex::new(None),
             name: name.into(),

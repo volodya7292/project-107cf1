@@ -598,7 +598,7 @@ impl TextRenderer {
 
         let mut char_locations = HashMap::with_capacity(size3d.2 as usize);
         let mut char_locations_rev = HashMap::with_capacity(size3d.2 as usize);
-        let mut free_locations: FixedBitSet = (0..char_locations.capacity()).collect();
+        let mut free_locations: FixedBitSet = (0..(size3d.2 as usize)).collect();
         let mut chars_to_load = HashSet::with_capacity(size3d.2 as usize);
         let fonts = vec![fallback_font];
 
@@ -685,10 +685,6 @@ impl TextRenderer {
         mat_pipe_id
     }
 
-    fn glyph_array_capacity(&mut self) -> u32 {
-        self.glyph_array.size().2
-    }
-
     pub fn register_font(&mut self, font_set: FontSet) -> u16 {
         self.allocator.fonts.push(font_set);
         (self.allocator.fonts.len() - 1) as u16
@@ -703,6 +699,12 @@ impl TextRenderer {
             let glyph = font.glyph(g.glyph_id());
 
             let location = &self.allocator.char_locations[g];
+            assert!(
+                (location.index as u32) < self.glyph_array.size().2,
+                "Glyph atlas index {} out of bounds (capacity {})",
+                location.index,
+                self.glyph_array.size().2
+            );
             let byte_offset = location.index as usize * GLYPH_BYTE_SIZE;
 
             let output = unsafe { staging_slice.slice_mut(byte_offset..(byte_offset + GLYPH_BYTE_SIZE)) };

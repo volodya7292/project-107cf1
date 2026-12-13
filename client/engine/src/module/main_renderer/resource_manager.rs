@@ -171,7 +171,7 @@ impl ResourceManagementScope<'_> {
         })
     }
 
-    pub fn request_host_buffer<T: Copy + 'static>(
+    pub fn request_host_buffer<T: Copy + Send + 'static>(
         &self,
         name: &str,
         params: HostBufferParams,
@@ -279,6 +279,10 @@ impl Drop for ResourceManagementScope<'_> {
         let used_names = self.used_names.lock();
         self.manager
             .resources
+            .lock()
+            .retain(|name, _| used_names.contains(name));
+        self.manager
+            .res_params
             .lock()
             .retain(|name, _| used_names.contains(name));
     }

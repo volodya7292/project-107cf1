@@ -6,5 +6,18 @@
 void main() {
     float opacity, sd;
     calculateCharShading(0.5, opacity, sd);
-    writeOutputAlbedo(vec4(vs_in.color.rgb, vs_in.color.a * opacity));
+
+    // Text is visible from both sides: orient the normal towards the camera
+    vec3 normal = normalize(vs_in.worldNormal);
+    if (dot(normal, info.camera.pos.xyz - vs_in.worldPos) < 0.0) {
+        normal = -normal;
+    }
+
+    writeOutput(
+        vs_in.worldPos,
+        vec4(vs_in.color.rgb, vs_in.color.a * opacity),
+        vec4(0.0),
+        vec3(0.0),
+        normal
+    );
 }

@@ -93,7 +93,7 @@ impl Queue {
     pub fn submit_infos(
         &self,
         submit_infos: &[SubmitInfo],
-        fence: Option<&mut Fence>,
+        mut fence: Option<&mut Fence>,
     ) -> Result<(), DeviceError> {
         if submit_infos.is_empty() {
             return Ok(());
@@ -161,7 +161,7 @@ impl Queue {
 
         let queue = self.native.write();
 
-        let fence_native = if let Some(fence) = fence {
+        let fence_native = if let Some(fence) = fence.as_deref_mut() {
             fence.wait_and_reset()?;
             fence.native
         } else {
@@ -172,6 +172,10 @@ impl Queue {
             self.device_wrapper
                 .native
                 .queue_submit(*queue, &native_submit_infos, fence_native)?
+        }
+
+        if let Some(fence) = fence {
+            fence.mark_pending();
         }
 
         Ok(())

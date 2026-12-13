@@ -13,7 +13,7 @@ ash = { workspace = true }
 raw-window-handle = { workspace = true }
 spirv-cross2 = { workspace = true }
 generational-arena = { workspace = true }
-by_address = { workspace = true }
+bytemuck = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"

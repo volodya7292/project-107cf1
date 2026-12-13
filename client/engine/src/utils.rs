@@ -50,13 +50,11 @@ where
 }
 
 pub trait U8SliceHelper {
-    fn raw_copy_from<T: Copy>(&mut self, value: T);
+    fn raw_copy_from<T: bytemuck::Pod>(&mut self, value: T);
 }
 
 impl U8SliceHelper for [u8] {
-    fn raw_copy_from<T: Copy>(&mut self, value: T) {
-        let size = mem::size_of_val(&value);
-        let raw_data = unsafe { std::slice::from_raw_parts(&value as *const _ as *const u8, size) };
-        self.copy_from_slice(raw_data);
+    fn raw_copy_from<T: bytemuck::Pod>(&mut self, value: T) {
+        self.copy_from_slice(bytemuck::bytes_of(&value));
     }
 }

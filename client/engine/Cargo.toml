@@ -21,6 +21,7 @@ unicode-normalization = { workspace = true }
 bitvec = { workspace = true }
 bumpalo = { workspace = true }
 gltf = { workspace = true }
+bytemuck = { workspace = true }
 
 [build-dependencies]
 common = { path = "../../common" }

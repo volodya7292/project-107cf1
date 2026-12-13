@@ -1,4 +1,4 @@
-use crate::module::main_renderer::UniformsBlock;
+use crate::module::main_renderer::{FrameInfo, UniformsBlock};
 use crate::module::main_renderer::constants::{BLOOM_BLURRED_MAX_MIPS, BLOOM_BLURRED_MAX_SIZE};
 use crate::module::main_renderer::resource_manager::ResourceManagementScope;
 use crate::module::main_renderer::stage::depth::DepthStage;
@@ -7,6 +7,7 @@ use crate::module::main_renderer::stage::{RenderStage, RenderStageId, StageConte
 use common::glm;
 use common::glm::{Mat4, Vec2, Vec4};
 use common::parking_lot::Mutex;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vk_wrapper::buffer::BufferHandleImpl;
@@ -53,17 +54,19 @@ pub struct PostProcessStage {
     shadow_map_sampler: Arc<Sampler>,
 }
 
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct DownscalePushConstants {
     src_resolution: Vec2,
 }
 
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct UpscalePushConstants {
     filter_radius: f32,
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct MainShadowInfo {
     light_view: Mat4,
@@ -142,7 +145,14 @@ impl PostProcessStage {
                     index: 0,
                     layout: ImageLayout::COLOR_ATTACHMENT,
                 }])],
-                &[],
+                &[SubpassDependency {
+                    src_subpass: 0,
+                    dst_subpass: Subpass::EXTERNAL,
+                    src_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    dst_stage_mask: PipelineStageFlags::PIXEL_SHADER,
+                    src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    dst_access_mask: AccessFlags::SHADER_READ,
+                }],
             )
             .unwrap();
 
@@ -324,7 +334,14 @@ impl PostProcessStage {
                     index: 0,
                     layout: ImageLayout::COLOR_ATTACHMENT,
                 }])],
-                &[],
+                &[SubpassDependency {
+                    src_subpass: 0,
+                    dst_subpass: Subpass::EXTERNAL,
+                    src_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    dst_stage_mask: PipelineStageFlags::PIXEL_SHADER,
+                    src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    dst_access_mask: AccessFlags::SHADER_READ,
+                }],
             )
             .unwrap();
 
@@ -522,7 +539,11 @@ impl PostProcessStage {
                         0,
                         BindingRes::Image(Arc::clone(g_depth), None, ImageLayout::DEPTH_STENCIL_READ),
                     ),
-                    merge_descriptor.create_binding(6, 0, BindingRes::Buffer(ctx.per_frame_ub.handle())),
+                    merge_descriptor.create_binding(
+                        6,
+                        0,
+                        BindingRes::BufferRange(ctx.per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
+                    ),
                     merge_descriptor.create_binding(
                         7,
                         0,
@@ -626,7 +647,11 @@ impl PostProcessStage {
                         0,
                         BindingRes::Image(Arc::clone(input_depth), None, ImageLayout::DEPTH_STENCIL_READ),
                     ),
-                    resources_desc.create_binding(3, 0, BindingRes::Buffer(ctx.per_frame_ub.handle())),
+                    resources_desc.create_binding(
+                        3,
+                        0,
+                        BindingRes::BufferRange(ctx.per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
+                    ),
                 ];
                 if let Some(custom_info_ub) = custom_info_ub {
                     bindings.push(resources_desc.create_binding(

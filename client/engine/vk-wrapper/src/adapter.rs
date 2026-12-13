@@ -139,13 +139,13 @@ impl Adapter {
         vma_vulkan_funcs.vkGetInstanceProcAddr = Some(unsafe {
             mem::transmute::<
                 _,
-                unsafe extern "C" fn(vma::VkInstance, *const i8) -> Option<unsafe extern "C" fn()>,
+                unsafe extern "C" fn(vma::VkInstance, *const c_char) -> Option<unsafe extern "C" fn()>,
             >(self.instance.entry.ash_entry.static_fn().get_instance_proc_addr)
         });
         vma_vulkan_funcs.vkGetDeviceProcAddr = Some(unsafe {
             mem::transmute::<
                 _,
-                unsafe extern "C" fn(vma::VkDevice, *const i8) -> Option<unsafe extern "C" fn()>,
+                unsafe extern "C" fn(vma::VkDevice, *const c_char) -> Option<unsafe extern "C" fn()>,
             >(self.instance.native.fp_v1_0().get_device_proc_addr)
         });
 
@@ -177,6 +177,7 @@ impl Adapter {
         };
 
         if result != vma::VK_SUCCESS {
+            unsafe { vma::vmaDestroyAllocator(allocator) };
             return Err(vk::Result::from_raw(result));
         }
 
@@ -188,6 +189,7 @@ impl Adapter {
         let result = unsafe { vma::vmaCreatePool(allocator, &host_pool_info, &mut host_mem_pool) };
 
         if result != vma::VK_SUCCESS {
+            unsafe { vma::vmaDestroyAllocator(allocator) };
             return Err(vk::Result::from_raw(result));
         }
 
@@ -208,11 +210,15 @@ impl Adapter {
         };
 
         if result != vma::VK_SUCCESS {
+            unsafe {
+                vma::vmaDestroyPool(allocator, host_mem_pool);
+                vma::vmaDestroyAllocator(allocator);
+            }
             return Err(vk::Result::from_raw(result));
         }
 
         let device_memory_heap =
-            memory_props.memory_types[host_pool_info.memoryTypeIndex as usize].heap_index;
+            memory_props.memory_types[device_memory_type_index as usize].heap_index;
         let device_memory_size = memory_props.memory_heaps[device_memory_heap as usize].size;
 
         let mut device_pool_info: vma::VmaPoolCreateInfo = unsafe { mem::zeroed() };
@@ -227,29 +233,56 @@ impl Adapter {
         let result = unsafe { vma::vmaCreatePool(allocator, &device_pool_info, &mut device_mem_pool) };
 
         if result != vma::VK_SUCCESS {
+            unsafe {
+                vma::vmaDestroyPool(allocator, host_mem_pool);
+                vma::vmaDestroyAllocator(allocator);
+            }
             return Err(vk::Result::from_raw(result));
         }
 
         let pipeline_cache_info = vk::PipelineCacheCreateInfo::builder();
-        let pipeline_cache = unsafe {
+        let pipeline_cache = match unsafe {
             device_wrapper
                 .native
-                .create_pipeline_cache(&pipeline_cache_info, None)?
+                .create_pipeline_cache(&pipeline_cache_info, None)
+        } {
+            Ok(cache) => cache,
+            Err(err) => {
+                unsafe {
+                    vma::vmaDestroyPool(allocator, host_mem_pool);
+                    vma::vmaDestroyPool(allocator, device_mem_pool);
+                    vma::vmaDestroyAllocator(allocator);
+                }
+                return Err(err);
+            }
         };
 
-        let default_sampler = device_wrapper.create_sampler(
+        let default_sampler = match device_wrapper.create_sampler(
             SamplerFilter::NEAREST,
             SamplerFilter::NEAREST,
             SamplerMipmap::NEAREST,
             SamplerClamp::REPEAT,
             1.0,
-        )?;
+        ) {
+            Ok(sampler) => sampler,
+            Err(err) => {
+                unsafe {
+                    device_wrapper.native.destroy_pipeline_cache(pipeline_cache, None);
+                    vma::vmaDestroyPool(allocator, host_mem_pool);
+                    vma::vmaDestroyPool(allocator, device_mem_pool);
+                    vma::vmaDestroyAllocator(allocator);
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Arc::new(Device {
             wrapper: device_wrapper,
             allocator,
             host_mem_pool,
+            host_memory_type_index,
             device_mem_pool,
+            device_memory_type_index,
             total_used_dev_memory: Arc::new(Default::default()),
             swapchain_khr,
             queues,
@@ -320,7 +353,10 @@ impl Adapter {
 
     pub fn is_surface_valid(&self, surface: &Surface) -> Result<bool, vk::Result> {
         let capabs = self.get_surface_capabilities(surface)?;
-        Ok(capabs.min_image_extent.width > 0 && capabs.min_image_extent.height > 0)
+        let cur = capabs.current_extent;
+        let cur_valid = (cur.width == u32::MAX && cur.height == u32::MAX)
+            || (cur.width > 0 && cur.height > 0);
+        Ok(cur_valid && capabs.max_image_extent.width > 0 && capabs.max_image_extent.height > 0)
     }
 
     pub fn get_surface_size(&self, surface: &Surface) -> Result<(u32, u32), vk::Result> {

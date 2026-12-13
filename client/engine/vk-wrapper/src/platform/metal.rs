@@ -40,7 +40,8 @@ pub unsafe fn metal_layer_from_ns_view(view: *mut c_void) -> Layer {
         let render_layer = if use_current {
             Layer::Existing(existing)
         } else {
-            // Allocate a new CAMetalLayer for the current view
+            // Allocate a new CAMetalLayer for the current view; `setLayer:` retains it,
+            // so release our owning +1 reference afterwards.
             let layer: CAMetalLayer = msg_send![class, new];
             let () = msg_send![view, setLayer: layer];
             let () = msg_send![view, setWantsLayer: Bool::YES];
@@ -51,10 +52,10 @@ pub unsafe fn metal_layer_from_ns_view(view: *mut c_void) -> Layer {
                 let () = msg_send![layer, setContentsScale: scale_factor];
             }
 
+            let () = msg_send![layer, release];
             Layer::Allocated(layer)
         };
 
-        let _: *mut AnyObject = msg_send![view, retain];
         render_layer
     }
 }

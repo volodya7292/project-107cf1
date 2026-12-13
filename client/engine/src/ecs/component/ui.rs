@@ -392,7 +392,7 @@ impl ClipRect {
     }
 }
 
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct RectUniformData {
     pub min: Vec2,

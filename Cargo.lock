@@ -314,6 +314,20 @@ name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "byteorder"
@@ -818,6 +832,7 @@ dependencies = [
  "basis-universal",
  "bitvec",
  "bumpalo",
+ "bytemuck",
  "common",
  "core-graphics 0.25.0",
  "entity_data",
@@ -1533,6 +1548,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adc43a60c217b0c6ff46e47f26911015ad8d2e5a8be1af668c67e370d99a4346"
 dependencies = [
  "approx",
+ "bytemuck",
  "glam 0.30.10",
  "glam 0.31.1",
  "glam 0.32.1",
@@ -2213,6 +2229,7 @@ dependencies = [
  "base",
  "bit-vec",
  "by_address",
+ "bytemuck",
  "clipboard",
  "common",
  "dirs",
@@ -3102,7 +3119,7 @@ name = "vk-wrapper"
 version = "0.1.0"
 dependencies = [
  "ash",
- "by_address",
+ "bytemuck",
  "common",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",

@@ -311,6 +311,9 @@ impl CmdList {
         descriptor_sets: &[DescriptorSet],
         dynamic_offsets: &[u32],
     ) {
+        if descriptor_sets.is_empty() {
+            return;
+        }
         let natives: SmallVec<[vk::DescriptorSet; 4]> = descriptor_sets.iter().map(|v| v.native).collect();
         unsafe {
             self.device_wrapper.native.cmd_bind_descriptor_sets(
@@ -391,9 +394,13 @@ impl CmdList {
         };
     }
 
-    pub fn push_constants<T>(&mut self, signature: &Arc<PipelineSignature>, data: &T) {
-        let size = mem::size_of_val(data);
-        assert!(size <= 128);
+    pub fn push_constants<T: bytemuck::Pod>(&mut self, signature: &Arc<PipelineSignature>, data: &T) {
+        let bytes = bytemuck::bytes_of(data);
+        assert!(
+            !bytes.is_empty() && bytes.len() % 4 == 0 && bytes.len() <= 128,
+            "Invalid push constants size: {} (must be non-empty, multiple of 4, <= 128)",
+            bytes.len()
+        );
 
         unsafe {
             self.device_wrapper.native.cmd_push_constants(
@@ -401,7 +408,7 @@ impl CmdList {
                 signature.pipeline_layout,
                 vk::ShaderStageFlags::ALL,
                 0,
-                slice::from_raw_parts(data as *const T as *const u8, size),
+                bytes,
             )
         };
     }
@@ -973,6 +980,9 @@ impl CmdList {
     pub fn execute_secondary<'a>(&mut self, cmd_lists: impl Iterator<Item = &'a CmdList>) {
         let native_cmd_lists: SmallVec<[vk::CommandBuffer; 64]> =
             cmd_lists.map(|cmd_list| cmd_list.native).collect();
+        if native_cmd_lists.is_empty() {
+            return;
+        }
 
         unsafe {
             self.device_wrapper

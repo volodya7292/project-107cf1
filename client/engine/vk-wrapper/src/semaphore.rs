@@ -12,6 +12,11 @@ pub struct Semaphore {
 
 impl Semaphore {
     pub fn get_current_value(&self) -> Result<u64, vk::Result> {
+        assert_eq!(
+            self.semaphore_type,
+            vk::SemaphoreTypeKHR::TIMELINE,
+            "Semaphore type must be TIMELINE!"
+        );
         unsafe {
             self.device_wrapper
                 .native
@@ -54,6 +59,21 @@ impl Drop for Semaphore {
 
 impl Device {
     pub fn wait_semaphores(&self, semaphores: &[&Semaphore], values: &[u64]) -> Result<(), vk::Result> {
+        assert_eq!(
+            semaphores.len(),
+            values.len(),
+            "semaphores and values slices must have equal length"
+        );
+        if semaphores.is_empty() {
+            return Ok(());
+        }
+        for sp in semaphores {
+            assert_eq!(
+                sp.semaphore_type,
+                vk::SemaphoreTypeKHR::TIMELINE,
+                "Semaphore type must be TIMELINE!"
+            );
+        }
         let natives: Vec<_> = semaphores.iter().map(|v| v.native).collect();
 
         let wait_info = vk::SemaphoreWaitInfoKHR::builder()

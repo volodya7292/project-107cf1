@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-changed=wrapper.cpp");
+    println!("cargo:rerun-if-changed=vk_mem_alloc.h");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
 
     let target = env::var("CARGO_CFG_TARGET_ENV").unwrap();
     let vulkan_sdk_path = env::var("VULKAN_SDK").unwrap_or_else(|_| {
