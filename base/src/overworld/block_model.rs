@@ -75,6 +75,33 @@ pub fn cube_quads(p0: Vec3, p1: Vec3) -> [Quad; 6] {
     ]
 }
 
+/// Two vertical quads crossing on the block's vertical axis, each visible from both sides.
+/// They span `min..max` horizontally (along both diagonals) and `y0..y1` vertically.
+fn crossed_planes(min: f32, max: f32, y0: f32, y1: f32) -> [Quad; 4] {
+    let diagonal = |x0: f32, z0: f32, x1: f32, z1: f32| {
+        Quad::new([
+            Vec3::new(x0, y1, z0),
+            Vec3::new(x0, y0, z0),
+            Vec3::new(x1, y1, z1),
+            Vec3::new(x1, y0, z1),
+        ])
+    };
+    [
+        diagonal(min, min, max, max),
+        diagonal(max, max, min, min),
+        diagonal(min, max, max, min),
+        diagonal(max, min, min, max),
+    ]
+}
+
+/// Crossed sprites for plants. Slightly inset so the quads never coincide with block sides.
+pub fn cross_quads() -> [Quad; 4] {
+    crossed_planes(0.1, 0.9, 0.0, 1.0)
+}
+
+/// Largest distance block geometry may reach outside its block, in blocks.
+pub const MAX_MODEL_OVERHANG: f32 = 1.0;
+
 #[derive(Default, Copy, Clone)]
 pub struct ContentType(u8);
 

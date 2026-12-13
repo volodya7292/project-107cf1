@@ -5,6 +5,7 @@ use crate::rendering::material_pipelines;
 use crate::rendering::material_pipelines::MaterialPipelines;
 use crate::rendering::overworld_renderer::OverworldRenderer;
 use crate::rendering::ui::register_ui_elements;
+use crate::resource_mapping::TextureSource;
 use approx::AbsDiffEq;
 use base::check_block;
 use base::execution::default_queue;
@@ -26,6 +27,7 @@ use base::physics::{G_ACCEL, MOTION_EPSILON, calc_acceleration, calc_force};
 use common::glm::{DVec3, I64Vec3, Vec2, Vec3};
 use common::lrc::{Lrc, LrcExtSized, OwnedRefMut};
 use common::parking_lot::Mutex;
+use common::rayon::prelude::*;
 use common::resource_file::{BufferedResourceReader, ResourceFile};
 use common::threading::SafeThreadPool;
 use common::{glm, image};
@@ -39,6 +41,8 @@ use engine::module::ui::UIRenderer;
 use engine::module::ui::reactive::UIReactor;
 use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
+use engine::utils::basis::encode_rgba_to_basis;
+use engine::utils::srgb::srgb_to_linear_rgba8;
 use engine::vkw::utils::GLSLBool;
 use engine::winit::event::MouseButton;
 use engine::winit::event_loop::ActiveEventLoop;
@@ -133,6 +137,10 @@ pub struct MainApp {
     last_debug_text_update: Instant,
 }
 
+/// Sprints while walking and flying.
+const SPRINT_KEY: KeyCode = KeyCode::ShiftLeft;
+/// Moves down: crouches while walking, descends while flying.
+const DOWN_KEY: KeyCode = KeyCode::ControlLeft;
 const WALK_VELOCITY: f64 = 4.6;
 const SPRINT_MULTIPLIER: f64 = 1.5;
 const CROUCH_MULTIPLIER: f64 = 0.45;
@@ -150,8 +158,16 @@ fn has_ground_support(overworld: &Overworld, pos: DVec3, player_aabb: &AABB) -> 
     let foot_min_y = pos.y + player_aabb.min().y - 0.15;
     let foot_max_y = pos.y + player_aabb.min().y + 0.01;
     let probe_aabb = AABB::new(
-        DVec3::new(pos.x + player_aabb.min().x, foot_min_y, pos.z + player_aabb.min().z),
-        DVec3::new(pos.x + player_aabb.max().x, foot_max_y, pos.z + player_aabb.max().z),
+        DVec3::new(
+            pos.x + player_aabb.min().x,
+            foot_min_y,
+            pos.z + player_aabb.min().z,
+        ),
+        DVec3::new(
+            pos.x + player_aabb.max().x,
+            foot_max_y,
+            pos.z + player_aabb.max().z,
+        ),
     );
 
     let start: I64Vec3 = glm::convert_unchecked(glm::floor(probe_aabb.min()));
@@ -275,8 +291,30 @@ impl MainApp {
 
             let mut renderer = ctx.module_mut::<MainRenderer>();
 
-            for (index, (ty, res_ref)) in res_map.storage().textures().iter().enumerate() {
-                renderer.load_texture_into_atlas(index as u32, *ty, res_ref.clone());
+            // Generated textures are encoded in parallel; loading into the atlas is sequential
+            let textures = res_map.storage().textures();
+            let encoded: Vec<Option<Vec<u8>>> = textures
+                .par_iter()
+                .map(|(ty, source)| match source {
+                    TextureSource::Resource(_) => None,
+                    TextureSource::Generated { size, rgba } if ty.is_srgb() => {
+                        // Generated images are sRGB, the atlases hold linear values
+                        Some(encode_rgba_to_basis(*size, &srgb_to_linear_rgba8(rgba), false))
+                    }
+                    TextureSource::Generated { size, rgba } => Some(encode_rgba_to_basis(*size, rgba, false)),
+                })
+                .collect();
+
+            for (index, ((ty, source), encoded)) in textures.iter().zip(&encoded).enumerate() {
+                match (source, encoded) {
+                    (TextureSource::Resource(res_ref), _) => {
+                        renderer.load_texture_into_atlas(index as u32, *ty, res_ref.clone());
+                    }
+                    (TextureSource::Generated { .. }, Some(basis)) => {
+                        renderer.load_basis_texture_into_atlas(index as u32, *ty, basis);
+                    }
+                    (TextureSource::Generated { .. }, None) => unreachable!(),
+                }
             }
 
             for (id, material) in res_map.storage().materials().iter().enumerate() {
@@ -535,8 +573,7 @@ impl MainApp {
         let interface = LocalOverworldInterface::new(world_path, &self.main_registry);
         let overworld = Overworld::new(&self.main_registry, Arc::new(interface));
 
-        // crate::proto::make_world_prototype_image(overworld.generator());
-        // crate::proto::make_climate_graph_image(main_registry.registry());
+        // crate::proto::make_world_preview_image(overworld.generator());
 
         let params = overworld.interface().persisted_state();
 
@@ -885,7 +922,7 @@ impl MainApp {
             if kb.is_key_pressed(KeyCode::Space) {
                 vel_up_down += 1;
             }
-            if kb.is_key_pressed(KeyCode::ShiftLeft) {
+            if kb.is_key_pressed(DOWN_KEY) {
                 vel_up_down -= 1;
             }
         }
@@ -903,11 +940,7 @@ impl MainApp {
         let vertical_move = Vec3::new(0.0, vel_up_down as f32, 0.0);
 
         let speed_mult = if !collision_enabled {
-            if is_sprinting {
-                FLY_SPRINT_MULTIPLIER
-            } else {
-                1.0
-            }
+            if is_sprinting { FLY_SPRINT_MULTIPLIER } else { 1.0 }
         } else {
             let base_mult = if is_crouching {
                 CROUCH_MULTIPLIER
@@ -970,11 +1003,11 @@ impl MainApp {
         // Check chunk availability and whether player is in liquid
         let (chunk_loaded, in_water) = {
             let mut access = curr_state.overworld.access();
-            let (chunk_loaded, body_in_liquid) =
-                match access.get_block(&BlockPos::from_f64(&player_position)) {
-                    Some(b) => (true, !b.liquid_state().is_empty()),
-                    None => (false, false),
-                };
+            let (chunk_loaded, body_in_liquid) = match access.get_block(&BlockPos::from_f64(&player_position))
+            {
+                Some(b) => (true, !b.liquid_state().is_empty()),
+                None => (false, false),
+            };
             let in_water = if curr_state.player_collision_enabled {
                 let feet_in_liquid = access
                     .get_block(&BlockPos::from_f64(
@@ -991,14 +1024,11 @@ impl MainApp {
         curr_state.in_water = in_water;
 
         // Crouch & sprint states
-        let is_crouching = curr_state.player_collision_enabled && kb.is_key_pressed(KeyCode::ShiftLeft);
+        let is_crouching = curr_state.player_collision_enabled && kb.is_key_pressed(DOWN_KEY);
         let is_sprinting = if curr_state.player_collision_enabled {
-            kb.is_key_pressed(KeyCode::ControlLeft)
-                && kb.is_key_pressed(KeyCode::KeyW)
-                && !is_crouching
-                && !in_water
+            kb.is_key_pressed(SPRINT_KEY) && kb.is_key_pressed(KeyCode::KeyW) && !is_crouching && !in_water
         } else {
-            kb.is_key_pressed(KeyCode::ControlLeft)
+            kb.is_key_pressed(SPRINT_KEY)
         };
         curr_state.is_crouching = is_crouching;
         curr_state.is_sprinting = is_sprinting;
@@ -1069,17 +1099,14 @@ impl MainApp {
 
                     if kb.is_key_pressed(KeyCode::Space) {
                         let swim_factor = (1.0 - (-8.0 * dt).exp()) as f32;
-                        new_player_velocity.y +=
-                            (WATER_SWIM_UP_VEL - new_player_velocity.y) * swim_factor;
+                        new_player_velocity.y += (WATER_SWIM_UP_VEL - new_player_velocity.y) * swim_factor;
                     } else {
-                        new_player_velocity.y = (new_player_velocity.y + WATER_GRAVITY * dt as f32)
-                            .max(WATER_TERMINAL_VEL);
+                        new_player_velocity.y =
+                            (new_player_velocity.y + WATER_GRAVITY * dt as f32).max(WATER_TERMINAL_VEL);
                     }
                 } else {
-                    let g_force =
-                        calc_force(MainApp::PLAYER_MASS, Vec3::new(0.0, -G_ACCEL as f32, 0.0));
-                    new_player_velocity +=
-                        calc_acceleration(g_force, MainApp::PLAYER_MASS) * dt as f32;
+                    let g_force = calc_force(MainApp::PLAYER_MASS, Vec3::new(0.0, -G_ACCEL as f32, 0.0));
+                    new_player_velocity += calc_acceleration(g_force, MainApp::PLAYER_MASS) * dt as f32;
 
                     if curr_state.jump_buffer_timer > 0.0 && curr_state.coyote_timer > 0.0 {
                         new_player_velocity.y = JUMP_VELOCITY;
@@ -1269,7 +1296,8 @@ impl MainApp {
                 inside_liquid = !data.liquid_state().is_empty();
             }
 
-            self.post_distortions_enabled.store(inside_liquid, Ordering::Relaxed);
+            self.post_distortions_enabled
+                .store(inside_liquid, Ordering::Relaxed);
             if inside_liquid {
                 let mut post_distortions = self.post_distortions_uniforms.lock();
                 post_distortions.inside_water = 1;
@@ -1346,7 +1374,8 @@ impl EngineModule for MainApp {
 
         let frametime_stats = self.record_frametime(delta_time);
         let now = Instant::now();
-        let should_update_debug_text = now.duration_since(self.last_debug_text_update) >= Duration::from_millis(100);
+        let should_update_debug_text =
+            now.duration_since(self.last_debug_text_update) >= Duration::from_millis(100);
         let debug_visible = {
             let reactor = self.ui_reactor();
             let visible = reactor
@@ -1397,7 +1426,12 @@ impl EngineModule for MainApp {
 
                 let (renderer_timings, render_size, surface_size, scale_factor) = {
                     let r = ctx.module::<MainRenderer>();
-                    (r.last_timings(), r.render_size(), r.surface_size(), r.scale_factor())
+                    (
+                        r.last_timings(),
+                        r.render_size(),
+                        r.surface_size(),
+                        r.scale_factor(),
+                    )
                 };
                 let res_line = format!(
                     "Render: {}x{} (surf {}x{}, scale {:.2}x)",

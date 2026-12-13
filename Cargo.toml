@@ -45,7 +45,6 @@ image = { version = "0.25", default-features = false, features = [
     "png",
     "jpeg",
 ] }
-noise = { version = "0.9", default-features = false }
 rand = "0.10"
 rand_distr = "0.6"
 approx = "0.5"
@@ -53,7 +52,6 @@ smallvec = { version = "1.16", features = ["const_generics"] }
 bit-vec = "0.10"
 fixedbitset = "0.5"
 replace_with = "0.1"
-rstar = "0.14"
 rand_xoshiro = "0.8"
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 dirs = "7.0"

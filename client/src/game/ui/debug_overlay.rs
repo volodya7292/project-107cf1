@@ -91,7 +91,11 @@ fn frametime_section(ctx: &mut UIScopeContext) {
         ))
         .layout(UILayoutC::new().with_width_grow())
         .callbacks(ui_callbacks().interaction(false))
-        .style(TextStyle::new().with_color(Color::grayscale(0.96)).with_font_size(15.0))
+        .style(
+            TextStyle::new()
+                .with_color(Color::grayscale(0.96))
+                .with_font_size(15.0),
+        )
         .wrap(false),
     );
     height_spacer(make_static_id!(), ctx, 5.0);
@@ -125,7 +129,11 @@ fn frametime_section(ctx: &mut UIScopeContext) {
         ))
         .layout(UILayoutC::new().with_width_grow())
         .callbacks(ui_callbacks().interaction(false))
-        .style(TextStyle::new().with_color(Color::grayscale(0.62)).with_font_size(12.0))
+        .style(
+            TextStyle::new()
+                .with_color(Color::grayscale(0.62))
+                .with_font_size(12.0),
+        )
         .wrap(false),
     );
 }

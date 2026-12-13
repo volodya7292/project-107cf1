@@ -21,8 +21,10 @@ A voxel game engine and sandbox built from scratch in Rust with a custom Vulkan 
 - Debug overlay with runtime information
 
 ### World System
-- Infinite procedural terrain generation using layered noise functions
-- Temperature & humidity maps for implicit biomes
+- Graph-based world generation (inspired by Hytale's WorldGen V2): density, material and prop graphs built with a Rust builder API
+- Climate-driven biomes with blended terrain, 3D caves and overhangs, depth-based material layers and trees
+- Rivers, ore pockets, boulders, plants and trees with light-filtering foliage; selectable world types
+- Procedural pixel-art block textures from node graphs, registered together with each block and turned at random per face
 - Block-based voxel world with 32³ cluster chunks
 - Dynamic lighting with light propagation
 - Liquid simulation with flow dynamics

@@ -5,7 +5,6 @@ edition = "2024"
 
 [dependencies]
 common = { path = "../common" }
-noise = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 approx = { workspace = true }
@@ -15,7 +14,6 @@ bit-vec = { workspace = true }
 fixedbitset = { workspace = true }
 replace_with = { workspace = true }
 lazy_static = { workspace = true }
-rstar = { workspace = true }
 bumpalo = { workspace = true }
 rand_xoshiro = { workspace = true }
 lz4_flex = { workspace = true }

@@ -1,6 +1,9 @@
+use base::procedural_texture::Orientation;
 use common::glm::Vec4;
 use engine::module::main_renderer::material::MatComponent;
-use engine::module::main_renderer::{MaterialInfo, TEXTURE_ID_NONE};
+use engine::module::main_renderer::{
+    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MaterialInfo, TEXTURE_ID_NONE,
+};
 
 const TEXTURE_ID_NAME: u16 = u16::MAX;
 
@@ -10,6 +13,10 @@ pub struct TextureMaterial {
     normal_tex_id: u16,
     emission: Vec4,
     translucent: bool,
+    uv_mapped: bool,
+    cutout: bool,
+    waves: bool,
+    orientation: Orientation,
 }
 
 impl TextureMaterial {
@@ -20,6 +27,10 @@ impl TextureMaterial {
             normal_tex_id: TEXTURE_ID_NONE,
             emission: Default::default(),
             translucent: false,
+            uv_mapped: false,
+            cutout: false,
+            waves: false,
+            orientation: Orientation::Fixed,
         }
     }
 
@@ -47,7 +58,61 @@ impl TextureMaterial {
         self.translucent
     }
 
+    /// Maps the diffuse texture once per quad using the quad's UVs (pixel art, sprites)
+    /// instead of the seamless world-space projection.
+    pub fn with_uv_mapped(mut self, uv_mapped: bool) -> Self {
+        self.uv_mapped = uv_mapped;
+        self
+    }
+
+    /// Transparent texels of the diffuse texture become holes.
+    pub fn with_cutout(mut self, cutout: bool) -> Self {
+        self.cutout = cutout;
+        self
+    }
+
+    /// How block faces may turn the texture at random to hide its tiling. Only for UV-mapped materials.
+    pub fn with_orientation(mut self, orientation: Orientation) -> Self {
+        self.orientation = orientation;
+        self
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.orientation
+    }
+
+    /// Shades upward faces as a waving liquid surface. The mesher marks the surface vertices of
+    /// liquids so the vertex shader moves them with the same waves.
+    pub fn with_waves(mut self, waves: bool) -> Self {
+        self.waves = waves;
+        self
+    }
+
+    pub fn cutout(&self) -> bool {
+        self.cutout
+    }
+
+    /// Whether quads with this material hide what is behind them.
+    #[cfg(test)]
+    pub fn diffuse(&self) -> MatComponent {
+        self.diffuse
+    }
+
+    pub fn see_through(&self) -> bool {
+        self.translucent || self.cutout
+    }
+
     pub fn info(&self) -> MaterialInfo {
-        MaterialInfo::new(self.diffuse, self.specular, self.normal_tex_id, self.emission)
+        let mut flags = 0;
+        if self.uv_mapped {
+            flags |= MATERIAL_FLAG_UV_MAPPED;
+        }
+        if self.cutout {
+            flags |= MATERIAL_FLAG_CUTOUT;
+        }
+        if self.waves {
+            flags |= MATERIAL_FLAG_WAVES;
+        }
+        MaterialInfo::new(self.diffuse, self.specular, self.normal_tex_id, self.emission).with_flags(flags)
     }
 }

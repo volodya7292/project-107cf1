@@ -1,3 +1,5 @@
+pub mod basis;
+pub mod srgb;
 pub mod transition;
 pub mod wsi;
 

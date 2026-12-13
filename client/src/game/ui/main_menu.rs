@@ -363,7 +363,7 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     ui_text(
                         make_static_id!(),
                         ctx,
-                        ui_text_props("WASD: Move  |  Space: Jump  |  LMB / RMB: Place / Break")
+                        ui_text_props("WASD: Move  |  Space: Jump / Up  |  Ctrl: Crouch / Down  |  Shift: Sprint  |  LMB / RMB: Place / Break")
                             .layout(UILayoutC::new().with_width_grow())
                             .style(
                                 TextStyle::new()
@@ -376,14 +376,16 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     ui_text(
                         make_static_id!(),
                         ctx,
-                        ui_text_props("1-3 / Q / E: Hotbar  |  Tab / I: Inventory  |  F3: Debug  |  F11: Fullscreen")
-                            .layout(UILayoutC::new().with_width_grow())
-                            .style(
-                                TextStyle::new()
-                                    .with_color(Color::grayscale(0.76))
-                                    .with_font_size(15.0),
-                            )
-                            .wrap(true),
+                        ui_text_props(
+                            "1-3 / Q / E: Hotbar  |  Tab / I: Inventory  |  F3: Debug  |  F11: Fullscreen",
+                        )
+                        .layout(UILayoutC::new().with_width_grow())
+                        .style(
+                            TextStyle::new()
+                                .with_color(Color::grayscale(0.76))
+                                .with_font_size(15.0),
+                        )
+                        .wrap(true),
                     );
                 },
             );

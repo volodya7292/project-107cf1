@@ -2,8 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 #define ENGINE_VERTEX_SHADER
 #include "../../../engine/shaders/object3d.glsl"
+#include "liquid_wave.glsl"
 
 #define CLUSTER_SIZE 24
+// Positions cover the cluster plus a margin, so block models may reach outside their block
+#define POSITION_MARGIN 1.0
 
 layout(location = 0) in uvec4 inPack1;
 layout(location = 1) in uint inPack2;
@@ -26,6 +29,19 @@ layout(location = 0) out Output {
     vec3 sky_light;
 } vs_out;
 
+// Offset of a vertex moving in the wind: slow gusts travelling over the land plus a quick flutter
+// that differs per vertex, so loose quads bend instead of sliding. At most 0.1 blocks.
+vec3 windSway(vec3 p, float time) {
+    float gust = 0.5 + 0.5 * sin(0.11 * p.x + 0.07 * p.z + 0.6 * time);
+    vec3 flutter = vec3(
+        sin(1.9 * time + 1.3 * p.z + 0.7 * p.y),
+        sin(2.3 * time + 1.1 * p.x + 0.9 * p.z),
+        sin(1.6 * time + 1.5 * p.x + 0.6 * p.y)
+    );
+    vec3 lean = vec3(0.6, 0.0, 0.35) * sin(0.9 * time + 0.25 * p.x + 0.2 * p.z);
+    return (lean * 0.05 + flutter * vec3(0.03, 0.015, 0.03)) * (0.35 + 0.65 * gust);
+}
+
 vec3 decodeLight(uint rawLight) {
     return vec3(
         float((rawLight >> 10) & 0x1Fu),
@@ -36,7 +52,7 @@ vec3 decodeLight(uint rawLight) {
 
 void main() {
     vec3 inPosition = vec3(uvec3((inPack1[0] >> 16) & 0xffffu, (inPack1[0]) & 0xffffu, (inPack1[1] >> 16) & 0xffffu));
-    inPosition = inPosition / 65535.0 * CLUSTER_SIZE;
+    inPosition = inPosition / 65535.0 * (CLUSTER_SIZE + 2.0 * POSITION_MARGIN) - POSITION_MARGIN;
     vec3 inNormal = vec3(uvec3((inPack1[1] >> 8) & 0xffu, inPack1[1] & 0xffu, (inPack1[2] >> 24) & 0xffu));
     inNormal = inNormal / 254.0 * 2.0 - 1.0;
     vec2 inTexUV = vec2(uvec2((inPack1[3] >> 16) & 0xffffu, inPack1[3] & 0xffffu));
@@ -44,13 +60,23 @@ void main() {
     float inAO = float((inPack1[2] >> 16) & 0xffu) / 255.0;
     uint inMaterialId = inPack1[2] & 0xffffu;
 
-    uint inLighting = inPack2 & 0xffffu;
-    uint inSkyLighting = (inPack2 >> 16) & 0xffffu;
+    // Light levels use 15 bits each; bit 15 marks vertices of waving liquid surfaces
+    bool inWaving = ((inPack2 >> 15) & 1u) != 0u;
+    uint inLighting = inPack2 & 0x7fffu;
+    // Bit 31 marks vertices that move in the wind
+    bool inSwaying = (inPack2 >> 31) != 0u;
+    uint inSkyLighting = (inPack2 >> 16) & 0x7fffu;
 
     vec3 light = decodeLight(inLighting);
     vec3 skyLight = decodeLight(inSkyLighting);
 
     vec4 world_pos = (model * vec4(inPosition.xyz, 1));
+    if (inWaving) {
+        world_pos.y += liquidWaveHeight(world_pos.xz, info.time, LIQUID_GEOMETRY_WAVES);
+    }
+    if (inSwaying) {
+        world_pos.xyz += windSway(world_pos.xyz, info.time);
+    }
 
     vs_out.tex_uv = inTexUV;
     vs_out.local_pos = inPosition.xyz;

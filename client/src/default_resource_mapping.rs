@@ -1,10 +1,11 @@
 use crate::rendering::item_visuals::ItemVisuals;
 use crate::rendering::texture_material::TextureMaterial;
-use crate::rendering::textured_block_model::{QuadMaterial, TexturedBlockModel};
+use crate::rendering::textured_block_model::{QuadMaterial, TexturedBlockModel, TexturedScatter};
 use crate::rendering::ui::backgrounds;
 use crate::rendering::ui::image::ImageSource;
 use crate::resource_mapping::ResourceMapping;
 use base::main_registry::MainRegistry;
+use base::overworld::facing::Facing;
 use base::registry::Registry;
 use common::glm::Vec4;
 use common::resource_file::BufferedResourceReader;
@@ -19,6 +20,67 @@ macro_rules! add_getters {
             self.$name
         }
     )*);
+}
+
+/// Atlas resolution of generated block textures; their pixel grid is upscaled to it.
+const GENERATED_TEXTURE_SIZE: u32 = 256;
+
+/// Builds textures, materials and textured models for every block with a registered appearance.
+fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
+    for (block_id, appearance) in reg.block_appearances() {
+        let block = reg.get_block(block_id).unwrap();
+        let model = reg
+            .get_block_model(block.model_id())
+            .expect("a block with an appearance needs a model");
+
+        let mut has_holes = false;
+        let materials: Vec<u16> = appearance
+            .textures()
+            .iter()
+            .enumerate()
+            .map(|(i, recipe)| {
+                let seed = (block_id as u64) << 8 | i as u64;
+                let image = recipe.render(seed).upscaled(GENERATED_TEXTURE_SIZE);
+                let cutout = image.has_transparency();
+                has_holes |= cutout;
+
+                let texture =
+                    map.register_generated_texture(TextureAtlasType::ALBEDO, image.size, image.rgba);
+                map.register_material(
+                    TextureMaterial::new(MatComponent::Texture(texture))
+                        .with_uv_mapped(true)
+                        .with_cutout(cutout)
+                        .with_orientation(recipe.orientation()),
+                )
+            })
+            .collect();
+
+        // Quad order of a model: quads inside the block first, then the sides by facing
+        let mut quad_materials: Vec<QuadMaterial> = model
+            .get_inner_quads()
+            .iter()
+            .map(|_| QuadMaterial::new(materials[appearance.texture_index(None)]))
+            .collect();
+        for facing in (0..6).map(Facing::from_u8) {
+            let material = materials[appearance.texture_index(Some(facing))];
+            quad_materials.extend(
+                model
+                    .get_quads_by_facing(facing)
+                    .iter()
+                    .map(|_| QuadMaterial::new(material)),
+            );
+        }
+
+        // Blocks with holes keep the faces between each other, otherwise they look hollow
+        let scatter = appearance.scatter.map(|layout| TexturedScatter {
+            layout,
+            material_id: materials[appearance.texture_index(None)] as u32,
+        });
+        let textured_model = TexturedBlockModel::new(model, &quad_materials, map)
+            .with_merge(!has_holes)
+            .with_scatter(scatter);
+        map.set_block_textured_model(block_id, textured_model);
+    }
 }
 
 pub struct DefaultResourceMapping {
@@ -64,9 +126,10 @@ impl DefaultResourceMapping {
         let material_water = map.register_material(
             TextureMaterial::new(
                 // MatComponent::Texture(tex_water),
-                MatComponent::Color(Color::from_hex(0x16688cff).with_alpha(0.52)),
+                MatComponent::Color(Color::from_hex(0x1a5f8aff).with_alpha(0.74)),
             )
-            .with_translucent(true),
+            .with_translucent(true)
+            .with_waves(true),
         );
 
         map.set_block_textured_model(
@@ -85,6 +148,8 @@ impl DefaultResourceMapping {
                 &map,
             ),
         );
+
+        map_block_appearances(&mut map, reg);
 
         map.set_liquid_material(main_reg.liquid_water, material_water);
 

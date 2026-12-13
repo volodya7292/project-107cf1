@@ -3,6 +3,7 @@ pub mod main_registry;
 pub mod overworld;
 pub mod physics;
 pub mod player;
+pub mod procedural_texture;
 pub mod registry;
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,7 @@ pub mod utils;
 use crate::overworld::accessor::{
     OverworldAccessor, ReadOnlyOverworldAccessor, ReadOnlyOverworldAccessorImpl,
 };
+use crate::overworld::block::Block;
 use crate::overworld::facing::Facing;
 use crate::overworld::light_state::LightLevel;
 use crate::overworld::liquid_state::LiquidState;
@@ -139,18 +141,35 @@ pub fn on_liquid_tick(
     false
 }
 
-#[inline]
-pub fn sky_light_attenuation_in_liquid(top_light: U8Vec3) -> U8Vec3 {
-    top_light.map(|v| v.saturating_sub(1))
-}
+/// Sky light levels lost per block when light travels down through liquid.
+pub const LIQUID_SKY_LIGHT_LOSS: u8 = 3;
 
 #[inline]
+pub fn sky_light_attenuation_in_liquid(top_light: U8Vec3) -> U8Vec3 {
+    top_light.map(|v| v.saturating_sub(LIQUID_SKY_LIGHT_LOSS))
+}
+
+/// Sky light of a liquid cell `liquid_depth` blocks below the topmost liquid cell (depth 0) under
+/// open sky. Matches what [`on_sky_light_tick`] settles on, down to a floor of 1.
+#[inline]
 pub fn sky_light_value_in_liquid(liquid_depth: u8) -> LightLevel {
+    let loss = (liquid_depth as u32 + 1) * LIQUID_SKY_LIGHT_LOSS as u32;
     LightLevel::from_intensity(
-        LightLevel::MAX_COMPONENT_VALUE
-            .saturating_sub(liquid_depth)
-            .max(1),
+        (LightLevel::MAX_COMPONENT_VALUE as u32)
+            .saturating_sub(loss)
+            .max(1) as u8,
     )
+}
+
+/// Applies the block's light attenuation (e.g. foliage) to light collected from its neighbours.
+/// The block's own light source is not attenuated.
+#[inline]
+fn attenuate_entering_light(block: &Block, own_source: U8Vec3, collected: U8Vec3) -> U8Vec3 {
+    let attenuation = block.light_attenuation();
+    if attenuation == 0 {
+        return collected;
+    }
+    collected.map(|v| v.saturating_sub(attenuation)).sup(&own_source)
 }
 
 pub fn on_light_tick(
@@ -188,7 +207,7 @@ pub fn on_light_tick(
             new_light = new_light.sup(&rel_curr_light);
         }
 
-        new_light
+        attenuate_entering_light(block, block_data.regular_light_source().components(), new_light)
     } else {
         U8Vec3::zeros()
     };
@@ -252,7 +271,7 @@ pub fn on_sky_light_tick(
             new_light = new_light.sup(&rel_curr_light);
         }
 
-        new_light
+        attenuate_entering_light(block, block_data.sky_light_source().components(), new_light)
     } else {
         U8Vec3::zeros()
     };

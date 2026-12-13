@@ -10,10 +10,16 @@
 #define SQRT_2 1.4142136f
 #define FLT_MAX 3.402823466e+38f
 
+// Mirrors `MATERIAL_FLAG_*` of the engine
+#define MATERIAL_FLAG_UV_MAPPED 1u
+#define MATERIAL_FLAG_CUTOUT 2u
+#define MATERIAL_FLAG_WAVES 4u
+
 struct Material {
     uint diffuse_tex_id;
     uint specular_tex_id;
     uint normal_tex_id;
+    uint flags;
     // if texture_id == -1 then the parameters below are used
     vec4 diffuse; // .a - opacity/translucency
     vec4 specular; // .a - roughness

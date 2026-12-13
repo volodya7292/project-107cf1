@@ -260,7 +260,10 @@ fn container_impl(
 
                 let mut scene = ctx.scene();
                 let mut obj = scene.object::<UIObject<()>>(&(*entity_state.value()).into());
-                if !obj.get::<MeshRenderConfigC>().is_same_static_config(&new_render_config) {
+                if !obj
+                    .get::<MeshRenderConfigC>()
+                    .is_same_static_config(&new_render_config)
+                {
                     *obj.get_mut::<MeshRenderConfigC>() = new_render_config;
                 }
                 if *obj.layout() != props.layout {

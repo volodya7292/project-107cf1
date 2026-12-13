@@ -93,13 +93,7 @@ fn crosshair_overlay(ctx: &mut UIScopeContext) {
     );
 }
 
-fn hotbar_slot(
-    local_id: &str,
-    ctx: &mut UIScopeContext,
-    idx: u32,
-    slot: HotbarSlotInfo,
-    is_selected: bool,
-) {
+fn hotbar_slot(local_id: &str, ctx: &mut UIScopeContext, idx: u32, slot: HotbarSlotInfo, is_selected: bool) {
     let border_color = if is_selected {
         Color::rgb(1.0, 0.90, 0.45).with_alpha(0.95)
     } else {
@@ -116,9 +110,11 @@ fn hotbar_slot(
                     .with_fixed_height(68.0)
                     .with_padding(Padding::equal(2.5)),
             )
-            .callbacks(ui_callbacks().on_click(Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                ctx.app().select_hotbar_slot(idx);
-            })))
+            .callbacks(ui_callbacks().on_click(Arc::new(
+                move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                    ctx.app().select_hotbar_slot(idx);
+                },
+            )))
             .background(Some(background::solid_color(border_color)))
             .corner_radius(10.0),
         move |ctx, (slot, is_selected)| {
@@ -132,7 +128,11 @@ fn hotbar_slot(
                 make_static_id!(),
                 ctx,
                 container_props_init((slot, is_selected))
-                    .layout(UILayoutC::column().with_grow().with_padding(Padding::hv(8.0, 6.0)))
+                    .layout(
+                        UILayoutC::column()
+                            .with_grow()
+                            .with_padding(Padding::hv(8.0, 6.0)),
+                    )
                     .callbacks(ui_callbacks().interaction(false))
                     .background(Some(background::solid_color(card_bg)))
                     .corner_radius(8.0),
@@ -247,7 +247,11 @@ fn health_satiety_panel(local_id: &str, ctx: &mut UIScopeContext) {
                 make_static_id!(),
                 ctx,
                 container_props()
-                    .layout(UILayoutC::new().with_fixed_size(108.0).with_align(CrossAlign::End))
+                    .layout(
+                        UILayoutC::new()
+                            .with_fixed_size(108.0)
+                            .with_align(CrossAlign::End),
+                    )
                     .callbacks(ui_callbacks().interaction(false))
                     .background(Some(backgrounds::health_indicators(
                         *player_health as f32,

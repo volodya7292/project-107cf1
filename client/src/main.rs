@@ -1,6 +1,8 @@
 mod client;
 mod default_resource_mapping;
 mod game;
+#[cfg(test)]
+mod preview;
 pub mod proto;
 mod rendering;
 mod resource_mapping;

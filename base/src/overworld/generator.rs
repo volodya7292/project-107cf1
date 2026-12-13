@@ -31,15 +31,27 @@ pub struct StructurePos {
 
 pub struct OverworldGenerator {
     seed: u64,
+    world_type: String,
     white_noise: WhiteNoise,
     main_registry: Arc<MainRegistry>,
     structure_states: ConcurrentCache<(u32, BlockPos), Arc<OnceLock<Box<dyn StructureCache>>>>,
 }
 
 impl OverworldGenerator {
+    /// Generates worlds of the default type.
     pub fn new(seed: u64, main_registry: &Arc<MainRegistry>) -> Self {
+        Self::with_world_type(seed, main_registry, MainRegistry::DEFAULT_WORLD_TYPE)
+    }
+
+    /// Generates worlds of the type registered as `world_type`.
+    pub fn with_world_type(seed: u64, main_registry: &Arc<MainRegistry>, world_type: &str) -> Self {
+        assert!(
+            main_registry.registry().world_type(world_type).is_some(),
+            "world type '{world_type}' is not registered"
+        );
         Self {
             seed,
+            world_type: world_type.to_owned(),
             white_noise: WhiteNoise::new(seed),
             main_registry: Arc::clone(main_registry),
             structure_states: ConcurrentCache::with_weigher(
@@ -47,6 +59,14 @@ impl OverworldGenerator {
                 |_, v: &Arc<OnceLock<Box<dyn StructureCache>>>| v.get().map(|v| v.size()).unwrap_or(0),
             ),
         }
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    pub fn world_type(&self) -> &str {
+        &self.world_type
     }
 
     pub fn main_registry(&self) -> &Arc<MainRegistry> {

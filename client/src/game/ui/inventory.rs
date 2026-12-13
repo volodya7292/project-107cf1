@@ -75,7 +75,11 @@ pub fn inventory_slot(
                         make_static_id!(),
                         ctx,
                         container_props_init((slot_info, is_selected))
-                            .layout(UILayoutC::column().with_grow().with_padding(Padding::hv(8.0, 7.0)))
+                            .layout(
+                                UILayoutC::column()
+                                    .with_grow()
+                                    .with_padding(Padding::hv(8.0, 7.0)),
+                            )
                             .callbacks(ui_callbacks().interaction(false))
                             .background(Some(background::solid_color(card_bg)))
                             .corner_radius(11.0),

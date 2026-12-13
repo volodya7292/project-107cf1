@@ -1,14 +1,7 @@
-/// World generation:
-/// 1. Terrain
-///   Temperature & humidity maps (perlin noise) - implicit biomes
-///   Height map (perlin noise) - terrain shape (heights)
-///   Ridge noise - rivers (various widths)
-/// 2. Ores
-/// 3. Structures
-/// 4. Features
 pub mod accessor;
 pub mod actions_storage;
 pub mod block;
+pub mod block_appearance;
 pub mod block_component;
 pub mod block_model;
 pub mod cluster_part_set;
@@ -23,6 +16,7 @@ pub mod orchestrator;
 pub mod position;
 pub mod raw_cluster;
 pub mod structure;
+pub mod worldgen;
 
 use crate::main_registry::MainRegistry;
 use crate::overworld::accessor::ReadOnlyOverworldAccessor;

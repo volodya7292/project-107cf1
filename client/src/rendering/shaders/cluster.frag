@@ -4,6 +4,7 @@
 #define FN_TEXTURE_ATLAS
 #define ENGINE_PIXEL_SHADER
 #include "../../../engine/shaders/object3d.glsl"
+#include "liquid_wave.glsl"
 
 layout(location = 0) in Output {
     vec2 tex_uv;
@@ -94,6 +95,9 @@ void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sample
     // Diffuse: use 2-tap anti-tiling close up, single fast atlas lookup at far distances
     if (mat.diffuse_tex_id == uint(-1)) {
         sampled_mat.diffuse = mat.diffuse;
+    } else if ((mat.flags & MATERIAL_FLAG_UV_MAPPED) != 0u) {
+        // Pixel art and sprites: one texture per quad, no anti-tiling
+        sampled_mat.diffuse = textureAtlas(albedoAtlas, info.tex_atlas_info.x, coord, mat.diffuse_tex_id);
     } else if (dist < 42.0) {
         sampled_mat.diffuse = textureNoTile(albedoAtlas, info.tex_atlas_info.x, triplan_coord2, mat.diffuse_tex_id);
     } else {
@@ -128,6 +132,27 @@ void main() {
     SampledMaterial mat;
     sample_material(vs_in.material_id, vs_in.tex_uv, dist, mat);
 
+#if RENDER_GBUFFER_TRANSPARENCY == 0 && RENDER_CLOSEST_DEPTHS == 0
+    // Cutout (foliage, plants). The solid depth pass discards too, so holes show what is behind.
+    if ((materials[vs_in.material_id].flags & MATERIAL_FLAG_CUTOUT) != 0u) {
+        if (mat.diffuse.a < 0.5) {
+            discard;
+        }
+        mat.diffuse.a = 1.0;
+    }
+#endif
+
+    // Liquid surfaces: shade with the slope of the same waves that move the vertices
+    bool waving = (materials[vs_in.material_id].flags & MATERIAL_FLAG_WAVES) != 0u && N.y > 0.5;
+    float waveHeight = 0.0;
+    if (waving) {
+        waveHeight = liquidWaveHeight(vs_in.world_pos.xz, info.time, LIQUID_WAVE_COUNT);
+        vec2 slope = liquidWaveSlope(vs_in.world_pos.xz, info.time);
+        // The per-pixel slope is smoother than the one-quad-per-block geometry and includes
+        // the short waves the geometry cannot show
+        N = normalize(vec3(-slope.x, 1.0, -slope.y));
+    }
+
     // Direction-independent voxel lighting (symmetric on walls, no directional light leaks without shadow maps)
     float hemi = N.y * 0.5 + 0.5;
     float skyFaceShade = mix(0.72, 1.0, hemi);
@@ -144,6 +169,14 @@ void main() {
     // Smooth voxel ambient occlusion for rich corner/crevice depth without crushing darks
     float ao = mix(0.45, 1.0, pow(clamp(vs_in.ao, 1e-4, 1.0), 1.2));
     vec3 diffuse = mat.diffuse.rgb * totalLight * ao;
+
+    if (waving) {
+        // Crests are a little lighter than troughs, and catch a glint of the sky
+        diffuse *= 1.0 + 2.2 * waveHeight;
+        vec3 skyDir = normalize(vec3(0.35, 0.8, 0.45));
+        float glint = pow(max(dot(reflect(viewRayDir, N), skyDir), 0.0), 48.0);
+        diffuse += vec3(0.9, 0.95, 1.0) * glint * 0.35 * vs_in.sky_light;
+    }
 
     // Subtle symmetric sky Fresnel on translucent surfaces (water)
     if (mat.diffuse.a < 0.99) {

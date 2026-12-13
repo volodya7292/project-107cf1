@@ -245,6 +245,11 @@ pub enum TextureAtlasType {
 }
 
 impl TextureAtlasType {
+    /// Whether the textures of this atlas hold sRGB colors (as opposed to linear data).
+    pub fn is_srgb(&self) -> bool {
+        matches!(self, TextureAtlasType::ALBEDO | TextureAtlasType::EMISSION)
+    }
+
     fn basis_decode_type(&self) -> TranscoderTextureFormat {
         match self {
             TextureAtlasType::ALBEDO | TextureAtlasType::SPECULAR | TextureAtlasType::EMISSION => {
@@ -287,12 +292,22 @@ pub(crate) struct FrameInfo {
     time: f32,
 }
 
+/// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the
+/// world-space anti-tiling projection. For pixel art and sprites.
+pub const MATERIAL_FLAG_UV_MAPPED: u32 = 1;
+/// Fragments whose diffuse alpha is below one half are discarded (foliage, plants).
+pub const MATERIAL_FLAG_CUTOUT: u32 = 2;
+/// Shades upward faces as a waving liquid surface; goes with vertices marked as waving.
+pub const MATERIAL_FLAG_WAVES: u32 = 4;
+
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct MaterialInfo {
     pub(crate) diffuse_tex_id: u32,
     pub(crate) specular_tex_id: u32,
     pub(crate) normal_tex_id: u32,
+    /// `MATERIAL_FLAG_*` bits; mirrors `Material::flags` in `common.glsl`.
+    pub(crate) flags: u32,
     pub(crate) diffuse: Vec4,
     pub(crate) specular: Vec4,
     pub(crate) emission: Vec4,
@@ -313,6 +328,7 @@ impl MaterialInfo {
             } else {
                 normal_tex_id as u32
             },
+            flags: 0,
             diffuse: Default::default(),
             specular: Default::default(),
             emission,
@@ -328,6 +344,11 @@ impl MaterialInfo {
         }
 
         info
+    }
+
+    pub fn with_flags(mut self, flags: u32) -> Self {
+        self.flags = flags;
+        self
     }
 }
 
@@ -892,11 +913,20 @@ impl MainRenderer {
         res_ref: ResourceRef,
     ) {
         let res_data = res_ref.read().unwrap();
+        self.load_basis_texture_into_atlas(texture_index, atlas_type, &res_data);
+    }
 
+    /// Loads the contents of a `.basis` file into an atlas.
+    pub fn load_basis_texture_into_atlas(
+        &mut self,
+        texture_index: u32,
+        atlas_type: TextureAtlasType,
+        res_data: &[u8],
+    ) {
         let mut t = basis_universal::Transcoder::new();
-        t.prepare_transcoding(&res_data).unwrap();
+        t.prepare_transcoding(res_data).unwrap();
 
-        let img_info = t.image_info(&res_data, 0).unwrap();
+        let img_info = t.image_info(res_data, 0).unwrap();
         let width = img_info.m_width;
         let height = img_info.m_height;
 
@@ -907,7 +937,7 @@ impl MainRenderer {
         let mipmaps: Vec<_> = (0..img_info.m_total_levels)
             .map(|i| {
                 t.transcode_image_level(
-                    &res_data,
+                    res_data,
                     atlas_type.basis_decode_type(),
                     TranscodeParameters {
                         image_index: 0,

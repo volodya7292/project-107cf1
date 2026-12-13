@@ -5,9 +5,19 @@ use base::overworld::block_model::BlockModel;
 use common::resource_file::ResourceRef;
 use engine::module::main_renderer::TextureAtlasType;
 use engine::module::main_renderer::material::MatComponent;
+use std::sync::Arc;
+
+/// Where the pixels of a texture come from.
+#[derive(Clone)]
+pub enum TextureSource {
+    /// A `.basis` file.
+    Resource(ResourceRef),
+    /// Square RGBA8 image generated at runtime.
+    Generated { size: u32, rgba: Arc<Vec<u8>> },
+}
 
 pub struct ResourceMapping {
-    textures: Vec<(TextureAtlasType, ResourceRef)>,
+    textures: Vec<(TextureAtlasType, TextureSource)>,
     materials: Vec<TextureMaterial>,
     textured_block_models: Vec<Option<TexturedBlockModel>>,
     null_textured_block_model: Option<TexturedBlockModel>,
@@ -49,10 +59,24 @@ impl ResourceMapping {
     }
 
     pub fn register_texture(&mut self, ty: TextureAtlasType, res_ref: ResourceRef) -> u16 {
+        self.register_texture_source(ty, TextureSource::Resource(res_ref))
+    }
+
+    pub fn register_generated_texture(&mut self, ty: TextureAtlasType, size: u32, rgba: Vec<u8>) -> u16 {
+        self.register_texture_source(
+            ty,
+            TextureSource::Generated {
+                size,
+                rgba: Arc::new(rgba),
+            },
+        )
+    }
+
+    fn register_texture_source(&mut self, ty: TextureAtlasType, source: TextureSource) -> u16 {
         if self.textures.len() == Self::MAX_TEXTURES as usize {
             panic!("Maximum number of textures is reached!");
         }
-        self.textures.push((ty, res_ref));
+        self.textures.push((ty, source));
         (self.textures.len() - 1).try_into().unwrap()
     }
 
@@ -99,7 +123,7 @@ impl ResourceMapping {
         self.item_visuals[item_id as usize].as_ref()
     }
 
-    pub fn textures(&self) -> &[(TextureAtlasType, ResourceRef)] {
+    pub fn textures(&self) -> &[(TextureAtlasType, TextureSource)] {
         &self.textures
     }
 

@@ -1,10 +1,12 @@
 use crate::resource_mapping::ResourceMapping;
+use base::overworld::block_appearance::QuadScatter;
 use base::overworld::block_model;
-use base::overworld::block_model::{BlockModel, ContentType, Quad};
+use base::overworld::block_model::{BlockModel, ContentType, MAX_MODEL_OVERHANG, Quad};
 use base::overworld::facing::Facing;
 use base::overworld::occluder::Occluder;
 use base::overworld::raw_cluster::RawCluster;
 use base::physics::aabb::AABB;
+use base::procedural_texture::Orientation;
 use bit_vec::BitVec;
 use common::glm;
 use common::glm::{U32Vec2, U32Vec3, UVec4, Vec2, Vec3};
@@ -21,12 +23,18 @@ pub struct PackedVertex {
 }
 attributes_impl!(PackedVertex, pack1, pack2);
 
+/// Packed positions cover the cluster plus this margin on every side, so block models may reach
+/// outside their block. Mirrored by `POSITION_MARGIN` in `cluster.vert`.
+const POSITION_MARGIN: f32 = MAX_MODEL_OVERHANG;
+const POSITION_RANGE: f32 = RawCluster::SIZE as f32 + 2.0 * POSITION_MARGIN;
+
 impl VertexPositionImpl for PackedVertex {
     fn position(&self) -> Vec3 {
+        let unpack = |v: u32| (v & 0xffff) as f32 / 65535.0 * POSITION_RANGE - POSITION_MARGIN;
         Vec3::new(
-            ((self.pack1[0] >> 16) & 0xffff) as f32 / 65535.0 * (RawCluster::SIZE as f32),
-            (self.pack1[0] & 0xffff) as f32 / 65535.0 * (RawCluster::SIZE as f32),
-            ((self.pack1[1] >> 16) & 0xffff) as f32 / 65535.0 * (RawCluster::SIZE as f32),
+            unpack(self.pack1[0] >> 16),
+            unpack(self.pack1[0]),
+            unpack(self.pack1[1] >> 16),
         )
     }
 }
@@ -40,11 +48,17 @@ pub struct Vertex {
     pub lighting: u16,
     pub sky_lighting: u16,
     pub material_id: u32,
+    /// Moves with the waves of a liquid surface.
+    pub waving: bool,
+    /// Moves in the wind.
+    pub swaying: bool,
 }
 
 impl Vertex {
     pub fn pack(&self) -> PackedVertex {
-        let enc_pos: U32Vec3 = glm::convert_unchecked(self.position / (RawCluster::SIZE as f32) * 65535.0);
+        let enc_pos: U32Vec3 = glm::convert_unchecked(
+            (self.position.add_scalar(POSITION_MARGIN) / POSITION_RANGE * 65535.0).map(f32::round),
+        );
         // 254 (instead of 255) for proper precision of zeros
         let enc_normal: U32Vec3 = glm::convert_unchecked(glm::clamp(
             &(self.normal.add_scalar(1.0) * 254.0 / 2.0),
@@ -59,11 +73,39 @@ impl Vertex {
             ((enc_normal[2] & 0xff) << 24) | ((self.ao as u32 & 0xff) << 16) | (self.material_id & 0xffff);
         let pack1_3 = ((enc_tex_uv[0] & 0xffff) << 16) | (enc_tex_uv[1] & 0xffff);
 
-        let pack2_4 = self.lighting as u32 | ((self.sky_lighting as u32) << 16);
+        // Light levels use 15 bits each, which leaves bits 15 and 31 for the motion flags
+        debug_assert!(self.lighting < 1 << 15 && self.sky_lighting < 1 << 15);
+        let pack2_4 = self.lighting as u32
+            | ((self.waving as u32) << 15)
+            | ((self.sky_lighting as u32) << 16)
+            | ((self.swaying as u32) << 31);
 
         PackedVertex {
             pack1: UVec4::new(pack1_0, pack1_1, pack1_2, pack1_3),
             pack2: pack2_4,
+        }
+    }
+}
+
+#[cfg(test)]
+impl PackedVertex {
+    /// Decodes the vertex like `cluster.vert` does. Light levels stay packed (5 bits per channel).
+    pub fn unpack(&self) -> Vertex {
+        let [p0, p1, p2, p3] = [self.pack1.x, self.pack1.y, self.pack1.z, self.pack1.w];
+        let position =
+            Vec3::new((p0 >> 16) as f32, (p0 & 0xffff) as f32, (p1 >> 16) as f32) / 65535.0 * POSITION_RANGE;
+        let normal =
+            Vec3::new(((p1 >> 8) & 0xff) as f32, (p1 & 0xff) as f32, (p2 >> 24) as f32) / 254.0 * 2.0;
+        Vertex {
+            position: position.add_scalar(-POSITION_MARGIN),
+            normal: normal.add_scalar(-1.0),
+            tex_uv: Vec2::new((p3 >> 16) as f32, (p3 & 0xffff) as f32) / 65535.0 * 64.0,
+            ao: ((p2 >> 16) & 0xff) as u8,
+            lighting: (self.pack2 & 0x7fff) as u16,
+            sky_lighting: ((self.pack2 >> 16) & 0x7fff) as u16,
+            material_id: p2 & 0xffff,
+            waving: (self.pack2 >> 15) & 1 != 0,
+            swaying: self.pack2 >> 31 != 0,
         }
     }
 }
@@ -113,6 +155,31 @@ impl Default for QuadTexUV {
 pub struct TexturedQuad {
     pub vertices: [Vertex; 4],
     pub transparent: bool,
+    /// How the quad's texture may be turned per block; see [`orient_uvs`].
+    pub orientation: Orientation,
+}
+
+/// Turns the UVs of a quad into one of the variants `orientation` allows, chosen by `choice`.
+/// UVs must span the unit square.
+pub fn orient_uvs(vertices: &mut [Vertex; 4], orientation: Orientation, choice: u32) {
+    let (flip_u, flip_v, transpose) = match orientation {
+        Orientation::Fixed => return,
+        Orientation::MirrorX => (choice & 1 != 0, false, false),
+        Orientation::Mirror => (choice & 1 != 0, choice & 2 != 0, false),
+        Orientation::Free => (choice & 1 != 0, choice & 2 != 0, choice & 4 != 0),
+    };
+    for vertex in vertices {
+        let uv = &mut vertex.tex_uv;
+        if flip_u {
+            uv.x = 1.0 - uv.x;
+        }
+        if flip_v {
+            uv.y = 1.0 - uv.y;
+        }
+        if transpose {
+            *uv = Vec2::new(uv.y, uv.x);
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -142,6 +209,13 @@ impl QuadMaterial {
     }
 }
 
+/// [`QuadScatter`] with the material of its quads.
+#[derive(Copy, Clone)]
+pub struct TexturedScatter {
+    pub layout: QuadScatter,
+    pub material_id: u32,
+}
+
 pub struct TexturedBlockModel {
     content_type: ContentType,
     quads: Vec<TexturedQuad>,
@@ -152,6 +226,7 @@ pub struct TexturedBlockModel {
     occluder: Occluder,
     quads_transparency: BitVec,
     merge_enabled: bool,
+    scatter: Option<TexturedScatter>,
     aabbs: Vec<AABB>,
 }
 
@@ -174,6 +249,7 @@ impl TexturedBlockModel {
                 .map(|m| res_map.get_material(m.material_id).unwrap().translucent())
                 .collect(),
             merge_enabled: true,
+            scatter: None,
             aabbs: model.aabbs().to_vec(),
         };
 
@@ -215,7 +291,7 @@ impl TexturedBlockModel {
                     .get_material(quad_materials[range.start + i].material_id)
                     .unwrap();
 
-                if block_model::quad_occludes_side(q) && mat.translucent() {
+                if block_model::quad_occludes_side(q) && mat.see_through() {
                     tex_model.occluder.clear_side(facing);
                     break;
                 }
@@ -272,6 +348,8 @@ impl TexturedBlockModel {
                         lighting: 0,
                         sky_lighting: 0,
                         material_id,
+                        waving: false,
+                        swaying: false,
                     })
                     .collect();
 
@@ -280,6 +358,7 @@ impl TexturedBlockModel {
                 TexturedQuad {
                     vertices: tex_vertices.into_inner().unwrap(),
                     transparent: mat.translucent(),
+                    orientation: mat.orientation(),
                 }
             })
             .collect();
@@ -291,6 +370,16 @@ impl TexturedBlockModel {
     pub fn with_merge(mut self, merge_enabled: bool) -> Self {
         self.merge_enabled = merge_enabled;
         self
+    }
+
+    /// Adds quads the mesher scatters at random around the free sides of each block.
+    pub fn with_scatter(mut self, scatter: Option<TexturedScatter>) -> Self {
+        self.scatter = scatter;
+        self
+    }
+
+    pub fn scatter(&self) -> Option<&TexturedScatter> {
+        self.scatter.as_ref()
     }
 
     pub fn merge_enabled(&self) -> bool {
@@ -327,5 +416,80 @@ impl TexturedBlockModel {
 
     pub fn is_opaque(&self) -> bool {
         self.occluder.is_full()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_quad() -> [Vertex; 4] {
+        let uvs = QuadTexUV::default().0;
+        std::array::from_fn(|i| Vertex {
+            tex_uv: uvs[i],
+            ..Default::default()
+        })
+    }
+
+    fn variants(orientation: Orientation) -> usize {
+        let mut seen: Vec<[(i32, i32); 4]> = (0..64)
+            .map(|choice| {
+                let mut quad = unit_quad();
+                orient_uvs(&mut quad, orientation, choice);
+                // Every variant still maps the corners onto the corners of the texture
+                quad.map(|v| {
+                    assert!([0.0, 1.0].contains(&v.tex_uv.x) && [0.0, 1.0].contains(&v.tex_uv.y));
+                    (v.tex_uv.x as i32, v.tex_uv.y as i32)
+                })
+            })
+            .collect();
+        seen.sort();
+        seen.dedup();
+        for corners in &seen {
+            let mut sorted = corners.to_vec();
+            sorted.sort();
+            assert_eq!(sorted, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        }
+        seen.len()
+    }
+
+    #[test]
+    fn orientations_offer_the_expected_variants() {
+        assert_eq!(variants(Orientation::Fixed), 1);
+        assert_eq!(variants(Orientation::MirrorX), 2);
+        assert_eq!(variants(Orientation::Mirror), 4);
+        assert_eq!(variants(Orientation::Free), 8);
+    }
+
+    #[test]
+    fn mirror_x_keeps_the_up_direction() {
+        for choice in 0..8 {
+            let mut quad = unit_quad();
+            orient_uvs(&mut quad, Orientation::MirrorX, choice);
+            for (turned, original) in quad.iter().zip(unit_quad()) {
+                assert_eq!(turned.tex_uv.y, original.tex_uv.y);
+            }
+        }
+    }
+
+    #[test]
+    fn positions_outside_the_block_survive_packing() {
+        let size = RawCluster::SIZE as f32;
+        for position in [
+            Vec3::new(-0.3, 0.0, size + 0.3),
+            Vec3::new(size, size * 0.5, -1.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(7.25, size + 1.0, 3.5),
+        ] {
+            let vertex = Vertex {
+                position,
+                ..Default::default()
+            };
+            let unpacked = vertex.pack().position();
+            assert!(
+                (unpacked - position).norm() < 1e-3,
+                "{position:?} -> {unpacked:?}"
+            );
+        }
     }
 }

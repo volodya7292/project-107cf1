@@ -1,4 +1,4 @@
-use crate::rendering::textured_block_model::{PackedVertex, Vertex};
+use crate::rendering::textured_block_model::{PackedVertex, TexturedScatter, Vertex, orient_uvs};
 use crate::resource_mapping::ResourceMapping;
 use base::overworld::accessor::ClusterNeighbourhoodAccessor;
 use base::overworld::facing::Facing;
@@ -27,7 +27,9 @@ pub trait ClusterMeshBuilder {
     fn build_mesh(&self, device: &Arc<vkw::Device>, res_map: &ResourceMapping) -> ClusterMeshes;
 }
 
-/// Returns a corner and two sides corresponding to the specified vertex on the given block and facing.
+/// Ambient occlusion of a face vertex, from the two side blocks and the corner block in front of
+/// the face next to it: 255 when none occludes, one step darker per occluder, and fully dark when
+/// both sides occlude (the corner is hidden then).
 #[inline]
 fn calculate_ao(
     accessor: &ClusterNeighbourhoodAccessor,
@@ -75,7 +77,23 @@ fn calculate_ao(
         registry.get_block(v.block_id()).unwrap().occluder()
     });
 
-    (corner_occluder.is_empty() && side1_occluder.is_empty() && side2_occluder.is_empty()) as u8 * 255
+    let (side1, side2, corner) = (
+        !side1_occluder.is_empty(),
+        !side2_occluder.is_empty(),
+        !corner_occluder.is_empty(),
+    );
+    let level = if side1 && side2 {
+        0
+    } else {
+        3 - (side1 as u8 + side2 as u8 + corner as u8)
+    };
+    level * 85
+}
+
+/// How bright a vertex appears, to choose the diagonal of its quad.
+fn vertex_brightness(v: &Vertex) -> u32 {
+    let light = |raw: u16| ((raw >> 10) & 0x1f) as u32 + ((raw >> 5) & 0x1f) as u32 + (raw & 0x1f) as u32;
+    (v.ao as u32 + 1) * (light(v.lighting) + light(v.sky_lighting) + 1)
 }
 
 #[inline]
@@ -279,6 +297,7 @@ fn construct_liquid_quad(
     facing: Facing,
     light_level: LightLevel,
     sky_light_level: LightLevel,
+    is_surface: bool,
     vertices: &mut Vec<PackedVertex>,
 ) {
     const P000: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -356,9 +375,114 @@ fn construct_liquid_quad(
             lighting,
             sky_lighting,
             material_id,
+            // Only the upper edge of a surface cell moves; the bottom stays attached
+            waving: is_surface && pos.y > 0.0,
+            swaying: false,
         }
         .pack()
     }));
+}
+
+/// Small deterministic random stream for per-block variation.
+struct BlockRng(u32);
+
+impl BlockRng {
+    fn next(&mut self) -> u32 {
+        self.0 = self.0.wrapping_add(0x9e3779b9);
+        let mut h = self.0;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846ca68b);
+        h ^ (h >> 16)
+    }
+
+    /// Uniform in `[lo, hi)`.
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * (self.next() >> 8) as f32 / (1 << 24) as f32
+    }
+}
+
+/// Places the quads of `scatter` in the block at `pos`: every block gets its own positions,
+/// turns, tilts and sizes.
+fn gen_scattered_quads(
+    accessor: &ClusterNeighbourhoodAccessor,
+    pos: &RelativeBlockPos,
+    scatter: &TexturedScatter,
+    vertices: &mut Vec<PackedVertex>,
+) {
+    use std::f32::consts::{PI, TAU};
+
+    let state = accessor.get_block(pos).unwrap();
+    let posf: Vec3 = glm::convert(pos.0);
+    let layout = &scatter.layout;
+    let mut rng = BlockRng(face_variant(pos, 16));
+    let first_turn = rng.range(0.0, TAU);
+
+    for i in 0..layout.count {
+        let mut jitter = |amount: f32| rng.range(-amount, amount);
+        let center = Vec3::from_element(0.5)
+            + Vec3::new(
+                jitter(layout.spread),
+                jitter(layout.spread),
+                jitter(layout.spread),
+            );
+
+        // Turns are spread evenly over half a circle (quads are two-sided) and then disturbed,
+        // so the block looks filled from every direction
+        let step = PI / layout.count as f32;
+        let turn = first_turn + i as f32 * step + jitter(step * 0.35);
+        let tilt = jitter(layout.tilt);
+        let half = rng.range(layout.size.0, layout.size.1) * 0.5;
+        let right = Vec3::new(turn.cos(), 0.0, turn.sin());
+        let up = Vec3::new(-turn.sin() * tilt.sin(), tilt.cos(), turn.cos() * tilt.sin());
+
+        // Each quad shows the texture mirrored differently
+        let flips = rng.next();
+        let (u0, u1) = if flips & 1 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        let (v0, v1) = if flips & 2 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
+
+        // Strip order: top-left, bottom-left, top-right, bottom-right
+        let corners = [
+            (center - right * half + up * half, Vec2::new(u0, v0)),
+            (center - right * half - up * half, Vec2::new(u0, v1)),
+            (center + right * half + up * half, Vec2::new(u1, v0)),
+            (center + right * half - up * half, Vec2::new(u1, v1)),
+        ];
+        // Both windings, so the quad is visible from either side
+        for order in [[0, 1, 2, 3], [2, 3, 0, 1]] {
+            let quad = order.map(|c| corners[c]);
+            let normal = common::utils::calc_triangle_normal(&quad[0].0, &quad[1].0, &quad[2].0);
+            vertices.extend(quad.map(|(position, tex_uv)| {
+                Vertex {
+                    position: posf + position,
+                    normal,
+                    tex_uv,
+                    ao: u8::MAX,
+                    // Lit like the block's own cell
+                    lighting: state.regular_light_state().raw(),
+                    sky_lighting: state.sky_light_state().raw(),
+                    material_id: scatter.material_id,
+                    waving: false,
+                    swaying: layout.sway,
+                }
+                .pack()
+            }));
+        }
+    }
+}
+
+/// Pseudo-random number per block face, used to vary the orientation of its texture.
+fn face_variant(pos: &RelativeBlockPos, face: u32) -> u32 {
+    let mut h = (pos.0.x as u32).wrapping_mul(0x9e3779b1)
+        ^ (pos.0.y as u32).wrapping_mul(0x85ebca6b)
+        ^ (pos.0.z as u32).wrapping_mul(0xc2b2ae35)
+        ^ face.wrapping_mul(0x27d4eb2f);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a2d39);
+    h ^ (h >> 15)
 }
 
 fn gen_block_vertices(
@@ -396,8 +520,22 @@ fn gen_block_vertices(
         return;
     }
 
+    // Quads inside a block cannot be seen when the same block surrounds it on all sides
+    // (the inside of a tree crown)
+    let enclosed_by_same = Facing::DIRECTIONS.iter().all(|dir| {
+        accessor
+            .get_block(&pos.offset(dir))
+            .is_some_and(|neighbour| neighbour.block_id() == state.block_id())
+    });
+
+    if let Some(scatter) = model.scatter()
+        && !enclosed_by_same
+    {
+        gen_scattered_quads(accessor, pos, scatter, vertices);
+    }
+
     // Generate inner faces
-    if !block.is_model_invisible() && !model.get_inner_quads().is_empty() {
+    if !block.is_model_invisible() && !model.get_inner_quads().is_empty() && !enclosed_by_same {
         // TODO: REMOVE: For inner quads use the light level of the current block
         // let aligned_pos = pos.add_scalar(1);
         // let index = aligned_block_index(&glm::convert_unchecked(aligned_pos));
@@ -405,21 +543,19 @@ fn gen_block_vertices(
 
         for quad in model.get_inner_quads() {
             let mut quad_vertices = quad.vertices;
+            orient_uvs(&mut quad_vertices, quad.orientation, face_variant(pos, 6));
             let normal = common::utils::calc_triangle_normal(
                 &quad_vertices[0].position,
                 &quad_vertices[1].position,
                 &quad_vertices[2].position,
             );
 
-            let closest_facing = Facing::from_normal_closest(&normal);
-            let regular_lighting =
-                calc_quad_lighting(accessor, pos, &quad_vertices, closest_facing, LightType::Regular);
-            let sky_lighting =
-                calc_quad_lighting(accessor, pos, &quad_vertices, closest_facing, LightType::Sky);
-
-            for ((vert, regular), sky) in quad_vertices.iter_mut().zip(regular_lighting).zip(sky_lighting) {
-                vert.lighting = regular;
-                vert.sky_lighting = sky;
+            // Quads inside the block are lit by the block's own cell and not occluded by neighbours.
+            // Sampling a neighbour instead would darken them next to walls.
+            for vert in &mut quad_vertices {
+                vert.ao = u8::MAX;
+                vert.lighting = state.regular_light_state().raw();
+                vert.sky_lighting = state.sky_light_state().raw();
             }
 
             let vertices_vec = if quad.transparent {
@@ -436,6 +572,12 @@ fn gen_block_vertices(
             }
         }
     }
+
+    // Liquid with air above it has a free surface that waves
+    let liquid_is_surface = contains_liquid
+        && accessor
+            .get_block(&pos.offset(Facing::PositiveY.direction()))
+            .is_none_or(|above| above.liquid_state().level() == 0);
 
     // Generate side faces
     for i in 0..6 {
@@ -462,6 +604,7 @@ fn gen_block_vertices(
                     facing,
                     state.regular_light_state(),
                     state.sky_light_state(),
+                    liquid_is_surface,
                     vertices_translucent,
                 );
             }
@@ -503,6 +646,7 @@ fn gen_block_vertices(
         // Render model side faces
         for quad in model.get_quads_by_facing(facing) {
             let mut quad_vertices = quad.vertices;
+            orient_uvs(&mut quad_vertices, quad.orientation, face_variant(pos, i as u32));
 
             let normal = common::utils::calc_triangle_normal(
                 &quad_vertices[0].position,
@@ -525,9 +669,10 @@ fn gen_block_vertices(
                 v.sky_lighting = sky_light;
             }
 
-            if quad_vertices[1].ao != quad_vertices[2].ao
-                || quad_vertices[1].lighting != quad_vertices[2].lighting
-            {
+            // The triangles share the diagonal 1-2. Running it between the brighter corners makes
+            // a dark corner fade out evenly instead of in a streak along the diagonal.
+            let brightness = quad_vertices.map(|v| vertex_brightness(&v));
+            if brightness[0] + brightness[3] > brightness[1] + brightness[2] {
                 let vc = quad_vertices;
                 quad_vertices[1] = vc[0];
                 quad_vertices[3] = vc[1];
@@ -546,27 +691,37 @@ fn gen_block_vertices(
     }
 }
 
-impl ClusterMeshBuilder for ClusterNeighbourhoodAccessor {
-    fn build_mesh(&self, device: &Arc<vkw::Device>, res_map: &ResourceMapping) -> ClusterMeshes {
-        let mut vertices = Vec::<PackedVertex>::with_capacity(RawCluster::VOLUME * 8);
-        let mut vertices_translucent = Vec::<PackedVertex>::with_capacity(RawCluster::VOLUME * 8);
-        let mut liquid_cache = LiquidHeightsCache::default();
+/// Vertices of the solid and the translucent mesh of the accessor's center cluster: four per
+/// quad, drawn as the triangles `0 2 1` and `2 3 1`.
+pub(crate) fn cluster_vertices(
+    accessor: &ClusterNeighbourhoodAccessor,
+    res_map: &ResourceMapping,
+) -> (Vec<PackedVertex>, Vec<PackedVertex>) {
+    let mut vertices = Vec::<PackedVertex>::with_capacity(RawCluster::VOLUME * 8);
+    let mut vertices_translucent = Vec::<PackedVertex>::with_capacity(RawCluster::VOLUME * 8);
+    let mut liquid_cache = LiquidHeightsCache::default();
 
-        for x in 0..RawCluster::SIZE {
-            for y in 0..RawCluster::SIZE {
-                for z in 0..RawCluster::SIZE {
-                    let pos = I32Vec3::new(x as i32, y as i32, z as i32);
-                    gen_block_vertices(
-                        self,
-                        res_map,
-                        &RelativeBlockPos(pos),
-                        &mut liquid_cache,
-                        &mut vertices,
-                        &mut vertices_translucent,
-                    );
-                }
+    for x in 0..RawCluster::SIZE {
+        for y in 0..RawCluster::SIZE {
+            for z in 0..RawCluster::SIZE {
+                let pos = I32Vec3::new(x as i32, y as i32, z as i32);
+                gen_block_vertices(
+                    accessor,
+                    res_map,
+                    &RelativeBlockPos(pos),
+                    &mut liquid_cache,
+                    &mut vertices,
+                    &mut vertices_translucent,
+                );
             }
         }
+    }
+    (vertices, vertices_translucent)
+}
+
+impl ClusterMeshBuilder for ClusterNeighbourhoodAccessor {
+    fn build_mesh(&self, device: &Arc<vkw::Device>, res_map: &ResourceMapping) -> ClusterMeshes {
+        let (vertices, vertices_translucent) = cluster_vertices(self, res_map);
 
         let mut indices = vec![0; vertices.len() / 4 * 6];
         let mut indices_translucent = vec![0; vertices_translucent.len() / 4 * 6];

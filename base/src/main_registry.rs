@@ -1,8 +1,10 @@
+pub mod content;
+
+use crate::overworld::worldgen::presets;
+
 use crate::overworld::block::{BlockBuilder, BlockState, BlockStateArchetype};
 use crate::overworld::block_model::BlockModel;
 use crate::overworld::item::Item;
-use crate::overworld::structure::world::Biome;
-use crate::overworld::structure::world::biome::{MeanHumidity, MeanTemperature};
 use crate::overworld::structure::{Structure, world};
 use crate::overworld::{block, block_model};
 use crate::physics::aabb::AABB;
@@ -46,6 +48,9 @@ macro_rules! add_getters {
 }
 
 impl MainRegistry {
+    /// The world type new overworlds are generated as.
+    pub const DEFAULT_WORLD_TYPE: &'static str = "overworld";
+
     pub fn init() -> Arc<MainRegistry> {
         let mut reg = Registry::new();
 
@@ -53,6 +58,15 @@ impl MainRegistry {
         // ----------------------------------------------------------------------------------------------------
         let model_cube = reg.register_block_model(BlockModel::new(
             &block_model::cube_quads(Vec3::from_element(0.0), Vec3::from_element(1.0)),
+            &[AABB::new(DVec3::from_element(0.0), DVec3::from_element(1.0))],
+        ));
+
+        // Plants: crossed sprites without collision
+        let model_cross = reg.register_block_model(BlockModel::new(&block_model::cross_quads(), &[]));
+
+        // Foliage: a full collision box without quads of its own
+        let model_foliage = reg.register_block_model(BlockModel::new(
+            &[],
             &[AABB::new(DVec3::from_element(0.0), DVec3::from_element(1.0))],
         ));
 
@@ -81,76 +95,28 @@ impl MainRegistry {
             BlockState::new(id, TestStatefulBlock { go: 0, go2: 0 })
         };
 
+        // Terrain blocks: world generation and clients look these up by name
+        content::register_terrain_blocks(
+            &mut reg,
+            &content::TerrainModels {
+                solid: model_cube,
+                foliage: model_foliage,
+                plant: model_cross,
+            },
+        );
+
         // Liquids
         // ----------------------------------------------------------------------------------------------------
-        let liquid_water = reg.register_liquid();
+        let liquid_water = reg.register_named_liquid("water");
 
         // Items
         // ----------------------------------------------------------------------------------------------------
         let item_block_default = reg.register_item(Item::new());
 
-        // Biomes
+        // World types
         // ----------------------------------------------------------------------------------------------------
-        let _biome_tundra = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg30..=MeanTemperature::TPos7,
-            MeanHumidity::H0..=MeanHumidity::H25,
-            0.0..=1.0,
-        ));
-        let _biome_taiga = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg15..=MeanTemperature::TPos15,
-            MeanHumidity::H0..=MeanHumidity::H37,
-            0.0..=1.0,
-        ));
-        let _biome_temperate_deciduous_forest = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg7..=MeanTemperature::TPos22,
-            MeanHumidity::H12..=MeanHumidity::H50,
-            0.0..=1.0,
-        ));
-        let _biome_temperate_rain_forest = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg7..=MeanTemperature::TPos22,
-            MeanHumidity::H50..=MeanHumidity::H75,
-            0.0..=1.0,
-        ));
-        let _biome_tropical_rain_forest = reg.register_biome(Biome::new(
-            MeanTemperature::TPos15..=MeanTemperature::TPos30,
-            MeanHumidity::H62..=MeanHumidity::H100,
-            0.0..=1.0,
-        ));
-        let _biome_savanna = reg.register_biome(Biome::new(
-            MeanTemperature::TPos15..=MeanTemperature::TPos30,
-            MeanHumidity::H12..=MeanHumidity::H62,
-            0.0..=1.0,
-        ));
-        let _biome_chaparral = reg.register_biome(Biome::new(
-            MeanTemperature::TPos7..=MeanTemperature::TPos22,
-            MeanHumidity::H12..=MeanHumidity::H37,
-            0.0..=1.0,
-        ));
-        let _biome_grassland = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg7..=MeanTemperature::TPos22,
-            MeanHumidity::H0..=MeanHumidity::H37,
-            0.0..=1.0,
-        ));
-        let _biome_desert = reg.register_biome(Biome::new(
-            MeanTemperature::T0..=MeanTemperature::TPos22,
-            MeanHumidity::H0..=MeanHumidity::H25,
-            0.0..=1.0,
-        ));
-        let _biome_subtropical_desert = reg.register_biome(Biome::new(
-            MeanTemperature::TPos15..=MeanTemperature::TPos30,
-            MeanHumidity::H0..=MeanHumidity::H25,
-            0.0..=1.0,
-        ));
-        let _biome_ocean = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg30..=MeanTemperature::TPos30,
-            MeanHumidity::H0..=MeanHumidity::H100,
-            -1.0..=0.0,
-        ));
-        let _biome_coast = reg.register_biome(Biome::new(
-            MeanTemperature::TNeg30..=MeanTemperature::TPos30,
-            MeanHumidity::H0..=MeanHumidity::H100,
-            0.0..=0.02,
-        ));
+        reg.register_world_type(Self::DEFAULT_WORLD_TYPE, presets::overworld);
+        reg.register_world_type("flat", presets::flat);
 
         // Structures
         // ----------------------------------------------------------------------------------------------------

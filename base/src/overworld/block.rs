@@ -16,6 +16,7 @@ pub struct Block {
     event_handlers: EventHandlers,
     active_by_default: bool,
     can_pass_light: bool,
+    light_attenuation: u8,
     can_pass_liquid: bool,
 }
 
@@ -28,6 +29,7 @@ impl Default for Block {
             event_handlers: Default::default(),
             active_by_default: false,
             can_pass_light: false,
+            light_attenuation: 0,
             can_pass_liquid: false,
         }
     }
@@ -66,6 +68,11 @@ impl Block {
         self.can_pass_light
     }
 
+    /// Light levels lost when light enters this block (only meaningful if it passes light).
+    pub fn light_attenuation(&self) -> u8 {
+        self.light_attenuation
+    }
+
     pub fn can_pass_liquid(&self) -> bool {
         self.can_pass_liquid
     }
@@ -76,6 +83,7 @@ pub struct BlockBuilder {
     transparent: bool,
     active_by_default: bool,
     can_pass_light: bool,
+    light_attenuation: u8,
     can_pass_liquid: bool,
     model_id: u16,
     event_handlers: EventHandlers,
@@ -87,6 +95,7 @@ impl BlockBuilder {
             transparent: false,
             active_by_default: false,
             can_pass_light: false,
+            light_attenuation: 0,
             can_pass_liquid: false,
             model_id,
             event_handlers: Default::default(),
@@ -113,6 +122,12 @@ impl BlockBuilder {
         self
     }
 
+    /// Light levels lost when light enters the block, e.g. for foliage.
+    pub fn with_light_attenuation(mut self, attenuation: u8) -> Self {
+        self.light_attenuation = attenuation;
+        self
+    }
+
     pub fn with_can_pass_liquid(mut self, can_pass_liquid: bool) -> Self {
         self.can_pass_liquid = can_pass_liquid;
         self
@@ -134,6 +149,7 @@ impl BlockBuilder {
             event_handlers: self.event_handlers,
             active_by_default: self.active_by_default,
             can_pass_light: self.can_pass_light,
+            light_attenuation: self.light_attenuation,
             can_pass_liquid: self.can_pass_liquid,
         }
     }
