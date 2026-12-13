@@ -9,7 +9,11 @@ fn main() {
     println!("cargo:rerun-if-changed=res/");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let target_dir = out_dir.parent().unwrap().parent().unwrap().parent().unwrap();
+    let target_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|name| name == "build"))
+        .and_then(|p| p.parent())
+        .expect("failed to locate cargo profile directory from OUT_DIR");
 
     common::shader_compiler::compile_shader_bundles(
         Path::new("src/rendering/shaders"),
