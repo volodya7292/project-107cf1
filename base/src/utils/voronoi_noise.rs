@@ -1,7 +1,7 @@
 use crate::utils::white_noise::WhiteNoise;
 use common::glm;
 use glm::{DVec2, I64Vec2};
-use rand::Rng;
+use rand::RngExt;
 use std::ops::Range;
 
 const MIN_DIST_BETWEEN_POINTS: f64 = 0.2;

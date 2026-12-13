@@ -20,7 +20,7 @@ use common::types::ConcurrentCache;
 use common::types::ConcurrentCacheExt;
 use noise;
 use noise::{NoiseFn, Seedable};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use rand_distr::num_traits::Zero;
 use rstar::{Envelope, Point, RTree};
 use smallvec::SmallVec;
@@ -191,7 +191,7 @@ impl WorldState {
                 for h in (MeanHumidity::MIN as i32)..=max_h {
                     for a in -10..=10 {
                         if biomes_by_climate
-                            .locate_at_point(&[t as f32, h as f32, a as f32 / 10.0])
+                            .locate_at_point([t as f32, h as f32, a as f32 / 10.0])
                             .is_none()
                         {
                             panic!("No biome at T{} H{} climate!", t, h);
@@ -348,7 +348,7 @@ impl WorldState {
 
         let biomes: SmallVec<[u32; 16]> = self
             .biomes_by_climate
-            .locate_all_at_point(&[temp, humidity, raw_altitude])
+            .locate_all_at_point([temp, humidity, raw_altitude])
             .map(|v| v.biome_id)
             .collect();
 

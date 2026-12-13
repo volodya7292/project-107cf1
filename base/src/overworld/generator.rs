@@ -7,7 +7,7 @@ use bit_vec::BitVec;
 use common::glm::I64Vec3;
 use common::types::ConcurrentCache;
 use common::types::ConcurrentCacheExt;
-use rand::Rng;
+use rand::RngExt;
 use rand_distr::num_traits::Zero;
 use std::any::Any;
 use std::collections::VecDeque;

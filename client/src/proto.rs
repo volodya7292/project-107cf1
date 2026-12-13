@@ -7,7 +7,7 @@ use base::utils::voronoi_noise::VoronoiNoise2D;
 use base::utils::white_noise::WhiteNoise;
 use common::glm::{DVec2, DVec3, DVec4, I64Vec2, I64Vec3, Vec3};
 use common::{glm, image};
-use rand::Rng;
+use rand::RngExt;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -199,7 +199,7 @@ pub fn make_climate_graph_image(registry: &Arc<Registry>) {
 
         let r = world
             .biomes_by_climate()
-            .locate_all_at_point(&[t as f32, h as f32, 0.5])
+            .locate_all_at_point([t as f32, h as f32, 0.5])
             .map(|v| {
                 let rng_state = white_noise.state().next(v.biome_id as u64);
                 let mut rng = rng_state.rng();

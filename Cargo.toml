@@ -25,21 +25,20 @@ lazy_static = "1.5"
 entity_data = { version = "1.12", features = ["rayon"] }
 glob = "0.3"
 byteorder = "1.5"
-postcard = { version = "1.1", features = ["use-std"] }
-indexmap = "2.13"
+postcard = { version = "1.2", features = ["use-std"] }
+indexmap = "2.15"
 moka = { version = "0.12", features = ["sync"] }
 ahash = "0.8"
-parking_lot = { version = "0.12", features = [
+parking_lot = { version = "0.13", features = [
     "arc_lock",
-    "hardware-lock-elision",
     "deadlock_detection",
 ] }
-rayon = "1.11"
-nalgebra = "0.34"
-nalgebra-glm = "0.20"
+rayon = "1.12"
+nalgebra = "0.35"
+nalgebra-glm = "0.21"
 tokio = { version = "1", features = ["rt", "time", "sync", "parking_lot"] }
-futures-lite = "2.6"
-bumpalo = "3.19"
+futures-lite = "2.7"
+bumpalo = "3.20"
 index-pool = "1.0"
 ring = "0.17"
 image = { version = "0.25", default-features = false, features = [
@@ -47,33 +46,33 @@ image = { version = "0.25", default-features = false, features = [
     "jpeg",
 ] }
 noise = { version = "0.9", default-features = false }
-rand = "0.9"
-rand_distr = "0.5"
+rand = "0.10"
+rand_distr = "0.6"
 approx = "0.5"
-smallvec = { version = "1.15", features = ["const_generics"] }
-bit-vec = "0.8"
+smallvec = { version = "1.16", features = ["const_generics"] }
+bit-vec = "0.10"
 fixedbitset = "0.5"
 replace_with = "0.1"
-rstar = "0.12"
-rand_xoshiro = "0.7"
-lz4_flex = { version = "0.12", default-features = false, features = ["std"] }
-dirs = "6.0"
+rstar = "0.14"
+rand_xoshiro = "0.8"
+lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
+dirs = "7.0"
 clipboard = "0.5"
 basis-universal = "0.3"
 winit = "0.30"
 rusttype = "0.9"
 unicode-normalization = "0.1"
-bitvec = "1.0"
+bitvec = "1.1"
 gltf = { version = "1.4", features = ["utils"], default-features = false }
 ash = "0.37"
 raw-window-handle = "0.6"
-spirv-cross2 = { version = "0.4", features = [
+spirv-cross2 = { version = "0.7", features = [
     "glsl",
 ], default-features = false }
 generational-arena = "0.2"
 by_address = "1.2"
-bindgen = "0.72"
-cc = "1.2"
+bindgen = "0.73"
+cc = "1.14"
 cxx = "1.0"
 cxx-build = "1.0"
 core-foundation = "0.10"
