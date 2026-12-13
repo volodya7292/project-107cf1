@@ -187,6 +187,14 @@ impl MeshRenderConfigC {
         self
     }
 
+    pub fn is_same_static_config(&self, other: &Self) -> bool {
+        self.mat_pipeline == other.mat_pipeline
+            && self.translucent == other.translucent
+            && self.render_layer == other.render_layer
+            && self.resources.is_empty()
+            && other.resources.is_empty()
+    }
+
     pub fn with_shader_resources(mut self, resources: SmallVec<[GPUResource; 4]>) -> Self {
         self.resources = resources
             .into_iter()

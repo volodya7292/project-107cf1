@@ -41,12 +41,43 @@ fn frametime_legend_item(
     );
 }
 
-fn frametime_section(ctx: &mut UIScopeContext) {
-    let stats = ctx.subscribe(&ctx.root_state(&ui_root_states::FRAMETIME_STATS));
-    let stats_val = stats.clone();
+fn frametime_graph_widget(ctx: &mut UIScopeContext) {
+    // Subscribes in its own isolated child scope so per-frame GPU uniform updates
+    // NEVER re-layout or rebuild any surrounding UIText widgets!
+    container(
+        make_static_id!(),
+        ctx,
+        container_props()
+            .layout(UILayoutC::new().with_width_grow().with_fixed_height(88.0))
+            .callbacks(ui_callbacks().interaction(false)),
+        |ctx, ()| {
+            let stats = ctx.subscribe(&ctx.root_state(&ui_root_states::FRAMETIME_STATS));
+            container(
+                make_static_id!(),
+                ctx,
+                container_props()
+                    .layout(UILayoutC::new().with_grow())
+                    .callbacks(ui_callbacks().interaction(false))
+                    .corner_radius(6.0)
+                    .background(Some(backgrounds::frametime_graph(
+                        stats.text.p50_ms,
+                        stats.text.p95_ms,
+                        stats.text.p99_ms,
+                        stats.text.max_ms,
+                        stats.sample_count,
+                        stats.packed_samples,
+                    ))),
+                |_, ()| {},
+            );
+        },
+    );
+}
 
-    let one_pct_low_fps = if stats_val.p99_ms > 0.001 {
-        1000.0 / stats_val.p99_ms
+fn frametime_section(ctx: &mut UIScopeContext) {
+    let text_stats = *ctx.subscribe(&ctx.root_state(&ui_root_states::FRAMETIME_TEXT_STATS));
+
+    let one_pct_low_fps = if text_stats.p99_ms > 0.001 {
+        1000.0 / text_stats.p99_ms
     } else {
         0.0
     };
@@ -56,7 +87,7 @@ fn frametime_section(ctx: &mut UIScopeContext) {
         ctx,
         ui_text_props(format!(
             "Frame: {:.1} ms ({:.0} FPS)  |  1% low: {:.0} FPS",
-            stats_val.current_ms, stats_val.fps, one_pct_low_fps
+            text_stats.current_ms, text_stats.fps, one_pct_low_fps
         ))
         .layout(UILayoutC::new().with_width_grow())
         .callbacks(ui_callbacks().interaction(false))
@@ -69,7 +100,7 @@ fn frametime_section(ctx: &mut UIScopeContext) {
     container(
         make_static_id!(),
         ctx,
-        container_props_init((stats_val.p50_ms, stats_val.p95_ms, stats_val.p99_ms))
+        container_props_init((text_stats.p50_ms, text_stats.p95_ms, text_stats.p99_ms))
             .layout(UILayoutC::row().with_width_grow().with_align(CrossAlign::Center))
             .callbacks(ui_callbacks().interaction(false)),
         move |ctx, (p50, p95, p99)| {
@@ -82,24 +113,7 @@ fn frametime_section(ctx: &mut UIScopeContext) {
     );
     height_spacer(make_static_id!(), ctx, 6.0);
 
-    // GPU-rendered 128-frame frametime bar chart with p50 / p95 / p99 + 60/120 FPS lines
-    container(
-        make_static_id!(),
-        ctx,
-        container_props()
-            .layout(UILayoutC::new().with_width_grow().with_fixed_height(88.0))
-            .callbacks(ui_callbacks().interaction(false))
-            .corner_radius(6.0)
-            .background(Some(backgrounds::frametime_graph(
-                stats_val.p50_ms,
-                stats_val.p95_ms,
-                stats_val.p99_ms,
-                stats_val.max_ms,
-                stats_val.sample_count,
-                stats_val.packed_samples,
-            ))),
-        |_, ()| {},
-    );
+    frametime_graph_widget(ctx);
     height_spacer(make_static_id!(), ctx, 4.0);
 
     ui_text(
@@ -107,7 +121,7 @@ fn frametime_section(ctx: &mut UIScopeContext) {
         ctx,
         ui_text_props(format!(
             "128 frames | scale 0-{:.0} ms | dashed: 8.3 ms (120) / 16.7 ms (60)",
-            stats_val.max_ms
+            text_stats.max_ms
         ))
         .layout(UILayoutC::new().with_width_grow())
         .callbacks(ui_callbacks().interaction(false))

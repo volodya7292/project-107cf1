@@ -53,6 +53,7 @@ pub fn setting_stepper_row(
                     .wrap(false),
             );
 
+            width_spacer(make_static_id!(), ctx, 12.0);
             expander(make_static_id!(), ctx, 1.0);
 
             fancy_button(
@@ -61,6 +62,7 @@ pub fn setting_stepper_row(
                 UILayoutC::new()
                     .with_min_width(44.0)
                     .with_padding(Padding::hv(14.0, 6.0))
+                    .with_flow_align(FlowAlign::Center)
                     .with_align(CrossAlign::Center),
                 StyledString::new(
                     "-",
@@ -71,7 +73,7 @@ pub fn setting_stepper_row(
                 on_decrease.clone(),
             );
 
-            width_spacer(make_static_id!(), ctx, 10.0);
+            width_spacer(make_static_id!(), ctx, 8.0);
 
             ui_text(
                 make_static_id!(),
@@ -79,7 +81,7 @@ pub fn setting_stepper_row(
                 ui_text_props(value_text)
                     .layout(
                         UILayoutC::new()
-                            .with_fixed_width(92.0)
+                            .with_fixed_width(78.0)
                             .with_align(CrossAlign::Center),
                     )
                     .style(TextStyle::new().with_color(Color::WHITE).with_font_size(22.0))
@@ -87,7 +89,7 @@ pub fn setting_stepper_row(
                     .wrap(false),
             );
 
-            width_spacer(make_static_id!(), ctx, 10.0);
+            width_spacer(make_static_id!(), ctx, 8.0);
 
             fancy_button(
                 make_static_id!(),
@@ -95,6 +97,7 @@ pub fn setting_stepper_row(
                 UILayoutC::new()
                     .with_min_width(44.0)
                     .with_padding(Padding::hv(14.0, 6.0))
+                    .with_flow_align(FlowAlign::Center)
                     .with_align(CrossAlign::Center),
                 StyledString::new(
                     "+",
@@ -166,6 +169,7 @@ pub fn setting_toggle_row(
                 UILayoutC::new()
                     .with_min_width(104.0)
                     .with_padding(Padding::hv(18.0, 6.0))
+                    .with_flow_align(FlowAlign::Center)
                     .with_align(CrossAlign::Center),
                 StyledString::new(
                     if enabled { "ON" } else { "OFF" },

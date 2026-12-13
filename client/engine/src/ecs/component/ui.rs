@@ -354,6 +354,11 @@ impl UILayoutC {
         self.shader_inverted_y = enabled;
         self
     }
+
+    pub fn with_flow_align(mut self, align: FlowAlign) -> Self {
+        self.flow_align = align;
+        self
+    }
 }
 
 #[derive(Debug, Default, Copy, Clone, PartialEq)]

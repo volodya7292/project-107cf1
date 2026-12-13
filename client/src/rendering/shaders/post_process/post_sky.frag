@@ -21,8 +21,14 @@ void main() {
     vec3 mainColor = vec3(0.0);
     if (backDepth < 0.0001) {
         vec2 frameSize = vec2(info.frame_size);
-        ray_t viewRay = primary_ray(frameSize, inUV * frameSize, info.camera.pos.xyz, info.camera.fovy, info.camera.view);
-        vec3 rayDir = normalize(viewRay.direction);
+        ray_t viewRay = primary_ray_inv(
+            frameSize,
+            inUV * frameSize,
+            info.camera.pos.xyz,
+            info.camera.fovy,
+            info.camera.viewInverse
+        );
+        vec3 rayDir = viewRay.direction;
 
         // info.main_light_dir points FROM sun TOWARD ground (see sky.glsl: get_incident_light(ray, -sun_dir))
         vec3 sunDir = normalize(-info.main_light_dir.xyz);
@@ -32,13 +38,9 @@ void main() {
         vec3 horizonColor = vec3(0.42, 0.54, 0.70);
 
         if (rayDir.y >= 0.0) {
-            vec3 skyCol = calculateSky(
-                inUV,
-                frameSize,
+            vec3 skyCol = calculateSkyFromRay(
                 info.camera.pos.xyz,
-                info.camera.dir.xyz,
-                info.camera.fovy,
-                info.camera.view,
+                rayDir,
                 info.main_light_dir.xyz
             );
             skyCol = clamp(skyCol, vec3(0.0), vec3(15.0));

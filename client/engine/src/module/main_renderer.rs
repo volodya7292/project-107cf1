@@ -16,6 +16,7 @@ pub mod material_pipeline;
 pub mod vertex_mesh;
 pub mod camera;
 pub mod component;
+pub mod constants;
 pub(crate) mod gpu_executor;
 pub mod material;
 mod resource_manager;
@@ -78,6 +79,7 @@ use shader_ids::shader_variant;
 use smallvec::{SmallVec, ToSmallVec, smallvec};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use std::{fs, mem, slice};
 use vertex_mesh::RawVertexMesh;
@@ -90,7 +92,7 @@ use vk_wrapper::{
     AccessFlags, BindingLoc, BindingRes, BindingType, BufferUsageFlags, CopyRegion, DescriptorSet, Device,
     FORMAT_SIZES, Format, HostBuffer, Image, ImageLayout, PipelineStageFlags, PrimitiveTopology, QueueType,
     SamplerFilter, SamplerMipmap, Semaphore, Shader, ShaderBinding, ShaderStageFlags, Surface, Swapchain,
-    SwapchainImage, swapchain,
+    SwapchainImage, WaitSemaphore, swapchain,
 };
 use vkw::{PipelineSignature, ShaderBindingDescription};
 use winit::window::Window;
@@ -100,6 +102,8 @@ use winit::window::Window;
 
 #[derive(Default, Copy, Clone)]
 pub struct UpdateTimings {
+    pub module_jobs: f64,
+    pub transfer_sync: f64,
     pub systems_batch0: f64,
     pub batch0_render_events: f64,
     pub batch0_vertex_meshes: f64,
@@ -120,26 +124,31 @@ pub struct RenderTimings {
 
 #[derive(Default, Clone)]
 pub struct RendererTimings {
+    pub acquire: f64,
     pub update: UpdateTimings,
     pub render: RenderTimings,
+    pub present: f64,
 }
 
 impl Display for RendererTimings {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_fmt(format_args!(
-            "batch0 {:.5} | batch1 {:.5} | uniforms_update {:.5} || \
-             upd_total {:.5} | {} | render_total {:.5}",
-            self.update.systems_batch0,
-            self.update.systems_batch1,
-            self.update.uniform_buffers_update,
-            self.update.total,
+            "acq {:.2} | mod {:.2} | xfer {:.2} | b0 {:.2} | b1 {:.2} | ub {:.2} | upd {:.2} || {} | ren {:.2} | pres {:.2}",
+            self.acquire * 1000.0,
+            self.update.module_jobs * 1000.0,
+            self.update.transfer_sync * 1000.0,
+            self.update.systems_batch0 * 1000.0,
+            self.update.systems_batch1 * 1000.0,
+            self.update.uniform_buffers_update * 1000.0,
+            self.update.total * 1000.0,
             self.render
                 .stages
                 .iter()
-                .map(|v| format!("{} {:.5}", v.0, v.1))
+                .map(|v| format!("{} {:.2}", v.0, v.1 * 1000.0))
                 .collect::<Vec<String>>()
                 .join(" | "),
-            self.render.total
+            self.render.total * 1000.0,
+            self.present * 1000.0,
         ))
     }
 }
@@ -163,6 +172,7 @@ pub struct MainRenderer {
     surface_changed: bool,
     surface_size: U32Vec2,
     render_size: U32Vec2,
+    backing_scale: f32,
     scale_factor: f32,
     settings: Settings,
     last_frame_ts: Instant,
@@ -172,6 +182,7 @@ pub struct MainRenderer {
     staging_buffer: HostBuffer<u8>,
     transfer_jobs: ParallelJob,
     staging_job: GPUJob,
+    pending_render_waits: SmallVec<[WaitSemaphore; 4]>,
 
     material_updates: HashMap<u32, MaterialInfo>,
     vertex_meshes_to_update: HashMap<EntityId, Arc<RawVertexMesh>>,
@@ -353,14 +364,10 @@ pub(crate) struct ParallelJob {
     pub sync: GPUJob,
 }
 
-pub const TEXTURE_ID_NONE: u16 = u16::MAX;
-pub const CUSTOM_OBJ_BINDING_START_ID: u32 = shader_ids::CUSTOM_OBJ_BINDING_START_ID;
-
-pub const N_MAX_MATERIALS: u32 = 4096;
-pub const COMPUTE_LOCAL_THREADS_1D: u32 = shader_ids::THREAD_GROUP_1D_SIZE;
-pub const COMPUTE_LOCAL_THREADS_2D: u32 = shader_ids::THREAD_GROUP_2D_SIZE;
-
-const RESET_CAMERA_POS_THRESHOLD: f64 = 4096.0;
+pub use constants::{
+    COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, CUSTOM_OBJ_BINDING_START_ID, N_MAX_MATERIALS,
+    RESET_CAMERA_POS_THRESHOLD, STAGING_BUFFER_SIZE, TEXTURE_ID_NONE,
+};
 
 #[repr(u32)]
 pub enum PipelineKind {
@@ -554,6 +561,7 @@ pub struct PostProcess {
     pub name: String,
     pub shader_code: Vec<u8>,
     pub uniform_data: Arc<Mutex<dyn UniformsBlock>>,
+    pub enabled: Option<Arc<AtomicBool>>,
 }
 
 impl MainRenderer {
@@ -598,7 +606,7 @@ impl MainRenderer {
         let overlay_camera = OrthoCamera::new();
 
         let staging_buffer = device
-            .create_host_buffer(BufferUsageFlags::TRANSFER_SRC, 64_000_000)
+            .create_host_buffer(BufferUsageFlags::TRANSFER_SRC, STAGING_BUFFER_SIZE)
             .unwrap();
         let per_frame_ub = device
             .create_device_buffer(
@@ -773,6 +781,7 @@ impl MainRenderer {
                         &process.name,
                         device.create_pixel_shader(&process.shader_code, name).unwrap(),
                         process.uniform_data,
+                        process.enabled,
                     );
                 }
                 stage
@@ -807,7 +816,8 @@ impl MainRenderer {
             surface_changed: false,
             surface_size: glm::convert_unchecked(curr_size.real()),
             render_size: glm::convert_unchecked(curr_size.real()),
-            scale_factor: 1.0,
+            backing_scale: curr_size.backing_scale(),
+            scale_factor: curr_size.scale_factor(),
             settings,
             last_frame_ts: Instant::now(),
             shader_time: 0.0,
@@ -815,6 +825,7 @@ impl MainRenderer {
             staging_buffer,
             transfer_jobs,
             staging_job,
+            pending_render_waits: SmallVec::new(),
             material_updates: Default::default(),
             vertex_meshes_to_update: HashMap::with_capacity(1024),
             vertex_meshes_pending_updates: HashMap::with_capacity(1024),
@@ -844,6 +855,18 @@ impl MainRenderer {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn render_size(&self) -> U32Vec2 {
+        self.render_size
+    }
+
+    pub fn surface_size(&self) -> U32Vec2 {
+        self.surface_size
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
     }
 
     pub fn set_settings(&mut self, settings: Settings) {
@@ -978,7 +1001,9 @@ impl MainRenderer {
         self.material_updates.insert(id, info);
     }
 
-    /// Copy each [u8] slice to appropriate DeviceBuffer with offset u64
+    /// Copy each [u8] slice to appropriate DeviceBuffer with offset u64.
+    /// The final batch is submitted asynchronously and chained via GPU semaphore to the render stage,
+    /// avoiding a full CPU<->GPU roundtrip wait every frame.
     pub(crate) unsafe fn update_device_buffers(&mut self, updates: &[BufferUpdate]) {
         if updates.is_empty() {
             return;
@@ -1109,10 +1134,18 @@ impl MainRenderer {
 
             cl.end().unwrap();
 
+            let is_last_batch = i >= update_count;
             unsafe {
-                self.device
-                    .run_jobs_sync(&mut [GPUJobExecInfo::new(&mut self.staging_job)])
-                    .unwrap()
+                if is_last_batch {
+                    self.device
+                        .run_jobs(&mut [GPUJobExecInfo::new(&mut self.staging_job)])
+                        .unwrap();
+                    self.pending_render_waits.push(self.staging_job.wait_semaphore());
+                } else {
+                    self.device
+                        .run_jobs_sync(&mut [GPUJobExecInfo::new(&mut self.staging_job)])
+                        .unwrap();
+                }
             };
         }
     }
@@ -1141,6 +1174,9 @@ impl MainRenderer {
 
         // --------------------------------------------------------------------
 
+        self.pending_render_waits.clear();
+
+        let t_mod0 = Instant::now();
         let mut module_update_jobs = vec![];
 
         // Call registered update handlers
@@ -1151,16 +1187,22 @@ impl MainRenderer {
             }
         }
 
-        unsafe {
-            self.device
-                .run_jobs_sync(
-                    &mut module_update_jobs
-                        .iter_mut()
-                        .map(|v| GPUJobExecInfo::new(v))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap();
+        if !module_update_jobs.is_empty() {
+            unsafe {
+                self.device
+                    .run_jobs(
+                        &mut module_update_jobs
+                            .iter_mut()
+                            .map(|v| GPUJobExecInfo::new(v))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+            }
+            for job in &module_update_jobs {
+                self.pending_render_waits.push(job.wait_semaphore());
+            }
         }
+        timings.module_jobs = (Instant::now() - t_mod0).as_secs_f64();
 
         // --------------------------------------------------------------------
 
@@ -1174,15 +1216,19 @@ impl MainRenderer {
         };
         let mut buffer_updates = vec![];
 
-        // Wait for transfer and acquire buffers from transfer queue to render queue
+        // Acquire buffers from transfer queue to render queue asynchronously via semaphore
+        let t_xfer0 = Instant::now();
         if !self.vertex_meshes_pending_updates.is_empty() {
             unsafe {
                 self.device
-                    .run_jobs_sync(&mut [GPUJobExecInfo::new(&mut self.transfer_jobs.sync)
+                    .run_jobs(&mut [GPUJobExecInfo::new(&mut self.transfer_jobs.sync)
                         .with_wait_semaphores(&[self.transfer_jobs.work.wait_semaphore()])])
                     .unwrap();
             }
+            self.pending_render_waits
+                .push(self.transfer_jobs.sync.wait_semaphore());
         }
+        timings.transfer_sync = (Instant::now() - t_xfer0).as_secs_f64();
 
         // Before updating new buffers, collect all the completed updates to commit them
         let mut completed_updates = self.vertex_meshes_pending_updates.clone();
@@ -1413,7 +1459,9 @@ impl MainRenderer {
             }));
         }
 
-        buffer_updates.push(BufferUpdate::Regions(uniform_buffer_updates));
+        if !uniform_buffer_updates.regions.is_empty() {
+            buffer_updates.push(BufferUpdate::Regions(uniform_buffer_updates));
+        }
 
         drop(scene);
         drop(change_manager);
@@ -1421,10 +1469,6 @@ impl MainRenderer {
 
         let t1 = Instant::now();
         timings.uniform_buffers_update = (t1 - t11).as_secs_f64();
-
-        for job in module_update_jobs {
-            job.wait().unwrap();
-        }
 
         let total_t1 = Instant::now();
         timings.total = (total_t1 - total_t0).as_secs_f64();
@@ -1456,8 +1500,11 @@ impl MainRenderer {
             render_sw_image: sw_image,
         };
 
+        let initial_waits = std::mem::take(&mut self.pending_render_waits);
         unsafe {
-            self.stage_manager.execute_to_completion(&stage_ctx).unwrap();
+            self.stage_manager
+                .execute_to_completion(&stage_ctx, &initial_waits)
+                .unwrap();
         }
         let t1 = Instant::now();
 
@@ -1477,7 +1524,15 @@ impl MainRenderer {
         }
 
         if self.surface_changed {
-            Surface::update(&*ctx.window.borrow()).unwrap();
+            Surface::update(&*ctx.window.borrow(), Some(self.backing_scale as f64)).unwrap();
+            let surf_size = adapter.get_surface_size(&self.surface).unwrap();
+            self.surface_size = glm::vec2(surf_size.0, surf_size.1);
+            // Keep render_size locked 1:1 with the physical surface extent to avoid fractional resampling
+            if self.surface_size.x > 0 && self.surface_size.y > 0 {
+                self.render_size = self.surface_size;
+                self.active_camera
+                    .set_aspect(self.render_size.x, self.render_size.y);
+            }
 
             self.swapchain = Some(Arc::new(
                 device
@@ -1498,7 +1553,9 @@ impl MainRenderer {
             self.surface_changed = false;
         }
 
+        let t_acq0 = Instant::now();
         let acquire_result = self.swapchain.as_ref().unwrap().acquire_image();
+        timings.acquire = (Instant::now() - t_acq0).as_secs_f64();
 
         match acquire_result {
             Ok((sw_image, suboptimal)) => {
@@ -1507,8 +1564,10 @@ impl MainRenderer {
                 timings.update = self.on_update(ctx);
                 timings.render = self.on_render(&sw_image, ctx);
 
+                let t_pres0 = Instant::now();
                 let present_queue = self.device.get_queue(QueueType::Present);
                 let present_result = present_queue.present(sw_image);
+                timings.present = (Instant::now() - t_pres0).as_secs_f64();
 
                 match present_result {
                     Ok(suboptimal) => {
@@ -1543,15 +1602,21 @@ impl MainRenderer {
     }
 
     fn on_resize(&mut self, new_wsi_size: WSISize<u32>) {
-        self.render_size = new_wsi_size.real();
+        let new_render_size = new_wsi_size.real();
+        let new_backing_scale = new_wsi_size.backing_scale();
+        let surface_needs_update = self.swapchain.is_none()
+            || new_render_size != self.render_size
+            || (new_backing_scale - self.backing_scale).abs() > 1e-4;
+
+        self.render_size = new_render_size;
+        self.backing_scale = new_backing_scale;
         self.scale_factor = new_wsi_size.scale_factor();
 
-        let surf_size = self.device.adapter().get_surface_size(&self.surface).unwrap();
-        self.surface_size = glm::vec2(surf_size.0, surf_size.1);
-        self.surface_changed = true;
-
-        self.active_camera
-            .set_aspect(self.render_size.x, self.render_size.y);
+        if surface_needs_update {
+            self.surface_changed = true;
+            self.active_camera
+                .set_aspect(self.render_size.x, self.render_size.y);
+        }
     }
 
     pub fn last_timings(&self) -> RendererTimings {

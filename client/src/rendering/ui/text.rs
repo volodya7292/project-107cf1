@@ -39,6 +39,7 @@ pub struct TextState {
     wrap: bool,
     h_align: TextHAlign,
     inner_shadow_intensity: f32,
+    dirty: bool,
 }
 
 #[derive(Clone)]
@@ -54,7 +55,14 @@ impl UIState for TextState {
         let mut scene = ctx.module_mut::<Scene>();
 
         let mut entry = scene.entry(entity);
-        let state = entry.get_mut::<TextState>().clone();
+        if !entry.get::<TextState>().dirty {
+            return;
+        }
+        let state = {
+            let s = entry.get_mut::<TextState>();
+            s.dirty = false;
+            s.clone()
+        };
         drop(entry);
 
         let mut wrapper = scene.object(&state.wrapper_entity);
@@ -80,11 +88,11 @@ fn on_size_update(entity: &EntityId, ctx: &EngineContext, new_size: Option<Vec2>
     let mut scene = ctx.module_mut::<Scene>();
     let mut entry = scene.entry(entity);
     let state = {
-        let state = entry.get_mut::<TextState>();
-        if let Some(new_size) = new_size {
-            state.main_obj_size = new_size;
+        let needs_size_update = new_size.is_some_and(|s| entry.get::<TextState>().main_obj_size != s);
+        if needs_size_update {
+            entry.get_mut::<TextState>().main_obj_size = new_size.unwrap();
         }
-        state.clone()
+        entry.get::<TextState>().clone()
     };
 
     let cache = entry.get::<UILayoutCacheC>();
@@ -103,23 +111,33 @@ fn on_size_update(entity: &EntityId, ctx: &EngineContext, new_size: Option<Vec2>
         )
     };
 
-    let layout = entry.get_mut::<UILayoutC>();
-    if state.wrap {
-        layout.constraints[0].min = 0.0;
-    } else {
-        layout.constraints[0].min = text_block_size.x;
+    let target_min_x = if state.wrap { 0.0 } else { text_block_size.x };
+    let target_min_y = text_block_size.y;
+    let layout_changed = {
+        let curr_layout = entry.get::<UILayoutC>();
+        (curr_layout.constraints[0].min - target_min_x).abs() > 1e-4
+            || (curr_layout.constraints[1].min - target_min_y).abs() > 1e-4
+    };
+    if layout_changed {
+        let layout = entry.get_mut::<UILayoutC>();
+        layout.constraints[0].min = target_min_x;
+        layout.constraints[1].min = target_min_y;
     }
-    layout.constraints[1].min = text_block_size.y;
     drop(entry);
 
-    let mut raw_text_entry = scene.entry(&state.raw_text_entity);
-    let simple_text = raw_text_entry.get_mut::<SimpleTextC>();
-
-    simple_text.max_width = if state.wrap {
+    let target_max_width = if state.wrap {
         state.main_obj_size.x
+    } else if state.h_align != TextHAlign::Left && state.main_obj_size.x.is_finite() {
+        state.main_obj_size.x.max(text_block_size.x + 1.0)
     } else {
         f32::INFINITY
     };
+
+    let mut raw_text_entry = scene.entry(&state.raw_text_entity);
+    let max_width_changed = raw_text_entry.get::<SimpleTextC>().max_width != target_max_width;
+    if max_width_changed {
+        raw_text_entry.get_mut::<SimpleTextC>().max_width = target_max_width;
+    }
 
     let uniform_data = raw_text_entry.get_mut::<UniformDataC>();
     uniform_data.copy_from_with_offset(offset_of!(UniformData, clip_rect), rect_data);
@@ -199,6 +217,7 @@ pub trait UITextImpl {
                 wrap,
                 h_align,
                 inner_shadow_intensity: 0.0,
+                dirty: true,
             },
         )
         .disable_pointer_events();
@@ -246,7 +265,9 @@ pub trait UITextImpl {
     fn modify<F: FnOnce(&mut TextState)>(entity: &ObjectEntityId<UIText>, ctx: &EngineContext, f: F) {
         let mut scene = ctx.module_mut::<Scene>();
         let mut obj = scene.object(entity);
-        f(obj.state_mut());
+        let state = obj.state_mut();
+        f(state);
+        state.dirty = true;
         drop(obj);
         drop(scene);
         UIText::on_update(entity, ctx, 0.0);

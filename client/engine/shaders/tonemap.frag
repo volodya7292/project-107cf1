@@ -31,9 +31,9 @@ void main() {
     vec4 overlayColor = texture(overlayTexture, texCoord);
     vec3 bloomRaw = max(texture(bloomTexture, texCoord).rgb, vec3(0.0));
 
-    // Bloom pyramid accumulates 6 mip levels additively; normalize and soft-threshold
+    // Bloom pyramid accumulates 5 mip levels additively; normalize and soft-threshold
     // so bright HDR sources (sun, emissive glow blocks, bright sky) bloom without fogging darks
-    vec3 bloomNorm = bloomRaw * (1.0 / 6.0);
+    vec3 bloomNorm = bloomRaw * (1.0 / 5.0);
     float bloomLum = luminance(bloomNorm);
     const float threshold = 0.65;
     const float knee = 0.35;

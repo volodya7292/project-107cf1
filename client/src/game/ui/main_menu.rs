@@ -195,18 +195,46 @@ fn world_creation_view(local_id: &str, ctx: &mut UIScopeContext) {
 }
 
 fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
+    fn stepper_setting<T: Clone + PartialEq + Send + Sync + 'static>(
+        local_id: &str,
+        ctx: &mut UIScopeContext,
+        label: &str,
+        state: ReactiveState<T>,
+        value_text: String,
+        step_dec: impl Fn(&mut MainApp, &EngineContext) -> T + Send + Sync + 'static,
+        step_inc: impl Fn(&mut MainApp, &EngineContext) -> T + Send + Sync + 'static,
+    ) {
+        let dec_state = state.clone();
+        let on_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+            let actual = {
+                let mut app = ctx.app();
+                step_dec(&mut app, ctx)
+            };
+            dec_state.update(actual);
+        });
+        let on_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+            let actual = {
+                let mut app = ctx.app();
+                step_inc(&mut app, ctx)
+            };
+            state.update(actual);
+        });
+        setting_stepper_row(local_id, ctx, label, value_text, on_dec, on_inc);
+    }
+
     container(
         local_id,
         ctx,
         container_props().layout(UILayoutC::column().with_grow()),
         |ctx, ()| {
-            let (init_fov, init_sens, init_bobbing, init_render_dist) = {
+            let (init_fov, init_sens, init_bobbing, init_render_dist, init_ui_scale) = {
                 let app = ctx.ctx().app();
                 (
                     app.fov_degrees(),
                     app.mouse_sensitivity(),
                     app.head_bobbing_enabled(),
                     app.render_distance(),
+                    app.ui_scale(),
                 )
             };
 
@@ -214,74 +242,54 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
             remember_state!(ctx, mouse_sensitivity, init_sens);
             remember_state!(ctx, head_bobbing, init_bobbing);
             remember_state!(ctx, render_distance, init_render_dist);
+            remember_state!(ctx, ui_scale, init_ui_scale);
 
-            let fov_state = fov_degrees.state();
-            let on_fov_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = (app.fov_degrees() - 5.0).max(40.0);
-                app.set_fov_degrees(next);
-                let actual = app.fov_degrees();
-                drop(app);
-                fov_state.update(actual);
-            });
-            let fov_state = fov_degrees.state();
-            let on_fov_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = (app.fov_degrees() + 5.0).min(120.0);
-                app.set_fov_degrees(next);
-                let actual = app.fov_degrees();
-                drop(app);
-                fov_state.update(actual);
-            });
-
-            setting_stepper_row(
+            stepper_setting(
                 make_static_id!(),
                 ctx,
                 "Field of View (FOV)",
+                fov_degrees.state(),
                 format!("{:.0}°", *fov_degrees),
-                on_fov_dec,
-                on_fov_inc,
+                |app, _| {
+                    app.set_fov_degrees((app.fov_degrees() - 5.0).max(40.0));
+                    app.fov_degrees()
+                },
+                |app, _| {
+                    app.set_fov_degrees((app.fov_degrees() + 5.0).min(120.0));
+                    app.fov_degrees()
+                },
             );
 
-            height_spacer(make_static_id!(), ctx, 14.0);
+            height_spacer(make_static_id!(), ctx, 10.0);
 
-            let sens_state = mouse_sensitivity.state();
-            let on_sens_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = (((app.mouse_sensitivity() - 0.1) * 10.0).round() / 10.0).max(0.1);
-                app.set_mouse_sensitivity(next);
-                let actual = app.mouse_sensitivity();
-                drop(app);
-                sens_state.update(actual);
-            });
-            let sens_state = mouse_sensitivity.state();
-            let on_sens_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = (((app.mouse_sensitivity() + 0.1) * 10.0).round() / 10.0).min(5.0);
-                app.set_mouse_sensitivity(next);
-                let actual = app.mouse_sensitivity();
-                drop(app);
-                sens_state.update(actual);
-            });
-
-            setting_stepper_row(
+            stepper_setting(
                 make_static_id!(),
                 ctx,
                 "Mouse Sensitivity",
+                mouse_sensitivity.state(),
                 format!("{:.1}x", *mouse_sensitivity),
-                on_sens_dec,
-                on_sens_inc,
+                |app, _| {
+                    let next = (((app.mouse_sensitivity() - 0.1) * 10.0).round() / 10.0).max(0.1);
+                    app.set_mouse_sensitivity(next);
+                    app.mouse_sensitivity()
+                },
+                |app, _| {
+                    let next = (((app.mouse_sensitivity() + 0.1) * 10.0).round() / 10.0).min(5.0);
+                    app.set_mouse_sensitivity(next);
+                    app.mouse_sensitivity()
+                },
             );
 
-            height_spacer(make_static_id!(), ctx, 14.0);
+            height_spacer(make_static_id!(), ctx, 10.0);
 
             let bobbing_state = head_bobbing.state();
             let on_bobbing_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = !app.head_bobbing_enabled();
-                app.set_head_bobbing_enabled(next);
-                let actual = app.head_bobbing_enabled();
-                drop(app);
+                let actual = {
+                    let mut app = ctx.app();
+                    let next = !app.head_bobbing_enabled();
+                    app.set_head_bobbing_enabled(next);
+                    app.head_bobbing_enabled()
+                };
                 bobbing_state.update(actual);
             });
 
@@ -293,34 +301,40 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 on_bobbing_toggle,
             );
 
-            height_spacer(make_static_id!(), ctx, 14.0);
+            height_spacer(make_static_id!(), ctx, 10.0);
 
-            let dist_state = render_distance.state();
-            let on_dist_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = app.render_distance().saturating_sub(32).max(64);
-                app.set_render_distance(next);
-                let actual = app.render_distance();
-                drop(app);
-                dist_state.update(actual);
-            });
-            let dist_state = render_distance.state();
-            let on_dist_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let mut app = ctx.app();
-                let next = app.render_distance().saturating_add(32).min(1024);
-                app.set_render_distance(next);
-                let actual = app.render_distance();
-                drop(app);
-                dist_state.update(actual);
-            });
-
-            setting_stepper_row(
+            stepper_setting(
                 make_static_id!(),
                 ctx,
                 "Render Distance",
+                render_distance.state(),
                 format!("{}", *render_distance),
-                on_dist_dec,
-                on_dist_inc,
+                |app, _| {
+                    app.set_render_distance(app.render_distance().saturating_sub(32).max(64));
+                    app.render_distance()
+                },
+                |app, _| {
+                    app.set_render_distance(app.render_distance().saturating_add(32).min(1024));
+                    app.render_distance()
+                },
+            );
+
+            height_spacer(make_static_id!(), ctx, 10.0);
+
+            stepper_setting(
+                make_static_id!(),
+                ctx,
+                "UI Scale",
+                ui_scale.state(),
+                format!("{:.0}%", (*ui_scale * 100.0).round()),
+                |app, ctx| {
+                    app.set_ui_scale((app.ui_scale() - 0.05).max(0.75), ctx);
+                    app.ui_scale()
+                },
+                |app, ctx| {
+                    app.set_ui_scale((app.ui_scale() + 0.05).min(1.50), ctx);
+                    app.ui_scale()
+                },
             );
 
             expander(make_static_id!(), ctx, 1.0);
@@ -349,16 +363,27 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     ui_text(
                         make_static_id!(),
                         ctx,
-                        ui_text_props(
-                            "WASD: Move  |  Space: Jump  |  LMB / RMB: Place / Break\n1-3 / Q / E: Hotbar  |  Tab / I: Inventory  |  F3: Debug  |  Esc: Menu",
-                        )
-                        .layout(UILayoutC::new().with_width_grow())
-                        .style(
-                            TextStyle::new()
-                                .with_color(Color::grayscale(0.76))
-                                .with_font_size(15.0),
-                        )
-                        .wrap(true),
+                        ui_text_props("WASD: Move  |  Space: Jump  |  LMB / RMB: Place / Break")
+                            .layout(UILayoutC::new().with_width_grow())
+                            .style(
+                                TextStyle::new()
+                                    .with_color(Color::grayscale(0.76))
+                                    .with_font_size(15.0),
+                            )
+                            .wrap(true),
+                    );
+                    height_spacer(make_static_id!(), ctx, 4.0);
+                    ui_text(
+                        make_static_id!(),
+                        ctx,
+                        ui_text_props("1-3 / Q / E: Hotbar  |  Tab / I: Inventory  |  F3: Debug  |  F11: Fullscreen")
+                            .layout(UILayoutC::new().with_width_grow())
+                            .style(
+                                TextStyle::new()
+                                    .with_color(Color::grayscale(0.76))
+                                    .with_font_size(15.0),
+                            )
+                            .wrap(true),
                     );
                 },
             );

@@ -11,13 +11,14 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// Updates surface backing properties such as scale factor if necessary.
-    /// # Safety
-    pub fn update(window: impl HasWindowHandle) -> Result<(), DeviceError> {
+    /// Updates surface backing properties such as scale factor (e.g. macOS CAMetalLayer.contentsScale).
+    pub fn update(window: impl HasWindowHandle, contents_scale: Option<f64>) -> Result<(), DeviceError> {
         match window.window_handle().unwrap().as_raw() {
             #[cfg(target_os = "macos")]
-            RawWindowHandle::AppKit(handle) => unsafe { metal::metal_layer_update(handle) },
-            _ => {}
+            RawWindowHandle::AppKit(handle) => unsafe { metal::metal_layer_update(handle, contents_scale) },
+            _ => {
+                let _ = contents_scale;
+            }
         }
         Ok(())
     }

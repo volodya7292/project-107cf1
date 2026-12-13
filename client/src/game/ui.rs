@@ -15,6 +15,7 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
     ctx.request_state(&*ui_root_states::DEBUG_INFO, Vec::<String>::new);
     ctx.request_state(&*ui_root_states::DEBUG_INFO_VISIBLE, || false);
     ctx.request_state(&*ui_root_states::FRAMETIME_STATS, FrametimeStats::default);
+    ctx.request_state(&*ui_root_states::FRAMETIME_TEXT_STATS, FrametimeTextStats::default);
     ctx.request_state(&*ui_root_states::MENU_VISIBLE, || true);
     ctx.request_state(&*ui_root_states::CURR_MENU_TAB, || "");
     ctx.request_state(&*ui_root_states::WORLD_NAME_LIST, Vec::<String>::new);

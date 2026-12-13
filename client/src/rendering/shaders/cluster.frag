@@ -83,7 +83,7 @@ vec4 textureNoTile(in sampler2D samp, uint tile_width, vec2 uv, uint texId) {
     return col;
 }
 
-void sample_material(uint id, vec2 coord, out SampledMaterial sampled_mat) {
+void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sampled_mat) {
     Material mat = materials[id];
 
     sampled_mat.diffuse = vec4(0.0);
@@ -91,11 +91,13 @@ void sample_material(uint id, vec2 coord, out SampledMaterial sampled_mat) {
     sampled_mat.emission = mat.emission.rgb;
     sampled_mat.normal = vs_in.surface_normal;
 
-    // Diffuse
+    // Diffuse: use 2-tap anti-tiling close up, single fast atlas lookup at far distances
     if (mat.diffuse_tex_id == uint(-1)) {
         sampled_mat.diffuse = mat.diffuse;
-    } else {
+    } else if (dist < 42.0) {
         sampled_mat.diffuse = textureNoTile(albedoAtlas, info.tex_atlas_info.x, triplan_coord2, mat.diffuse_tex_id);
+    } else {
+        sampled_mat.diffuse = textureAtlas(albedoAtlas, info.tex_atlas_info.x, triplan_coord2, mat.diffuse_tex_id);
     }
 
     // Specular
@@ -124,7 +126,7 @@ void main() {
                    + vs_in.surface_normal.x * vs_in.local_pos.yz;
 
     SampledMaterial mat;
-    sample_material(vs_in.material_id, vs_in.tex_uv, mat);
+    sample_material(vs_in.material_id, vs_in.tex_uv, dist, mat);
 
     // Direction-independent voxel lighting (symmetric on walls, no directional light leaks without shadow maps)
     float hemi = N.y * 0.5 + 0.5;

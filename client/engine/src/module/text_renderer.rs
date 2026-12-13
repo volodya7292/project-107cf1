@@ -37,12 +37,10 @@ use vk_wrapper::{
     SamplerMipmap,
 };
 
+use super::main_renderer::constants::{
+    GLYPH_ATLAS_EVICT_THRESHOLD, GLYPH_BYTE_SIZE, GLYPH_SIZE, MSDF_PX_RANGE, PREFERRED_MAX_GLYPHS,
+};
 use super::main_renderer::shader::VkwShaderBundle;
-
-const GLYPH_SIZE: u32 = 64;
-const GLYPH_BYTE_SIZE: usize = (GLYPH_SIZE * GLYPH_SIZE * 4) as usize; // RGBA8
-const PREFERRED_MAX_GLYPHS: u32 = 1024;
-const MSDF_PX_RANGE: u32 = 4;
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct GlyphUID(u64);
@@ -229,16 +227,29 @@ impl GlyphAllocator {
         for c in chars {
             if let hash_map::Entry::Occupied(mut v) = self.char_locations.entry(*c) {
                 let e = v.get_mut();
-                if e.ref_count >= 2 {
+                if e.ref_count > 0 {
                     e.ref_count -= 1;
-                } else {
-                    self.free_locations.insert(e.index as usize);
-                    self.char_locations_rev.remove(&e.index);
-                    self.chars_to_load.remove(c);
-                    v.remove();
                 }
-            } else {
-                unreachable!()
+            }
+        }
+
+        // Only evict 0-refcount glyphs when atlas free slots run low, so frequently used
+        // characters (digits, ASCII) stay warm in the GPU MSDF atlas and never re-rasterize!
+        if self.free_locations.count_ones(..) < GLYPH_ATLAS_EVICT_THRESHOLD {
+            let mut to_evict = Vec::new();
+            for (uid, loc) in &self.char_locations {
+                if loc.ref_count == 0 && *uid != self.atlas_overflow_glyph {
+                    to_evict.push(*uid);
+                }
+            }
+            for uid in to_evict {
+                if let Some(loc) = self.char_locations.remove(&uid) {
+                    if loc.index != u32::MAX {
+                        self.free_locations.insert(loc.index as usize);
+                        self.char_locations_rev.remove(&loc.index);
+                    }
+                    self.chars_to_load.remove(&uid);
+                }
             }
         }
     }
@@ -398,6 +409,12 @@ fn layout_glyphs(
 
     final_size.y = curr_offset.y - v_metrics.descent;
 
+    let align_width = if max_width_norm.is_finite() {
+        max_width_norm.max(final_size.x)
+    } else {
+        final_size.x
+    };
+
     let mut curr_y = f32::NAN;
     let mut curr_line = 0;
     let mut curr_diff = 0.0;
@@ -407,10 +424,10 @@ fn layout_glyphs(
             match h_align {
                 TextHAlign::Left => { /* The text is already in this state */ }
                 TextHAlign::Center => {
-                    curr_diff = (max_width_norm - line_widths[curr_line]) / 2.0;
+                    curr_diff = (align_width - line_widths[curr_line]) / 2.0;
                 }
                 TextHAlign::Right => {
-                    curr_diff = max_width_norm - line_widths[curr_line];
+                    curr_diff = align_width - line_widths[curr_line];
                 }
             }
 
@@ -454,11 +471,13 @@ pub struct TextRenderer {
     glyph_sampler: Arc<Sampler>,
     glyph_array: Arc<Image>,
     glyph_array_initialized: bool,
+    uniform_initialized: bool,
     uniform_buffer: DeviceBuffer,
     staging_buffer: HostBuffer<u8>,
     staging_uniform_buffer: HostBuffer<FrameUniformData>,
 
     allocator: GlyphAllocator,
+    glyph_size_cache: HashMap<GlyphUID, Vec2>,
 
     allocated_sequences: HashMap<EntityId, StyledGlyphSequence>,
     simple_text_changes: ComponentChangesHandle,
@@ -610,6 +629,7 @@ impl TextRenderer {
             registered_mat_pipelines: vec![],
             glyph_array,
             glyph_array_initialized: false,
+            uniform_initialized: false,
             uniform_buffer,
             staging_buffer,
             allocator: GlyphAllocator {
@@ -620,6 +640,7 @@ impl TextRenderer {
                 free_locations,
                 chars_to_load,
             },
+            glyph_size_cache: HashMap::with_capacity(512),
             allocated_sequences: Default::default(),
             staging_uniform_buffer,
             glyph_sampler,
@@ -832,10 +853,13 @@ impl TextRenderer {
             let entity = change.entity();
 
             if change.ty() == ChangeType::Removed {
-                let seq = self.allocated_sequences.remove(entity).unwrap();
-                self.allocator.free(&seq.glyphs);
+                if let Some(seq) = self.allocated_sequences.remove(entity) {
+                    self.allocator.free(&seq.glyphs);
+                }
                 continue;
             }
+
+            let old_seq = self.allocated_sequences.remove(entity);
 
             let mut entry = scene.entry(entity);
             let simple_text = entry.get::<SimpleTextC>();
@@ -844,6 +868,9 @@ impl TextRenderer {
             let normalize_transforms = stage == RenderLayer::Overlay;
 
             let seq = self.allocator.alloc_for(&simple_text.text);
+            if let Some(old_seq) = old_seq {
+                self.allocator.free(&old_seq.glyphs);
+            }
 
             let (positions, _) = layout_glyphs(
                 &self.allocator,
@@ -873,13 +900,14 @@ impl TextRenderer {
                         return None;
                     }
 
-                    let glyph = font.glyph(info.uid.glyph_id()).scaled(unit_scale);
-                    let glyph_size =
+                    let glyph_size = *self.glyph_size_cache.entry(info.uid).or_insert_with(|| {
+                        let glyph = font.glyph(info.uid.glyph_id()).scaled(unit_scale);
                         if let Some(size) = msdfgen::glyph_size(&glyph, GLYPH_SIZE, MSDF_PX_RANGE) {
                             Vec2::new(size.0, size.1)
                         } else {
                             Vec2::default()
-                        };
+                        }
+                    });
 
                     Some(GlyphInstance {
                         glyph_index: glyph_loc.index,
@@ -902,29 +930,45 @@ impl TextRenderer {
                 .unwrap();
 
             *entry.get_mut::<VertexMeshC>() = VertexMeshC::new(&mesh.raw()).with_load_immediate();
-            *entry.get_mut::<MeshRenderConfigC>() =
-                MeshRenderConfigC::new(mat_pipeline, true).with_render_layer(stage)
+
+            let need_render_cfg_update = {
+                let curr = entry.get::<MeshRenderConfigC>();
+                curr.mat_pipeline != mat_pipeline || !curr.translucent || curr.render_layer != stage
+            };
+            if need_render_cfg_update {
+                *entry.get_mut::<MeshRenderConfigC>() =
+                    MeshRenderConfigC::new(mat_pipeline, true).with_render_layer(stage);
+            }
+        }
+
+        let need_uniform = !self.uniform_initialized;
+        let need_glyphs = !self.glyph_array_initialized || !self.allocator.chars_to_load.is_empty();
+        if !need_uniform && !need_glyphs {
+            return None;
         }
 
         let mut staging_job = self.staging_job.borrow_mut_owned();
         let cl = staging_job.get_cmd_list_for_recording();
         cl.begin(true).unwrap();
 
-        // Copy uniforms to the GPU
-        let uniform_data = FrameUniformData {
-            px_range: MSDF_PX_RANGE as f32,
-        };
-        self.staging_uniform_buffer.write(0, &[uniform_data]);
-        cl.copy_buffer(
-            &self.staging_uniform_buffer,
-            0,
-            &self.uniform_buffer,
-            0,
-            self.staging_uniform_buffer.element_size(),
-        );
+        if need_uniform {
+            let uniform_data = FrameUniformData {
+                px_range: MSDF_PX_RANGE as f32,
+            };
+            self.staging_uniform_buffer.write(0, &[uniform_data]);
+            cl.copy_buffer(
+                &self.staging_uniform_buffer,
+                0,
+                &self.uniform_buffer,
+                0,
+                self.staging_uniform_buffer.element_size(),
+            );
+            self.uniform_initialized = true;
+        }
 
-        // Copy new glyphs to the GPU
-        self.load_glyphs(cl);
+        if need_glyphs {
+            self.load_glyphs(cl);
+        }
 
         cl.end().unwrap();
 

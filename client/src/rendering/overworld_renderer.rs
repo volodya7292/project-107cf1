@@ -1,4 +1,8 @@
 use crate::client::overworld::raw_cluster_ext::{ClusterMeshBuilder, ClusterMeshes};
+use crate::rendering::constants::{
+    IMMEDIATE_MESH_UPDATE_RADIUS_SQ, MAX_IN_FLIGHT_MESH_BUILDS, MAX_MESH_UPDATES_PER_FRAME,
+    MAX_REMOVALS_PER_FRAME,
+};
 use crate::resource_mapping::ResourceMapping;
 use base::execution;
 use base::execution::virtual_processor::{VirtualProcessor, VirtualTask};
@@ -9,8 +13,9 @@ use base::overworld::cluster_part_set::{ClusterPartSet, part_idx_to_dir};
 use base::overworld::orchestrator::OverworldUpdateResult;
 use base::overworld::orchestrator::get_side_clusters;
 use base::overworld::position::ClusterPos;
+use base::overworld::raw_cluster::RawCluster;
 use base::registry::Registry;
-use common::glm::{DVec3, I64Vec3};
+use common::glm::DVec3;
 use common::parking_lot::Mutex;
 use common::rayon::prelude::*;
 use common::threading::SafeThreadPool;
@@ -42,6 +47,7 @@ pub struct OverworldRenderer {
 
     entities: HashMap<ClusterPos, ClusterEntities>,
     r_clusters: HashMap<ClusterPos, RCluster>,
+    last_stream_pos: DVec3,
 }
 
 #[derive(Default)]
@@ -122,6 +128,7 @@ impl OverworldRenderer {
             to_update_meshes: Arc::new(Mutex::new(HashMap::with_capacity(1024))),
             entities: HashMap::with_capacity(8192),
             r_clusters: HashMap::with_capacity(8192),
+            last_stream_pos: DVec3::zeros(),
         }
     }
 
@@ -167,8 +174,8 @@ impl OverworldRenderer {
 
     pub fn update(&mut self, stream_pos: DVec3, overworld_update: &OverworldUpdateResult) {
         self.manage_changes(overworld_update);
+        self.last_stream_pos = stream_pos;
 
-        let stream_pos_i: I64Vec3 = glm::convert_unchecked(stream_pos);
         let o_clusters = self.loaded_clusters.read();
 
         // 1. Accumulate updates
@@ -196,18 +203,32 @@ impl OverworldRenderer {
             }
         }
 
-        // 3. Collect cluster meshes to build
-        let to_build_meshes: HashSet<_> = self
-            .to_build_meshes
-            .keys()
-            .cloned()
-            .filter(|pos| {
-                let r_cl = self.r_clusters.get_mut(pos).unwrap();
-                let prev_task_finished = r_cl.build_mesh_task.as_ref().map_or(true, |v| v.is_finished());
+        // 3. Collect cluster meshes ready to build
+        let half_cluster = RawCluster::SIZE as i64 / 2;
+        let dist_sq_3d = |pos: &ClusterPos| -> f64 {
+            let center: DVec3 = glm::convert(pos.get().add_scalar(half_cluster));
+            glm::distance2(&center, &stream_pos)
+        };
 
-                if prev_task_finished {
+        let mut active_builds: usize = 0;
+        for r_cl in self.r_clusters.values_mut() {
+            if let Some(task) = r_cl.build_mesh_task.as_ref() {
+                if task.is_finished() {
                     r_cl.build_mesh_task = None;
                     r_cl.finish_event = Default::default();
+                } else {
+                    active_builds += 1;
+                }
+            }
+        }
+
+        let mut sorted_build_positions: Vec<(ClusterPos, f64)> = self
+            .to_build_meshes
+            .keys()
+            .filter(|pos| {
+                let r_cl = self.r_clusters.get(*pos).unwrap();
+                if r_cl.build_mesh_task.is_some() {
+                    return false;
                 }
 
                 // If any neighbour is not loaded yet, do not build the mesh of this cluster
@@ -218,71 +239,88 @@ impl OverworldRenderer {
                     return false;
                 }
 
-                prev_task_finished
+                true
             })
+            .map(|pos| (*pos, dist_sq_3d(pos)))
             .collect();
 
-        // Sort dirty clusters by distance from observer
-        let mut sorted_build_positions: Vec<_> = to_build_meshes.iter().cloned().collect();
-        sorted_build_positions.par_sort_by_cached_key(|pos| {
-            let diff = pos.get().xy() - stream_pos_i.xy();
-            diff.dot(&diff)
-        });
+        // Sort strictly nearest-first in 3D from observer
+        sorted_build_positions.par_sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+
+        // Bound in-flight mesh builds so newly-near clusters never wait behind a huge far backlog,
+        // while always allowing immediate nearby updates (e.g. block break/place) through.
+        let budget = MAX_IN_FLIGHT_MESH_BUILDS.saturating_sub(active_builds);
+        let immediate_count = sorted_build_positions
+            .iter()
+            .take_while(|(_, d2)| *d2 <= IMMEDIATE_MESH_UPDATE_RADIUS_SQ)
+            .count();
+        sorted_build_positions.truncate(immediate_count.max(budget));
+
+        let to_build_meshes: HashSet<ClusterPos> = sorted_build_positions.iter().map(|(p, _)| *p).collect();
 
         // 4. Schedule new updates
-        let build_processor = VirtualProcessor::new(&self.default_queue);
+        if !sorted_build_positions.is_empty() {
+            let build_processor = VirtualProcessor::new(&self.default_queue);
 
-        for pos in &sorted_build_positions {
-            let r_cl = self.r_clusters.get(pos).unwrap();
+            for (pos, _) in &sorted_build_positions {
+                let r_cl = self.r_clusters.get(pos).unwrap();
 
-            let deps: SmallVec<[ClusterPos; ClusterPartSet::NUM]> = get_side_clusters(pos)
-                .into_iter()
-                .filter(|v| to_build_meshes.contains(v))
-                .collect();
+                let deps: SmallVec<[ClusterPos; ClusterPartSet::NUM]> = get_side_clusters(pos)
+                    .into_iter()
+                    .filter(|v| to_build_meshes.contains(v))
+                    .collect();
 
-            let build_task = {
-                let registry = self.registry.clone();
-                let loaded_clusters = self.loaded_clusters.clone();
-                let pos = *pos;
-                let res_map = self.resource_mapping.clone();
-                let device = self.device.clone();
+                let build_task = {
+                    let registry = self.registry.clone();
+                    let loaded_clusters = self.loaded_clusters.clone();
+                    let pos = *pos;
+                    let res_map = self.resource_mapping.clone();
+                    let device = self.device.clone();
 
-                build_processor.spawn(move || {
-                    let accessor = ClusterNeighbourhoodAccessor::new(registry, &loaded_clusters, pos);
-                    accessor
-                        .is_center_available()
-                        .then(|| accessor.build_mesh(&device, &res_map))
-                })
-            };
+                    build_processor.spawn(move || {
+                        let accessor = ClusterNeighbourhoodAccessor::new(registry, &loaded_clusters, pos);
+                        accessor
+                            .is_center_available()
+                            .then(|| accessor.build_mesh(&device, &res_map))
+                    })
+                };
 
-            let update_info = PendingUpdate {
-                pos: *pos,
-                dependencies: deps
-                    .iter()
-                    .map(|v| Arc::clone(&self.r_clusters[v].finish_event))
-                    .collect(),
-                finish_event: Arc::clone(&r_cl.finish_event),
-                to_update_meshes: Arc::clone(&self.to_update_meshes),
-                build_task,
-            };
+                let update_info = PendingUpdate {
+                    pos: *pos,
+                    dependencies: deps
+                        .iter()
+                        .map(|v| Arc::clone(&self.r_clusters[v].finish_event))
+                        .collect(),
+                    finish_event: Arc::clone(&r_cl.finish_event),
+                    to_update_meshes: Arc::clone(&self.to_update_meshes),
+                    build_task,
+                };
 
-            let build_mesh_task = execution::spawn_coroutine(build_cluster_mesh(update_info));
+                let build_mesh_task = execution::spawn_coroutine(build_cluster_mesh(update_info));
 
-            let r_cl = self.r_clusters.get_mut(pos).unwrap();
-            r_cl.build_mesh_task = Some(build_mesh_task);
+                let r_cl = self.r_clusters.get_mut(pos).unwrap();
+                r_cl.build_mesh_task = Some(build_mesh_task);
+            }
+            build_processor.detach();
+
+            // Remove scheduled clusters
+            self.to_build_meshes
+                .retain(|pos, _| !to_build_meshes.contains(pos));
         }
-        build_processor.detach();
-
-        // Remove schedules clusters
-        self.to_build_meshes
-            .retain(|pos, _| !to_build_meshes.contains(pos));
     }
 
     pub fn update_scene(&mut self, scene: &mut Scene) {
         let mut to_update_mesh = self.to_update_meshes.lock();
 
-        // Remove objects
-        for pos in self.to_remove.drain() {
+        // Remove objects (budgeted per frame to avoid p99 spikes)
+        let removals: SmallVec<[ClusterPos; MAX_REMOVALS_PER_FRAME]> = self
+            .to_remove
+            .iter()
+            .take(MAX_REMOVALS_PER_FRAME)
+            .copied()
+            .collect();
+        for pos in removals {
+            self.to_remove.remove(&pos);
             if let Some(entities) = self.entities.remove(&pos) {
                 scene.remove_object(&entities.solid);
                 scene.remove_object(&entities.translucent);
@@ -290,15 +328,40 @@ impl OverworldRenderer {
             to_update_mesh.remove(&pos);
         }
 
-        // Update meshes for scene objects
-        for (pos, meshes) in to_update_mesh.drain() {
+        // 1. Drain empty ready meshes immediately so invisible air/underground clusters
+        // never consume the visible per-frame upload budget.
+        let mut empty_keys: Vec<ClusterPos> = Vec::new();
+        let mut non_empty: Vec<(ClusterPos, f64)> = Vec::new();
+        let half_cluster = RawCluster::SIZE as i64 / 2;
+        let stream_pos = self.last_stream_pos;
+
+        for (pos, meshes) in to_update_mesh.iter() {
             if meshes.solid.vertex_count() == 0 && meshes.transparent.vertex_count() == 0 {
-                if let Some(entities) = self.entities.remove(&pos) {
-                    scene.remove_object(&entities.solid);
-                    scene.remove_object(&entities.translucent);
-                }
-                continue;
+                empty_keys.push(*pos);
+            } else {
+                let center: DVec3 = glm::convert(pos.get().add_scalar(half_cluster));
+                non_empty.push((*pos, glm::distance2(&center, &stream_pos)));
             }
+        }
+        for pos in empty_keys {
+            to_update_mesh.remove(&pos);
+            if let Some(entities) = self.entities.remove(&pos) {
+                scene.remove_object(&entities.solid);
+                scene.remove_object(&entities.translucent);
+            }
+        }
+
+        // 2. Upload the nearest non-empty cluster meshes first (budgeted per frame to smooth frame pacing)
+        if non_empty.len() > MAX_MESH_UPDATES_PER_FRAME {
+            non_empty.select_nth_unstable_by(MAX_MESH_UPDATES_PER_FRAME, |a, b| a.1.total_cmp(&b.1));
+            non_empty.truncate(MAX_MESH_UPDATES_PER_FRAME);
+        }
+        non_empty.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+
+        for (pos, _) in non_empty {
+            let Some(meshes) = to_update_mesh.remove(&pos) else {
+                continue;
+            };
 
             let entities = self.entities.entry(pos).or_insert_with(|| {
                 let transform_comp = TransformC::new().with_position(glm::convert(*pos.get()));

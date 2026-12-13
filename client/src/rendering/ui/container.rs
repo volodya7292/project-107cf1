@@ -243,13 +243,16 @@ fn container_impl(
                     Default::default()
                 };
 
-                // Set consecutive order
+                // Set consecutive order only when changed (avoids dirtying Relation & full UI relayout!)
                 {
                     let mut scene = ctx.scene();
                     let mut parent = scene.entry(&parent_entity);
-                    parent
-                        .get_mut::<Relation>()
-                        .set_child_order(&entity_state.value(), Some(child_num as u32));
+                    let target_order = Some(child_num as u32);
+                    if parent.get::<Relation>().child_order(&entity_state.value()) != target_order {
+                        parent
+                            .get_mut::<Relation>()
+                            .set_child_order(&entity_state.value(), target_order);
+                    }
                 }
 
                 let opacity = parent_opacity * props.opacity;
@@ -257,8 +260,12 @@ fn container_impl(
 
                 let mut scene = ctx.scene();
                 let mut obj = scene.object::<UIObject<()>>(&(*entity_state.value()).into());
-                *obj.get_mut::<MeshRenderConfigC>() = new_render_config;
-                *obj.layout_mut() = props.layout;
+                if !obj.get::<MeshRenderConfigC>().is_same_static_config(&new_render_config) {
+                    *obj.get_mut::<MeshRenderConfigC>() = new_render_config;
+                }
+                if *obj.layout() != props.layout {
+                    *obj.layout_mut() = props.layout;
+                }
 
                 let raw_uniform_data = obj.get_mut::<UniformDataC>();
                 raw_uniform_data.copy_from_with_offset(offset_of!(UniformData, opacity), opacity);

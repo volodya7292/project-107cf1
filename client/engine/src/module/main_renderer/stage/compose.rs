@@ -37,9 +37,9 @@ impl ComposeStage {
         let compose_sampler = device
             .create_sampler(
                 SamplerFilter::LINEAR,
-                SamplerFilter::NEAREST,
+                SamplerFilter::LINEAR,
                 SamplerMipmap::NEAREST,
-                SamplerClamp::REPEAT,
+                SamplerClamp::CLAMP_TO_EDGE,
                 1.0,
             )
             .unwrap();

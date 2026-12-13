@@ -56,6 +56,15 @@ impl Relation {
         });
     }
 
+    pub fn child_order(&self, entity: &EntityId) -> Option<u32> {
+        self.children
+            .get(&ChildEntityId {
+                value: *entity,
+                order: None,
+            })
+            .and_then(|v| v.order)
+    }
+
     pub fn set_child_order(&mut self, entity: &EntityId, order: Option<u32>) {
         let was_present = self
             .children

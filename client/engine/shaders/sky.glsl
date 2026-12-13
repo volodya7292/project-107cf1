@@ -94,7 +94,7 @@ const sphere_t atmosphere = sphere_t(
 	vec3(0, 0, 0), atmosphere_radius, 0
 );
 
-const int num_samples = 8;
+const int num_samples = 5;
 const int num_samples_light = 1;
 
 
@@ -250,15 +250,29 @@ vec3 get_incident_light(ray_t ray, vec3 sun_dir) {
 		sumM * phaseM * betaM);
 }
 
-ray_t primary_ray(vec2 screen_size, vec2 screen_pixel_pos, vec3 cam_pos, float fov_y, mat4 camView) {
+ray_t primary_ray_inv(vec2 screen_size, vec2 screen_pixel_pos, vec3 cam_pos, float fov_y, mat4 camViewInverse) {
 	float ct = tan(fov_y / 2.0f);
 	vec2 clipCoord = (screen_pixel_pos / screen_size * 2.0f - 1.0f);
 	vec2 screenPos = clipCoord * vec2(ct * (screen_size.x / screen_size.y), -ct);
 
 	vec3 ray_orig = cam_pos;
-	vec4 ray_dir = inverse(camView) * vec4(normalize(vec3(screenPos, -1)), 0.0);
+	vec4 ray_dir = camViewInverse * vec4(normalize(vec3(screenPos, -1)), 0.0);
 
-	return ray_t(ray_orig, ray_dir.xyz);
+	return ray_t(ray_orig, normalize(ray_dir.xyz));
+}
+
+ray_t primary_ray(vec2 screen_size, vec2 screen_pixel_pos, vec3 cam_pos, float fov_y, mat4 camView) {
+	return primary_ray_inv(screen_size, screen_pixel_pos, cam_pos, fov_y, inverse(camView));
+}
+
+vec3 calculateSkyFromRay(vec3 camPos, vec3 rayDir, vec3 sun_dir) {
+    camPos.y += earth_radius;
+    ray_t ray = ray_t(camPos, rayDir);
+    vec3 col = get_incident_light(ray, -sun_dir);
+    if (any(isnan(col))) {
+        col = vec3(0);
+    }
+    return col;
 }
 
 vec3 calculateSky(vec2 fragCoord, vec2 renderSize, vec3 camPos, vec3 camDir, float fov, mat4 camView, vec3 sun_dir) {

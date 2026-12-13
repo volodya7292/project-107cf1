@@ -15,8 +15,8 @@ use crate::utils::wsi::vec2::WSizingInfo;
 use common::lrc::{OwnedRef, OwnedRefMut};
 use common::{MO_RELAXED, MO_SEQCST};
 use lazy_static::lazy_static;
-pub use platform::Platform;
-use std::cell::{Ref, RefCell};
+pub use platform::{EngineMonitorExt, Platform, PlatformImpl};
+use std::cell::{Cell, Ref, RefCell};
 use std::fmt::{Display, Formatter};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -58,6 +58,9 @@ pub struct Engine {
     create_window_fn: Box<dyn Fn(&ActiveEventLoop) -> Window>,
     main_window: Option<RefCell<Window>>,
     curr_sizing_info: Option<WSizingInfo>,
+    last_fullscreen: bool,
+    ui_scale: Cell<f32>,
+    last_ui_scale: f32,
     curr_mode_refresh_rate: u32,
     curr_statistics: EngineStatistics,
     module_manager: RefCell<ModuleManager>,
@@ -70,11 +73,20 @@ pub struct EngineContext<'a> {
     module_manager: &'a RefCell<ModuleManager>,
     window: &'a RefCell<Window>,
     callbacks: &'a RefCell<Vec<Box<dyn FnOnce(&EngineContext, f64)>>>,
+    ui_scale: &'a Cell<f32>,
 }
 
 impl EngineContext<'_> {
     pub fn window(&self) -> Ref<'_, Window> {
         self.window.borrow()
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale.get()
+    }
+
+    pub fn set_ui_scale(&self, scale: f32) {
+        self.ui_scale.set(scale.clamp(0.5, 2.0));
     }
 
     pub fn register_module<M: EngineModule>(&self, module: M) {
@@ -123,6 +135,9 @@ impl Engine {
             create_window_fn: Box::new(window_init),
             main_window: None,
             curr_sizing_info: None,
+            last_fullscreen: false,
+            ui_scale: Cell::new(1.0),
+            last_ui_scale: 1.0,
             curr_mode_refresh_rate: 60,
             curr_statistics: Default::default(),
             module_manager: Default::default(),
@@ -138,12 +153,43 @@ impl Engine {
             module_manager: &self.module_manager,
             window: self.main_window.as_ref().unwrap(),
             callbacks: &self.callbacks,
+            ui_scale: &self.ui_scale,
         }
     }
 
     pub fn run(mut self) {
         let event_loop = self.event_loop.take().unwrap();
         event_loop.run_app(&mut self).unwrap();
+    }
+
+    fn refresh_sizing_info(&mut self, dispatch_resize: bool) {
+        let Some(win_cell) = self.main_window.as_ref() else {
+            return;
+        };
+        let ui_scale = self.ui_scale.get();
+        let (is_fs, sizing_info, raw) = {
+            let win = win_cell.borrow();
+            (
+                win.fullscreen().is_some(),
+                WSizingInfo::get_with_ui_scale(&win, ui_scale),
+                win.inner_size(),
+            )
+        };
+        self.last_fullscreen = is_fs;
+        self.last_ui_scale = ui_scale;
+        self.curr_sizing_info = Some(sizing_info);
+
+        if dispatch_resize && raw.width > 0 && raw.height > 0 {
+            let win = win_cell.borrow();
+            let new_size = crate::utils::wsi::WSISize::<u32>::from_raw(
+                (raw.width, raw.height),
+                self.curr_sizing_info.as_ref().unwrap(),
+            );
+            let event = WSIEvent::Resized(new_size);
+            self.module_manager
+                .borrow()
+                .on_wsi_event(&win, &event, &self.context());
+        }
     }
 }
 
@@ -165,13 +211,12 @@ impl ApplicationHandler for Engine {
         // we don't use StartCause::Init here as it stalls the process if initialization panics
         if cause == winit::event::StartCause::Poll && self.initialized == false {
             let main_window = (self.create_window_fn)(event_loop);
-            let sizing_info = WSizingInfo::get(&main_window);
 
             let curr_monitor = main_window.current_monitor().unwrap();
             let _curr_mode_refresh_rate = curr_monitor.refresh_rate_millihertz().unwrap() / 1000;
 
             self.main_window = Some(RefCell::new(main_window));
-            self.curr_sizing_info = Some(sizing_info);
+            self.refresh_sizing_info(false);
 
             self.module_manager.borrow().on_start(&self.context());
             (self.on_init)(&self.context());
@@ -179,9 +224,14 @@ impl ApplicationHandler for Engine {
         }
 
         if cause == winit::event::StartCause::Poll {
-            // let t0 = Instant::now();
-
-            // println!("HIDDEN {}", (t0 - self.frame_end_time).as_secs_f64());
+            // Detect fullscreen or UI scale transitions (including macOS Space animation completion).
+            let needs_refresh = self.main_window.as_ref().is_some_and(|win_cell| {
+                win_cell.borrow().fullscreen().is_some() != self.last_fullscreen
+                    || (self.ui_scale.get() - self.last_ui_scale).abs() > 1e-4
+            });
+            if needs_refresh {
+                self.refresh_sizing_info(true);
+            }
 
             let module_manger = &*self.module_manager.borrow();
             let ctx = self.context();
@@ -235,8 +285,7 @@ impl ApplicationHandler for Engine {
     ) {
         match &event {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                let main_window = self.main_window.as_ref().unwrap().borrow();
-                self.curr_sizing_info = Some(WSizingInfo::get(&main_window));
+                self.refresh_sizing_info(false);
             }
             WindowEvent::CloseRequested => {
                 self.do_stop.store(true, MO_SEQCST);

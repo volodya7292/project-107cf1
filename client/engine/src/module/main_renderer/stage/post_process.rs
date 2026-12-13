@@ -1,4 +1,5 @@
 use crate::module::main_renderer::UniformsBlock;
+use crate::module::main_renderer::constants::{BLOOM_BLURRED_MAX_MIPS, BLOOM_BLURRED_MAX_SIZE};
 use crate::module::main_renderer::resource_manager::ResourceManagementScope;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
@@ -7,6 +8,7 @@ use common::glm;
 use common::glm::{Mat4, Vec2, Vec4};
 use common::parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use vk_wrapper::buffer::BufferHandleImpl;
 use vk_wrapper::image::ImageParams;
 use vk_wrapper::sampler::SamplerClamp;
@@ -18,6 +20,13 @@ use vk_wrapper::{
 };
 
 pub type PostProcessUniformData = Arc<Mutex<dyn UniformsBlock>>;
+
+struct CustomPostProcess {
+    name: String,
+    pipeline: Arc<Pipeline>,
+    uniform_data: PostProcessUniformData,
+    enabled: Option<Arc<AtomicBool>>,
+}
 
 pub struct PostProcessStage {
     device: Arc<Device>,
@@ -36,7 +45,7 @@ pub struct PostProcessStage {
     bloom_upscale_pipeline: Arc<Pipeline>,
     bloom_sampler: Arc<Sampler>,
 
-    post_processes: Vec<(String, Arc<Pipeline>, PostProcessUniformData)>,
+    post_processes: Vec<CustomPostProcess>,
 
     tonemap_render_pass: Arc<RenderPass>,
     tonemap_pipeline: Arc<Pipeline>,
@@ -388,6 +397,7 @@ impl PostProcessStage {
         name: &str,
         pixel_shader: Arc<Shader>,
         uniform_data: Arc<Mutex<dyn UniformsBlock>>,
+        enabled: Option<Arc<AtomicBool>>,
     ) {
         let signature = self
             .device
@@ -410,8 +420,12 @@ impl PostProcessStage {
             )
             .unwrap();
 
-        self.post_processes
-            .push((name.to_string(), pipeline, uniform_data));
+        self.post_processes.push(CustomPostProcess {
+            name: name.to_string(),
+            pipeline,
+            uniform_data,
+            enabled,
+        });
     }
 
     fn g_buffer_merge_stage(
@@ -558,7 +572,18 @@ impl PostProcessStage {
     ) -> Arc<Image> {
         let mut curr_back_image = input_image;
 
-        for (name, pipeline, uniform_data) in &self.post_processes {
+        for CustomPostProcess {
+            name,
+            pipeline,
+            uniform_data,
+            enabled,
+        } in &self.post_processes
+        {
+            if let Some(flag) = enabled {
+                if !flag.load(Ordering::Relaxed) {
+                    continue;
+                }
+            }
             let fb = resources.request(
                 &format!("post_{name}_fb"),
                 (ctx.render_size,),
@@ -710,11 +735,8 @@ impl PostProcessStage {
         //
         // FINAL = mix(SOURCE, I1, factor)
 
-        const BLURRED_MAX_SIZE: u32 = 2_u32.pow(9);
-        const BLURRED_MAX_MIPS: u32 = 6;
-
         let render_size_min = ctx.render_size.0.min(ctx.render_size.1);
-        let blur_img_scale_factor = (BLURRED_MAX_SIZE as f32 / render_size_min as f32).min(1.0);
+        let blur_img_scale_factor = (BLOOM_BLURRED_MAX_SIZE as f32 / render_size_min as f32).min(1.0);
         let blurred_image_size = (
             (ctx.render_size.0 as f32 * blur_img_scale_factor) as u32,
             (ctx.render_size.1 as f32 * blur_img_scale_factor) as u32,
@@ -727,7 +749,7 @@ impl PostProcessStage {
                 ImageUsageFlags::COLOR_ATTACHMENT | ImageUsageFlags::SAMPLED,
                 blurred_image_size,
             )
-            .with_preferred_mip_levels(BLURRED_MAX_MIPS),
+            .with_preferred_mip_levels(BLOOM_BLURRED_MAX_MIPS),
         );
 
         let bloom_image_views = resources.request(

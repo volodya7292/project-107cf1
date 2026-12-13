@@ -1,5 +1,6 @@
 use crate::ecs::component::VertexMeshC;
 use crate::module::main_renderer::ParallelJob;
+use crate::module::main_renderer::constants::MAX_TRANSFER_SIZE_PER_RUN;
 use crate::module::main_renderer::gpu_executor::{GPUJobDeviceExt, GPUJobExecInfo};
 use crate::module::main_renderer::vertex_mesh::RawVertexMesh;
 use common::types::{HashMap, HashSet};
@@ -7,8 +8,6 @@ use entity_data::{EntityId, SystemAccess, SystemHandler};
 use std::sync::Arc;
 use std::time::Instant;
 use vk_wrapper as vkw;
-
-const MAX_TRANSFER_SIZE_PER_RUN: u64 = 3145728; // 3M ~ 1ms
 
 pub(crate) struct GpuBuffersUpdate<'a> {
     pub device: Arc<vkw::Device>,
@@ -22,6 +21,10 @@ pub(crate) struct GpuBuffersUpdate<'a> {
 impl SystemHandler for GpuBuffersUpdate<'_> {
     fn run(&mut self, _: SystemAccess) {
         let t0 = Instant::now();
+        if self.sorted_buffer_updates_entities.is_empty() {
+            self.run_time = (Instant::now() - t0).as_secs_f64();
+            return;
+        }
         let transfer_queue = self.device.get_queue(vkw::QueueType::Transfer);
         let graphics_queue = self.device.get_queue(vkw::QueueType::Graphics);
 

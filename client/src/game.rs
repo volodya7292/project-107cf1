@@ -39,7 +39,6 @@ use engine::module::ui::UIRenderer;
 use engine::module::ui::reactive::UIReactor;
 use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
-use engine::utils::wsi::find_best_video_mode;
 use engine::vkw::utils::GLSLBool;
 use engine::winit::event::MouseButton;
 use engine::winit::event_loop::ActiveEventLoop;
@@ -54,9 +53,10 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use self::ui::common::{FRAMETIME_GRAPH_SAMPLES, FrametimeStats, ui_root_states};
+use self::ui::common::{FRAMETIME_GRAPH_SAMPLES, FrametimeStats, FrametimeTextStats, ui_root_states};
 
 const PROGRAM_NAME: &str = "project-107cf1";
 const DEF_WINDOW_SIZE: (u32, u32) = (1280, 720);
@@ -104,6 +104,7 @@ struct GameSettings {
     mouse_sensitivity: f64,
     head_bobbing_enabled: bool,
     render_distance: u32,
+    ui_scale: f32,
 }
 
 pub struct MainApp {
@@ -120,6 +121,7 @@ pub struct MainApp {
     settings: GameSettings,
     selected_hotbar_slot: u32,
     post_distortions_uniforms: Arc<Mutex<PostProcessDistortionsUniforms>>,
+    post_distortions_enabled: Arc<AtomicBool>,
 
     cursor_grab: bool,
     root_entity: EntityId,
@@ -128,6 +130,7 @@ pub struct MainApp {
     test_mesh: Arc<RawVertexMesh>,
     frametime_samples_ms: VecDeque<f64>,
     graph_max_ms: f32,
+    last_debug_text_update: Instant,
 }
 
 const WALK_VELOCITY: f64 = 4.6;
@@ -221,16 +224,19 @@ impl MainApp {
             .unwrap();
 
         let post_distortions_uniforms = Arc::new(Mutex::new(PostProcessDistortionsUniforms::default()));
+        let post_distortions_enabled = Arc::new(AtomicBool::new(false));
         let renderer_post_processes = vec![
             PostProcess {
                 name: "sky".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_sky.frag.spv").to_vec(),
                 uniform_data: Arc::new(Mutex::new(())),
+                enabled: None,
             },
             PostProcess {
                 name: "liquid_distortions".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_distortions.frag.spv").to_vec(),
                 uniform_data: post_distortions_uniforms.clone(),
+                enabled: Some(post_distortions_enabled.clone()),
             },
         ];
         let renderer = MainRenderer::new(
@@ -241,9 +247,9 @@ impl MainApp {
                 prefer_triple_buffering: true,
                 textures_mipmaps: true,
                 texture_quality: main_renderer::TextureQuality::STANDARD,
-                textures_max_anisotropy: 16.0,
+                textures_max_anisotropy: crate::rendering::constants::DEFAULT_MAX_ANISOTROPY,
             },
-            512,
+            crate::rendering::constants::MAX_TEXTURE_COUNT,
             |_adapter| 0,
             root_entity,
             ctx,
@@ -313,15 +319,18 @@ impl MainApp {
                 mouse_sensitivity: 1.0,
                 head_bobbing_enabled: true,
                 render_distance: 256,
+                ui_scale: 1.0,
             },
             selected_hotbar_slot: 0,
             post_distortions_uniforms,
+            post_distortions_enabled,
             cursor_grab: false,
             root_entity,
             ui_reactor: Lrc::wrap(ui_reactor),
             test_mesh: test_mesh.raw(),
             frametime_samples_ms: VecDeque::with_capacity(300),
             graph_max_ms: 25.0,
+            last_debug_text_update: Instant::now() - Duration::from_secs(1),
         };
         ctx.register_module(game);
 
@@ -440,6 +449,17 @@ impl MainApp {
                 orch.set_y_render_distance(dist as u64);
             }
         }
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        self.settings.ui_scale
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32, ctx: &EngineContext) {
+        let clamped = (scale * 20.0).round() / 20.0;
+        let clamped = clamped.clamp(0.75, 1.50);
+        self.settings.ui_scale = clamped;
+        ctx.set_ui_scale(clamped);
     }
 
     pub fn select_hotbar_slot(&mut self, slot: u32) {
@@ -824,12 +844,14 @@ impl MainApp {
         }
 
         FrametimeStats {
-            current_ms: current_ms as f32,
-            fps: (1000.0 / current_ms) as f32,
-            p50_ms,
-            p95_ms,
-            p99_ms,
-            max_ms,
+            text: FrametimeTextStats {
+                current_ms: current_ms as f32,
+                fps: (1000.0 / current_ms) as f32,
+                p50_ms,
+                p95_ms,
+                p99_ms,
+                max_ms,
+            },
             sample_count: visible_count as u32,
             packed_samples,
         }
@@ -1247,9 +1269,10 @@ impl MainApp {
                 inside_liquid = !data.liquid_state().is_empty();
             }
 
-            {
+            self.post_distortions_enabled.store(inside_liquid, Ordering::Relaxed);
+            if inside_liquid {
                 let mut post_distortions = self.post_distortions_uniforms.lock();
-                post_distortions.inside_water = inside_liquid as GLSLBool;
+                post_distortions.inside_water = 1;
             }
 
             let target_fov = if inside_liquid {
@@ -1322,6 +1345,8 @@ impl EngineModule for MainApp {
         }
 
         let frametime_stats = self.record_frametime(delta_time);
+        let now = Instant::now();
+        let should_update_debug_text = now.duration_since(self.last_debug_text_update) >= Duration::from_millis(100);
         let debug_visible = {
             let reactor = self.ui_reactor();
             let visible = reactor
@@ -1329,6 +1354,11 @@ impl EngineModule for MainApp {
                 .map(|s| *s.value())
                 .unwrap_or(false);
             if visible {
+                if should_update_debug_text {
+                    if let Some(ft_text) = reactor.root_state(&ui_root_states::FRAMETIME_TEXT_STATS) {
+                        ft_text.update(frametime_stats.text);
+                    }
+                }
                 if let Some(ft_state) = reactor.root_state(&ui_root_states::FRAMETIME_STATS) {
                     ft_state.update(frametime_stats);
                 }
@@ -1340,17 +1370,24 @@ impl EngineModule for MainApp {
             let reactor = self.ui_reactor();
             let player_state = curr_state.overworld.interface().persisted_state().player_state();
 
-            // Update HUD
+            // Update HUD only on meaningful quantized changes (avoids 50Hz UI layout rebuilds from 1e-5 satiety drift)
             {
                 let player_health_state = reactor.root_state(&ui_root_states::PLAYER_HEALTH).unwrap();
                 let player_satiety_state = reactor.root_state(&ui_root_states::PLAYER_SATIETY).unwrap();
 
-                player_health_state.update(player_state.health());
-                player_satiety_state.update(player_state.satiety());
+                let q_health = if player_state.health() <= 0.0 {
+                    0.0
+                } else {
+                    (player_state.health() * 200.0).round() / 200.0
+                };
+                let q_satiety = (player_state.satiety() * 200.0).round() / 200.0;
+
+                player_health_state.update(q_health);
+                player_satiety_state.update(q_satiety);
             }
 
-            // Update debug info only while F3 overlay is visible
-            if debug_visible {
+            // Update F3 debug text at 10 Hz while visible (GPU frametime graph still updates every frame)
+            if debug_visible && should_update_debug_text {
                 let app_time = ctx.module_last_update_time::<MainApp>();
                 let input_time = ctx.module_last_update_time::<Input>();
                 let ui_inter_manager_time = ctx.module_last_update_time::<UIInteractionManager>();
@@ -1358,7 +1395,14 @@ impl EngineModule for MainApp {
                 let main_renderer_time = ctx.module_last_update_time::<MainRenderer>();
                 let scene_time = ctx.module_last_update_time::<Scene>();
 
-                let renderer_timings = ctx.module::<MainRenderer>().last_timings();
+                let (renderer_timings, render_size, surface_size, scale_factor) = {
+                    let r = ctx.module::<MainRenderer>();
+                    (r.last_timings(), r.render_size(), r.surface_size(), r.scale_factor())
+                };
+                let res_line = format!(
+                    "Render: {}x{} (surf {}x{}, scale {:.2}x)",
+                    render_size.x, render_size.y, surface_size.x, surface_size.y, scale_factor
+                );
 
                 let pos_line = if let Some(p) = player_state.position() {
                     format!("Pos: {:.2} {:.2} {:.2}", p.x, p.y, p.z)
@@ -1409,6 +1453,7 @@ impl EngineModule for MainApp {
 
                 let debug_info_state = reactor.root_state(&ui_root_states::DEBUG_INFO).unwrap();
                 debug_info_state.update(vec![
+                    res_line,
                     pos_line,
                     vel_line,
                     look_at_line,
@@ -1427,6 +1472,10 @@ impl EngineModule for MainApp {
             }
         };
 
+        if debug_visible && should_update_debug_text {
+            self.last_debug_text_update = now;
+        }
+
         if self.is_menu_visible().unwrap_or(true) {
             return;
         }
@@ -1438,9 +1487,9 @@ impl EngineModule for MainApp {
         };
 
         let overworld_renderer = Arc::clone(main_state.lock().overworld_renderer.as_ref().unwrap());
-        overworld_renderer
-            .lock()
-            .update_scene(&mut ctx.module_mut::<Scene>());
+        if let Some(mut or) = overworld_renderer.try_lock() {
+            or.update_scene(&mut ctx.module_mut::<Scene>());
+        }
     }
 
     fn on_wsi_event(&mut self, main_window: &Window, event: &WSIEvent, ctx: &EngineContext) {
@@ -1487,11 +1536,10 @@ impl EngineModule for MainApp {
                         }
                     }
                     KeyCode::F11 => {
-                        if let Some(_) = main_window.fullscreen() {
+                        if main_window.fullscreen().is_some() {
                             main_window.set_fullscreen(None);
                         } else {
-                            let mode = find_best_video_mode(&main_window.current_monitor().unwrap());
-                            main_window.set_fullscreen(Some(Fullscreen::Exclusive(mode)))
+                            main_window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                         }
                     }
                     _ => {}

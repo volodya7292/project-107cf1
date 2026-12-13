@@ -5,7 +5,7 @@ use common::parking_lot::Mutex;
 use common::types::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use vk_wrapper::{Device, DeviceError, QueueType};
+use vk_wrapper::{Device, DeviceError, QueueType, WaitSemaphore};
 
 struct StageInfo {
     execution_dependencies: HashSet<RenderStageId>,
@@ -149,7 +149,11 @@ impl StageManager {
         &self.stages
     }
 
-    pub unsafe fn execute_to_completion(&mut self, ctx: &StageContext) -> Result<(), DeviceError> {
+    pub unsafe fn execute_to_completion(
+        &mut self,
+        ctx: &StageContext,
+        initial_wait_semaphores: &[WaitSemaphore],
+    ) -> Result<(), DeviceError> {
         unsafe {
             // Safety: waiting for completion of pending cmd lists
             // is done inside Device::run_jobs()
@@ -184,9 +188,11 @@ impl StageManager {
                     .stages
                     .iter()
                     .zip(&run_results)
-                    .map(|(id, run_result)| {
+                    .enumerate()
+                    .map(|(stage_idx, (id, run_result))| {
                         let info = &self.stages_infos[id];
-                        info.execution_dependencies
+                        let mut waits: Vec<_> = info
+                            .execution_dependencies
                             .iter()
                             .map(|dep_id| {
                                 let dep_info = &self.stages_infos[dep_id];
@@ -196,7 +202,11 @@ impl StageManager {
                                 dep_job.wait_semaphore_next()
                             })
                             .chain(run_result.wait_semaphores.iter().cloned())
-                            .collect::<Vec<_>>()
+                            .collect();
+                        if batch_idx == 0 && stage_idx == 0 && !initial_wait_semaphores.is_empty() {
+                            waits.extend(initial_wait_semaphores.iter().cloned());
+                        }
+                        waits
                     })
                     .collect();
                 let mut submit_jobs: Vec<_> = submit_batch

@@ -8,7 +8,6 @@ use crate::overworld::{
     ClusterState, ClusterStateEnum, LoadedClusters, Overworld, OverworldCluster, TrackingCluster,
 };
 use common::glm;
-use common::glm::DVec2;
 use common::parking_lot::RwLockWriteGuard;
 use common::types::{HashMap, HashSet};
 use common::{MO_RELAXED, MO_RELEASE};
@@ -27,6 +26,8 @@ pub struct OverworldOrchestrator {
     r_clusters: HashMap<ClusterPos, RCluster>,
     cluster_load_processor: VirtualProcessor,
     cluster_compression_processor: VirtualProcessor,
+    last_layout_key: Option<(ClusterPos, u64, u64)>,
+    cached_sorted_layout: Vec<ClusterPosDistance>,
 }
 
 struct RCluster {
@@ -110,13 +111,9 @@ fn get_clusters_difference(
         .iter()
         .map(|p| ClusterPosDistance {
             pos: *p,
-            // distance: glm::distance2(
-            //     &glm::convert::<_, DVec3>(p.get().add_scalar(RawCluster::SIZE as i64 / 2)),
-            //     &stream_pos,
-            // ),
             distance: glm::distance2(
-                &glm::convert::<_, DVec2>(p.get().xy().add_scalar(RawCluster::SIZE as i64 / 2)),
-                &stream_pos.xy(),
+                &glm::convert::<_, DVec3>(p.get().add_scalar(RawCluster::SIZE as i64 / 2)),
+                stream_pos,
             ),
         })
         .collect();
@@ -212,6 +209,8 @@ impl OverworldOrchestrator {
             r_clusters: Default::default(),
             cluster_load_processor: VirtualProcessor::new(&default_queue().unwrap()),
             cluster_compression_processor: VirtualProcessor::new(&default_queue().unwrap()),
+            last_layout_key: None,
+            cached_sorted_layout: Vec::new(),
         }
     }
 
@@ -232,35 +231,58 @@ impl OverworldOrchestrator {
     }
 
     pub fn update(&mut self) -> OverworldUpdateResult {
-        // Lock loaded_clusters so no accessor can modify clusters
-        let mut o_clusters = self.loaded_clusters.write();
         let r_clusters = &mut self.r_clusters;
 
-        let clusters_diff = get_clusters_difference(
-            &self.stream_pos,
-            self.xz_render_distance,
-            self.y_render_distance,
-            r_clusters,
-        );
+        // Compute cluster layout diff BEFORE touching loaded_clusters lock,
+        // and skip expensive 12k-entry layout hashing + sorting if stream cluster & render distance didn't change.
+        let stream_cluster = BlockPos::from_f64(&self.stream_pos).cluster_pos();
+        let layout_key = (stream_cluster, self.xz_render_distance, self.y_render_distance);
 
-        // Cancel tasks associated with removed clusters
-        for d_pos in &clusters_diff.to_remove {
+        let (to_add, to_remove) = if self.last_layout_key != Some(layout_key) {
+            let clusters_diff = get_clusters_difference(
+                &self.stream_pos,
+                self.xz_render_distance,
+                self.y_render_distance,
+                r_clusters,
+            );
+            self.last_layout_key = Some(layout_key);
+            self.cached_sorted_layout = clusters_diff.sorted_layout;
+            (clusters_diff.to_add, clusters_diff.to_remove)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        // Cancel tasks associated with removed clusters (outside loaded_clusters lock)
+        for d_pos in &to_remove {
             let cluster = r_clusters.get_mut(d_pos).unwrap();
             if let Some(task) = cluster.load_task.take() {
                 task.cancel();
             }
         }
 
-        // 1. Apply clusters difference
-        remove_clusters(&clusters_diff.to_remove, r_clusters, &mut o_clusters);
-        add_new_clusters(&clusters_diff.to_add, r_clusters, &mut o_clusters);
+        // Only acquire exclusive write lock when clusters are actually added or removed;
+        // on steady-state ticks (99% of ticks) take a shared read lock so the render thread never stalls!
+        let o_clusters = if !to_add.is_empty() || !to_remove.is_empty() {
+            let mut o_clusters = self.loaded_clusters.write();
+            remove_clusters(&to_remove, r_clusters, &mut o_clusters);
+            add_new_clusters(&to_add, r_clusters, &mut o_clusters);
+            RwLockWriteGuard::downgrade(o_clusters)
+        } else {
+            self.loaded_clusters.read()
+        };
 
-        // Write access is not needed anymore
-        let o_clusters = RwLockWriteGuard::downgrade(o_clusters);
-
-        // 2. Load new clusters
+        // 2. Load new clusters (bounded in-flight queue, strictly nearest-first in 3D)
         // ------------------------------------------------------------------------------------------------------
-        for d_pos in clusters_diff.sorted_layout.iter() {
+        const MAX_IN_FLIGHT_LOADS: usize = 64;
+        let mut active_loads = r_clusters
+            .values()
+            .filter(|r| r.load_task.as_ref().is_some_and(|t| !t.is_finished()))
+            .count();
+
+        for d_pos in self.cached_sorted_layout.iter() {
+            if active_loads >= MAX_IN_FLIGHT_LOADS {
+                break;
+            }
             let pos = d_pos.pos;
             let o_cluster = o_clusters.get(&pos).unwrap();
             let r_cluster = r_clusters.get_mut(&pos).unwrap();
@@ -279,6 +301,7 @@ impl OverworldOrchestrator {
                 .cluster_load_processor
                 .spawn(move || interface.load_cluster(&pos));
             r_cluster.load_task = Some(load_task);
+            active_loads += 1;
         }
 
         let mut just_loaded_clusters = HashSet::with_capacity(1024);
@@ -397,8 +420,8 @@ impl OverworldOrchestrator {
 
         OverworldUpdateResult {
             dirty_clusters_parts: dirty_clusters,
-            new_clusters: clusters_diff.to_add,
-            removed_clusters: clusters_diff.to_remove,
+            new_clusters: to_add,
+            removed_clusters: to_remove,
         }
     }
 

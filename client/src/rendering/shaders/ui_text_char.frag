@@ -5,7 +5,7 @@
 #include "ui.glsl"
 #include "../../../engine/shaders/text_char_frag_template.glsl"
 
-layout(set = SET_PER_OBJECT, binding = BINDING_OBJECT_INFO) uniform ObjectData {
+layout(set = SET_PER_OBJECT, binding = BINDING_OBJECT_INFO, scalar) uniform ObjectData {
     mat4 model;
     Rect clip_rect;
     float opacity;

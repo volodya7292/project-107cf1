@@ -54,7 +54,6 @@ impl Overworld {
         object_aabb: &AABB,
     ) -> DVec3 {
         let aabb_in_full_motion = object_aabb.combine(&object_aabb.translate(&motion_delta));
-        let global_object_aabb = object_aabb.translate(&curr_object_pos);
         let global_motion_aabb = aabb_in_full_motion.translate(&curr_object_pos);
 
         // Use motion_aabb to account for extreme motion deltas to prevent 'tunneling'
@@ -85,34 +84,45 @@ impl Overworld {
             }
         }
 
-        let res_dir = -motion_delta;
         let mut new_object_pos = curr_object_pos;
 
-        let x_delta = DVec3::new(motion_delta.x, 0.0, 0.0);
-        let y_delta = DVec3::new(0.0, motion_delta.y, 0.0);
-        let z_delta = DVec3::new(0.0, 0.0, motion_delta.z);
+        // Resolve collisions per axis sequentially (Y first, then X, then Z), updating the
+        // swept AABB from the *current* resolved position after each axis so wall/corner
+        // contacts never create phantom Y collisions that cancel jumps or block ledge climbs.
+        if motion_delta.y != 0.0 {
+            let y_start = object_aabb.translate(&new_object_pos);
+            new_object_pos.y += motion_delta.y;
+            let in_motion_aabb = y_start.combine(&object_aabb.translate(&new_object_pos));
+            let res_dir = DVec3::new(0.0, -motion_delta.y, 0.0);
+            new_object_pos.y -= collision_delta_many2one(&blocks_aabbs, &in_motion_aabb, &res_dir).y;
+        }
 
-        // Resolve collisions on separate axes independently of each other
-        // to correctly calculate collision deltas
+        if motion_delta.x != 0.0 {
+            let x_start = object_aabb.translate(&new_object_pos);
+            new_object_pos.x += motion_delta.x;
+            let in_motion_aabb = x_start.combine(&object_aabb.translate(&new_object_pos));
+            let res_dir = DVec3::new(-motion_delta.x, 0.0, 0.0);
+            new_object_pos.x -= collision_delta_many2one(&blocks_aabbs, &in_motion_aabb, &res_dir).x;
+        }
 
-        new_object_pos += x_delta;
-        let in_motion_aabb = global_object_aabb.combine(&object_aabb.translate(&new_object_pos));
-        new_object_pos.x -= collision_delta_many2one(&blocks_aabbs, &in_motion_aabb, &res_dir).x;
+        if motion_delta.z != 0.0 {
+            let z_start = object_aabb.translate(&new_object_pos);
+            new_object_pos.z += motion_delta.z;
+            let in_motion_aabb = z_start.combine(&object_aabb.translate(&new_object_pos));
+            let res_dir = DVec3::new(0.0, 0.0, -motion_delta.z);
+            new_object_pos.z -= collision_delta_many2one(&blocks_aabbs, &in_motion_aabb, &res_dir).z;
+        }
 
-        new_object_pos += y_delta;
-        let in_motion_aabb = global_object_aabb.combine(&object_aabb.translate(&new_object_pos));
-        new_object_pos.y -= collision_delta_many2one(&blocks_aabbs, &in_motion_aabb, &res_dir).y;
-
-        new_object_pos += z_delta;
-        let in_motion_aabb = global_object_aabb.combine(&object_aabb.translate(&new_object_pos));
-        new_object_pos.z -= collision_delta_many2one(&blocks_aabbs, &in_motion_aabb, &res_dir).z;
+        // If motion_delta is zero (stability check), resolve any residual overlap on all axes
+        if motion_delta == DVec3::zeros() {
+            let curr_aabb = object_aabb.translate(&new_object_pos);
+            new_object_pos -= collision_delta_many2one(&blocks_aabbs, &curr_aabb, &DVec3::zeros());
+        }
 
         new_object_pos
     }
 
-    /// If collisions can't be resolved, return the initial position
-    /// without applying the motion delta. Returns new object position.
-    /// Ensures that the object can't move in unresolvable situations.
+    /// Resolves collisions cleanly per axis without letting an X/Z corner rollback cancel a valid Y jump.
     pub fn try_resolve_collisions(
         &self,
         curr_object_pos: DVec3,
@@ -120,13 +130,22 @@ impl Overworld {
         object_aabb: &AABB,
     ) -> DVec3 {
         let new_pos = self.resolve_collisions_fairly(curr_object_pos, motion_delta, object_aabb);
-        // Use another fair collision resolution to check the first resolution stability.
         let new_pos2 = self.resolve_collisions_fairly(new_pos, DVec3::zeros(), object_aabb);
 
-        if new_pos.abs_diff_eq(&new_pos2, MOTION_EPSILON) {
-            new_pos
+        if new_pos.abs_diff_eq(&new_pos2, MOTION_EPSILON * 10.0) {
+            return new_pos;
+        }
+
+        // Fallback: preserve vertical (Y) motion even if horizontal corner contact is unresolvable
+        let y_only = self.resolve_collisions_fairly(
+            curr_object_pos,
+            DVec3::new(0.0, motion_delta.y, 0.0),
+            object_aabb,
+        );
+        let y_check = self.resolve_collisions_fairly(y_only, DVec3::zeros(), object_aabb);
+        if y_only.abs_diff_eq(&y_check, MOTION_EPSILON * 10.0) {
+            y_only
         } else {
-            // The collision can't be resolved
             curr_object_pos
         }
     }

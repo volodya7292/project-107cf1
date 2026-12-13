@@ -17,7 +17,9 @@ pub use common::glm::Vec2;
 pub use common::make_static_id;
 pub use common::types::CmpArc;
 pub use engine::ecs::component::simple_text::{StyledString, TextHAlign, TextStyle};
-pub use engine::ecs::component::ui::{ClickedCallback, CrossAlign, Padding, Position, Sizing, UILayoutC};
+pub use engine::ecs::component::ui::{
+    ClickedCallback, CrossAlign, FlowAlign, Padding, Position, Sizing, UILayoutC,
+};
 pub use engine::event::WSIKeyboardInput;
 pub use engine::module::ui::color::Color;
 pub use engine::module::ui::reactive::{ReactiveState, UIReactor, UIScopeContext};
@@ -32,19 +34,17 @@ pub type ModalFn = CmpArc<dyn Fn(&mut UIScopeContext) + Send + Sync + 'static>;
 
 pub const FRAMETIME_GRAPH_SAMPLES: usize = 128;
 
-#[derive(Clone, PartialEq)]
-pub struct FrametimeStats {
+#[derive(Clone, Copy, PartialEq)]
+pub struct FrametimeTextStats {
     pub current_ms: f32,
     pub fps: f32,
     pub p50_ms: f32,
     pub p95_ms: f32,
     pub p99_ms: f32,
     pub max_ms: f32,
-    pub sample_count: u32,
-    pub packed_samples: [u32; FRAMETIME_GRAPH_SAMPLES / 4],
 }
 
-impl Default for FrametimeStats {
+impl Default for FrametimeTextStats {
     fn default() -> Self {
         Self {
             current_ms: 0.0,
@@ -53,6 +53,21 @@ impl Default for FrametimeStats {
             p95_ms: 0.0,
             p99_ms: 0.0,
             max_ms: 25.0,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct FrametimeStats {
+    pub text: FrametimeTextStats,
+    pub sample_count: u32,
+    pub packed_samples: [u32; FRAMETIME_GRAPH_SAMPLES / 4],
+}
+
+impl Default for FrametimeStats {
+    fn default() -> Self {
+        Self {
+            text: FrametimeTextStats::default(),
             sample_count: 0,
             packed_samples: [0; FRAMETIME_GRAPH_SAMPLES / 4],
         }
@@ -60,7 +75,7 @@ impl Default for FrametimeStats {
 }
 
 pub mod ui_root_states {
-    use super::{FrametimeStats, ModalFn};
+    use super::{FrametimeStats, FrametimeTextStats, ModalFn};
     use base::overworld::item::ItemStack;
     use engine::module::ui::reactive::StateId;
     use lazy_static::lazy_static;
@@ -69,6 +84,7 @@ pub mod ui_root_states {
         pub static ref DEBUG_INFO: StateId<Vec<String>> = "debug_info".into();
         pub static ref DEBUG_INFO_VISIBLE: StateId<bool> = "debug_info_visible".into();
         pub static ref FRAMETIME_STATS: StateId<FrametimeStats> = "frametime_stats".into();
+        pub static ref FRAMETIME_TEXT_STATS: StateId<FrametimeTextStats> = "frametime_text_stats".into();
         pub static ref MENU_VISIBLE: StateId<bool> = "menu_visible".into();
         pub static ref ACTIVE_MODAL_VIEWS: StateId<Vec<ModalFn>> = "curr_modal_view".into();
         pub static ref CURR_MENU_TAB: StateId<&'static str> = "curr_menu_tab".into();

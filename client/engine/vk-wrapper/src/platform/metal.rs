@@ -59,10 +59,19 @@ pub unsafe fn metal_layer_from_ns_view(view: *mut c_void) -> Layer {
     }
 }
 
-pub unsafe fn metal_layer_update(handle: AppKitWindowHandle) {
+pub unsafe fn metal_layer_update(handle: AppKitWindowHandle, contents_scale_override: Option<f64>) {
     unsafe {
         let view: *mut AnyObject = mem::transmute(handle.ns_view.as_ptr());
-        let contents_scale: CGFloat = msg_send![view, backingScaleFactor];
+        let contents_scale: CGFloat = if let Some(scale) = contents_scale_override {
+            scale as CGFloat
+        } else {
+            let window: *mut AnyObject = msg_send![view, window];
+            if !window.is_null() {
+                msg_send![window, backingScaleFactor]
+            } else {
+                1.0
+            }
+        };
 
         let Layer::Existing(layer) = metal_layer_from_handle(handle) else {
             panic!("CAMetalLayer does not exist");

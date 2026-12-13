@@ -636,6 +636,8 @@ impl UIRenderer {
                 transform.scale = new_scale;
                 transform.position = new_position;
 
+                dirty_elements.insert(*node);
+
                 // if parent transform changed, then all children transforms must be recalculated
                 let relation = entry.get_mut::<Relation>();
                 for child in relation.unordered_children() {

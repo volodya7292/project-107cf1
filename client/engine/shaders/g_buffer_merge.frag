@@ -92,12 +92,8 @@ void main() {
         }
     }
 
-    vec3 worldPos = texture(gPosition, inUV).rgb;
-    float depth = texture(gDepth, inUV).r;
-
     vec4 solidColor = texture(gAlbedo, inUV);
     vec4 emission = texture(gEmissive, inUV);
-    vec3 normal = sphericalAnglesToNormal(texture(gNormal, inUV).xy);
 
     // Combine solid albedo with un-clamped HDR emission before overlaying translucency
     vec3 solidPremul = solidColor.rgb * solidColor.a + emission.rgb;
