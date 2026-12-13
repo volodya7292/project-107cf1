@@ -822,7 +822,7 @@ impl MainRenderer {
             res: resources,
             update_handlers: vec![],
             stage_manager,
-            main_light_dir: Vec3::new(0.0, -1.0, 0.0),
+            main_light_dir: Vec3::new(-0.48, -0.72, -0.50).normalize(),
             last_timings: Default::default(),
         };
         renderer.on_resize(curr_size);

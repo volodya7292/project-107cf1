@@ -14,6 +14,7 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
 
     ctx.request_state(&*ui_root_states::DEBUG_INFO, Vec::<String>::new);
     ctx.request_state(&*ui_root_states::DEBUG_INFO_VISIBLE, || false);
+    ctx.request_state(&*ui_root_states::FRAMETIME_STATS, FrametimeStats::default);
     ctx.request_state(&*ui_root_states::MENU_VISIBLE, || true);
     ctx.request_state(&*ui_root_states::CURR_MENU_TAB, || "");
     ctx.request_state(&*ui_root_states::WORLD_NAME_LIST, Vec::<String>::new);
@@ -51,38 +52,77 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
             return;
         };
 
-        let app = ctx.app();
-        let ui_reactor = app.ui_reactor();
+        if state != ElementState::Pressed {
+            return;
+        }
 
         let Some(code) = code else {
             return;
         };
 
-        if code == KeyCode::BracketRight {
-            let debug_info_visible = ui_reactor
-                .root_state(&ui_root_states::DEBUG_INFO_VISIBLE)
-                .unwrap();
-            if state == ElementState::Released {
+        match code {
+            KeyCode::BracketRight | KeyCode::F3 => {
+                let app = ctx.app();
+                let ui_reactor = app.ui_reactor();
+                let debug_info_visible = ui_reactor
+                    .root_state(&ui_root_states::DEBUG_INFO_VISIBLE)
+                    .unwrap();
                 debug_info_visible.update_with(|visible| !*visible);
             }
-        }
-        if code == KeyCode::Tab {
-            let inventory_state = ui_reactor.root_state(&ui_root_states::INVENTORY_VISIBLE).unwrap();
-            inventory_state.update(state == ElementState::Pressed);
-        }
-        if code == KeyCode::KeyQ {
-            let selected_item_idx = ui_reactor
-                .root_state(&ui_root_states::SELECTED_INVENTORY_ITEM_IDX)
-                .unwrap();
-            selected_item_idx
-                .update_with(|v| (*v as i32 - 1).rem_euclid(NUM_INTENTORY_ITEM_SLOTS as i32) as u32);
-        }
-        if code == KeyCode::KeyE {
-            let selected_item_idx = ui_reactor
-                .root_state(&ui_root_states::SELECTED_INVENTORY_ITEM_IDX)
-                .unwrap();
-            selected_item_idx
-                .update_with(|v| (*v as i32 + 1).rem_euclid(NUM_INTENTORY_ITEM_SLOTS as i32) as u32);
+            KeyCode::Tab | KeyCode::KeyI => {
+                let app = ctx.app();
+                let ui_reactor = app.ui_reactor();
+                let in_game = *ui_reactor
+                    .root_state(&ui_root_states::IN_GAME_PROCESS)
+                    .unwrap()
+                    .value();
+                let menu_visible = *ui_reactor
+                    .root_state(&ui_root_states::MENU_VISIBLE)
+                    .unwrap()
+                    .value();
+                let player_health = *ui_reactor
+                    .root_state(&ui_root_states::PLAYER_HEALTH)
+                    .unwrap()
+                    .value();
+                if in_game && !menu_visible && player_health > 0.0 {
+                    let inventory_state = ui_reactor
+                        .root_state(&ui_root_states::INVENTORY_VISIBLE)
+                        .unwrap();
+                    inventory_state.update_with(|visible| !*visible);
+                }
+            }
+            KeyCode::KeyQ | KeyCode::KeyE => {
+                let mut app = ctx.app();
+                let next_slot = {
+                    let ui_reactor = app.ui_reactor();
+                    let in_game = *ui_reactor
+                        .root_state(&ui_root_states::IN_GAME_PROCESS)
+                        .unwrap()
+                        .value();
+                    let menu_visible = *ui_reactor
+                        .root_state(&ui_root_states::MENU_VISIBLE)
+                        .unwrap()
+                        .value();
+                    let player_health = *ui_reactor
+                        .root_state(&ui_root_states::PLAYER_HEALTH)
+                        .unwrap()
+                        .value();
+                    if in_game && !menu_visible && player_health > 0.0 {
+                        let current = *ui_reactor
+                            .root_state(&ui_root_states::SELECTED_INVENTORY_ITEM_IDX)
+                            .unwrap()
+                            .value();
+                        let delta: i32 = if code == KeyCode::KeyE { 1 } else { -1 };
+                        Some((current as i32 + delta).rem_euclid(HOTBAR_SLOTS.len() as i32) as u32)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(slot) = next_slot {
+                    app.select_hotbar_slot(slot);
+                }
+            }
+            _ => {}
         }
     }
 

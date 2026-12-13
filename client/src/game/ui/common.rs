@@ -1,6 +1,5 @@
 pub use crate::game::ui::inventory::game_inventory_overlay;
 pub use crate::game::{EngineCtxGameExt, MainApp};
-pub use crate::rendering::item_visuals::ItemVisuals;
 pub use crate::rendering::ui::backgrounds::game_effects;
 pub use crate::rendering::ui::container::{
     background, container, container_props, container_props_init, expander, height_spacer, width_spacer,
@@ -13,7 +12,7 @@ pub use crate::rendering::ui::scrollable_container::scrollable_container;
 pub use crate::rendering::ui::text::reactive::{ui_text, ui_text_props};
 pub use crate::rendering::ui::{STATE_ENTITY_ID, backgrounds, ui_callbacks};
 pub use base::overworld::item::ItemStack;
-pub use base::player::{self, NUM_INTENTORY_ITEM_SLOTS};
+pub use base::player;
 pub use common::glm::Vec2;
 pub use common::make_static_id;
 pub use common::types::CmpArc;
@@ -31,8 +30,37 @@ pub use std::sync::Arc;
 
 pub type ModalFn = CmpArc<dyn Fn(&mut UIScopeContext) + Send + Sync + 'static>;
 
+pub const FRAMETIME_GRAPH_SAMPLES: usize = 128;
+
+#[derive(Clone, PartialEq)]
+pub struct FrametimeStats {
+    pub current_ms: f32,
+    pub fps: f32,
+    pub p50_ms: f32,
+    pub p95_ms: f32,
+    pub p99_ms: f32,
+    pub max_ms: f32,
+    pub sample_count: u32,
+    pub packed_samples: [u32; FRAMETIME_GRAPH_SAMPLES / 4],
+}
+
+impl Default for FrametimeStats {
+    fn default() -> Self {
+        Self {
+            current_ms: 0.0,
+            fps: 0.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+            max_ms: 25.0,
+            sample_count: 0,
+            packed_samples: [0; FRAMETIME_GRAPH_SAMPLES / 4],
+        }
+    }
+}
+
 pub mod ui_root_states {
-    use super::ModalFn;
+    use super::{FrametimeStats, ModalFn};
     use base::overworld::item::ItemStack;
     use engine::module::ui::reactive::StateId;
     use lazy_static::lazy_static;
@@ -40,6 +68,7 @@ pub mod ui_root_states {
     lazy_static! {
         pub static ref DEBUG_INFO: StateId<Vec<String>> = "debug_info".into();
         pub static ref DEBUG_INFO_VISIBLE: StateId<bool> = "debug_info_visible".into();
+        pub static ref FRAMETIME_STATS: StateId<FrametimeStats> = "frametime_stats".into();
         pub static ref MENU_VISIBLE: StateId<bool> = "menu_visible".into();
         pub static ref ACTIVE_MODAL_VIEWS: StateId<Vec<ModalFn>> = "curr_modal_view".into();
         pub static ref CURR_MENU_TAB: StateId<&'static str> = "curr_menu_tab".into();
@@ -58,3 +87,28 @@ pub const TAB_TITLE_COLOR: Color = Color::rgb(0.5, 1.8, 0.5);
 // const BUTTON_TEXT_COLOR: Color = Color::rgb(3.0, 6.0, 3.0);
 pub const BUTTON_TEXT_COLOR: Color = Color::rgb(0.9, 2.0, 0.9);
 pub const TEXT_COLOR: Color = Color::grayscale(0.9);
+
+#[derive(Copy, Clone, PartialEq)]
+pub struct HotbarSlotInfo {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub accent: Color,
+}
+
+pub const HOTBAR_SLOTS: [HotbarSlotInfo; 3] = [
+    HotbarSlotInfo {
+        key: "1",
+        label: "Block",
+        accent: Color::rgb(0.36, 0.72, 0.34),
+    },
+    HotbarSlotInfo {
+        key: "2",
+        label: "Glow",
+        accent: Color::rgb(0.95, 0.74, 0.22),
+    },
+    HotbarSlotInfo {
+        key: "3",
+        label: "Water",
+        accent: Color::rgb(0.24, 0.62, 0.92),
+    },
+];

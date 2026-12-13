@@ -3,7 +3,7 @@ mod world_list;
 use super::common::*;
 use crate::game::ui::{
     actions::{close_overworld, load_overworld, update_overworlds_list},
-    elements::action_button,
+    elements::{action_button, setting_stepper_row, setting_toggle_row},
     main_menu::world_list::world_selection_list,
 };
 
@@ -27,12 +27,6 @@ fn menu_button(local_id: &str, ctx: &mut UIScopeContext, text: &str, on_click: C
 fn main_menu_controls(local_id: &str, ctx: &mut UIScopeContext, curr_tab_state: ReactiveState<&'static str>) {
     let image_source =
         EngineContext::resource_image(&ctx.ctx().scene(), "/textures/main_menu_background.jpg").unwrap();
-
-    fn settings_on_click(_entity: &EntityId, _ctx: &EngineContext) {}
-
-    fn exit_on_click(_: &EntityId, ctx: &EngineContext) {
-        ctx.request_stop();
-    }
 
     ui_image(
         local_id,
@@ -204,17 +198,170 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
     container(
         local_id,
         ctx,
-        container_props().layout(UILayoutC::column()),
-        |_ctx, ()| {
-            // ui_text(
-            //     make_static_id!(),
-            //     ctx,
-            //     UITextProps {
-            //         text: "SETT sdf sdjf djsa".to_string(),
-            //         style: TextStyle::new().with_color(TEXT_COLOR).with_font_size(30.0),
-            //         ..Default::default()
-            //     },
-            // );
+        container_props().layout(UILayoutC::column().with_grow()),
+        |ctx, ()| {
+            let (init_fov, init_sens, init_bobbing, init_render_dist) = {
+                let app = ctx.ctx().app();
+                (
+                    app.fov_degrees(),
+                    app.mouse_sensitivity(),
+                    app.head_bobbing_enabled(),
+                    app.render_distance(),
+                )
+            };
+
+            remember_state!(ctx, fov_degrees, init_fov);
+            remember_state!(ctx, mouse_sensitivity, init_sens);
+            remember_state!(ctx, head_bobbing, init_bobbing);
+            remember_state!(ctx, render_distance, init_render_dist);
+
+            let fov_state = fov_degrees.state();
+            let on_fov_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = (app.fov_degrees() - 5.0).max(40.0);
+                app.set_fov_degrees(next);
+                let actual = app.fov_degrees();
+                drop(app);
+                fov_state.update(actual);
+            });
+            let fov_state = fov_degrees.state();
+            let on_fov_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = (app.fov_degrees() + 5.0).min(120.0);
+                app.set_fov_degrees(next);
+                let actual = app.fov_degrees();
+                drop(app);
+                fov_state.update(actual);
+            });
+
+            setting_stepper_row(
+                make_static_id!(),
+                ctx,
+                "Field of View (FOV)",
+                format!("{:.0}°", *fov_degrees),
+                on_fov_dec,
+                on_fov_inc,
+            );
+
+            height_spacer(make_static_id!(), ctx, 14.0);
+
+            let sens_state = mouse_sensitivity.state();
+            let on_sens_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = (((app.mouse_sensitivity() - 0.1) * 10.0).round() / 10.0).max(0.1);
+                app.set_mouse_sensitivity(next);
+                let actual = app.mouse_sensitivity();
+                drop(app);
+                sens_state.update(actual);
+            });
+            let sens_state = mouse_sensitivity.state();
+            let on_sens_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = (((app.mouse_sensitivity() + 0.1) * 10.0).round() / 10.0).min(5.0);
+                app.set_mouse_sensitivity(next);
+                let actual = app.mouse_sensitivity();
+                drop(app);
+                sens_state.update(actual);
+            });
+
+            setting_stepper_row(
+                make_static_id!(),
+                ctx,
+                "Mouse Sensitivity",
+                format!("{:.1}x", *mouse_sensitivity),
+                on_sens_dec,
+                on_sens_inc,
+            );
+
+            height_spacer(make_static_id!(), ctx, 14.0);
+
+            let bobbing_state = head_bobbing.state();
+            let on_bobbing_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = !app.head_bobbing_enabled();
+                app.set_head_bobbing_enabled(next);
+                let actual = app.head_bobbing_enabled();
+                drop(app);
+                bobbing_state.update(actual);
+            });
+
+            setting_toggle_row(
+                make_static_id!(),
+                ctx,
+                "Head Bobbing",
+                *head_bobbing,
+                on_bobbing_toggle,
+            );
+
+            height_spacer(make_static_id!(), ctx, 14.0);
+
+            let dist_state = render_distance.state();
+            let on_dist_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = app.render_distance().saturating_sub(32).max(64);
+                app.set_render_distance(next);
+                let actual = app.render_distance();
+                drop(app);
+                dist_state.update(actual);
+            });
+            let dist_state = render_distance.state();
+            let on_dist_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                let mut app = ctx.app();
+                let next = app.render_distance().saturating_add(32).min(1024);
+                app.set_render_distance(next);
+                let actual = app.render_distance();
+                drop(app);
+                dist_state.update(actual);
+            });
+
+            setting_stepper_row(
+                make_static_id!(),
+                ctx,
+                "Render Distance",
+                format!("{}", *render_distance),
+                on_dist_dec,
+                on_dist_inc,
+            );
+
+            expander(make_static_id!(), ctx, 1.0);
+
+            container(
+                make_static_id!(),
+                ctx,
+                container_props()
+                    .layout(
+                        UILayoutC::column()
+                            .with_width_grow()
+                            .with_padding(Padding::hv(16.0, 12.0)),
+                    )
+                    .callbacks(ui_callbacks().interaction(false))
+                    .background(Some(background::solid_color(Color::BLACK.with_alpha(0.28))))
+                    .corner_radius(10.0),
+                |ctx, ()| {
+                    ui_text(
+                        make_static_id!(),
+                        ctx,
+                        ui_text_props("Controls")
+                            .style(TextStyle::new().with_color(TAB_TITLE_COLOR).with_font_size(18.0))
+                            .wrap(false),
+                    );
+                    height_spacer(make_static_id!(), ctx, 6.0);
+                    ui_text(
+                        make_static_id!(),
+                        ctx,
+                        ui_text_props(
+                            "WASD: Move  |  Space: Jump  |  LMB / RMB: Place / Break\n1-3 / Q / E: Hotbar  |  Tab / I: Inventory  |  F3: Debug  |  Esc: Menu",
+                        )
+                        .layout(UILayoutC::new().with_width_grow())
+                        .style(
+                            TextStyle::new()
+                                .with_color(Color::grayscale(0.76))
+                                .with_font_size(15.0),
+                        )
+                        .wrap(true),
+                    );
+                },
+            );
         },
     );
 }
@@ -293,7 +440,6 @@ pub fn main_menu_overlay(ctx: &mut UIScopeContext) {
     );
     ctx.drive_transition(&menu_opacity);
 
-    // TODO: add background
     container(
         make_static_id!(),
         ctx,
@@ -303,6 +449,7 @@ pub fn main_menu_overlay(ctx: &mut UIScopeContext) {
                     .with_position(Position::Relative(Vec2::zeros()))
                     .with_grow(),
             )
+            .background(Some(background::solid_color(Color::BLACK.with_alpha(0.6))))
             .opacity(*menu_opacity.current())
             .callbacks(ui_callbacks().interaction(menu_visible)),
         move |ctx, ()| {

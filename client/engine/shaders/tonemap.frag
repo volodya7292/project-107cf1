@@ -10,10 +10,14 @@ layout(location = 0) in vec2 texCoord;
 
 layout(location = 0) out vec3 outColor;
 
-vec3 tonemap_exp(vec3 v) {
-    float l_old = luminance(v);
-    float l_new = 1 - exp(-2.0f * l_old);
-    return change_luminance(v, l_new);
+// Narkowicz 2015 ACES Filmic tone mapping curve
+vec3 tonemap_aces(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
 vec3 normalize_balance(vec3 v) {
@@ -23,13 +27,28 @@ vec3 normalize_balance(vec3 v) {
 }
 
 void main() {
-    vec3 mainColor = texture(mainTexture, texCoord).rgb;
+    vec3 mainColor = max(texture(mainTexture, texCoord).rgb, vec3(0.0));
     vec4 overlayColor = texture(overlayTexture, texCoord);
-    vec3 bloom = texture(bloomTexture, texCoord).rgb;
+    vec3 bloomRaw = max(texture(bloomTexture, texCoord).rgb, vec3(0.0));
 
-    vec3 main_tonemapped = tonemap_exp(mainColor);
+    // Bloom pyramid accumulates 6 mip levels additively; normalize and soft-threshold
+    // so bright HDR sources (sun, emissive glow blocks, bright sky) bloom without fogging darks
+    vec3 bloomNorm = bloomRaw * (1.0 / 6.0);
+    float bloomLum = luminance(bloomNorm);
+    const float threshold = 0.65;
+    const float knee = 0.35;
+    float soft = clamp(bloomLum - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1e-5);
+    float contrib = max(bloomLum - threshold, soft) / max(bloomLum, 1e-4);
+    vec3 bloomFiltered = bloomNorm * contrib;
+
+    // Blend HDR bloom before ACES filmic tonemapping
+    const float bloomStrength = 0.22;
+    const float exposure = 1.05;
+    vec3 hdrColor = mainColor + bloomFiltered * bloomStrength;
+    vec3 main_tonemapped = tonemap_aces(hdrColor * exposure);
+
+    // Keep UI overlay crisp and color-accurate on top of the tonemapped scene
     vec3 overlay_normalized = normalize_balance(overlayColor.rgb);
-
-    outColor = mix(main_tonemapped, overlay_normalized, overlayColor.a);
-    outColor.rgb = mix(outColor.rgb, bloom, 0.02);
+    outColor = mix(main_tonemapped, overlay_normalized, clamp(overlayColor.a, 0.0, 1.0));
 }

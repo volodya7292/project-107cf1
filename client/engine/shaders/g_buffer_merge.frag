@@ -76,18 +76,19 @@ void main() {
     uint coordIdx = info.frame_size.x * coord.y + coord.x;
     uint depthSliceSize = info.frame_size.x * info.frame_size.y;
 
-    vec4 transpColor = vec4(0);
+    vec3 transpPremul = vec3(0.0);
+    float transpAlpha = 0.0;
 
-    // Collect translucency
+    // Collect translucency front-to-back in premultiplied form
     for (uint i = 0; i < OIT_N_CLOSEST_LAYERS; i++) {
         if (depthsArray[coordIdx + i * depthSliceSize] == FARTHEST_DEPTH_UINT) {
             // The following layers do not contain any colors, stop the loop
             break;
         } else {
             vec4 nextColor = imageLoad(translucencyColorsArray, ivec3(coord, i));
-            // Note: reverse blending
-            transpColor.rgb = mix(nextColor.rgb, transpColor.rgb, transpColor.a);
-            transpColor.a = transpColor.a + (1 - transpColor.a) * nextColor.a;
+            float remain = 1.0 - transpAlpha;
+            transpPremul += nextColor.rgb * (nextColor.a * remain);
+            transpAlpha += nextColor.a * remain;
         }
     }
 
@@ -98,25 +99,13 @@ void main() {
     vec4 emission = texture(gEmissive, inUV);
     vec3 normal = sphericalAnglesToNormal(texture(gNormal, inUV).xy);
 
-//    float shadow = calc_shadow(worldPos, normal);
-//    shadow = 1.0 - (1 - shadow) * 0.5;
+    // Combine solid albedo with un-clamped HDR emission before overlaying translucency
+    vec3 solidPremul = solidColor.rgb * solidColor.a + emission.rgb;
 
-
-//    float areaLightCosImportance = 0.1;
-//    float cosFactor = 1 - (1 - dot(normal, -sun_dir)) * areaLightCosImportance;
-
-    vec4 mainColor = vec4(0);
-
-    // Blend in solid color
-    mainColor.rgb = mix(mainColor.rgb, solidColor.rgb, solidColor.a);
-    mainColor.a = mix(mainColor.a, 1, solidColor.a);
-
-    // Blend transparent with solid colors
-    mainColor.rgb = mix(mainColor.rgb, transpColor.rgb, transpColor.a);
-    mainColor.a = mix(mainColor.a, 1, transpColor.a);
-
-    // Apply additional emission
-    mainColor.rgb += emission.rgb;
+    // Composite translucency over solid (premultiplied output for downstream sky pass)
+    vec4 mainColor;
+    mainColor.rgb = transpPremul + solidPremul * (1.0 - transpAlpha);
+    mainColor.a = transpAlpha + solidColor.a * (1.0 - transpAlpha);
 
     outMainColor = mainColor;
 }

@@ -1,8 +1,126 @@
 use super::common::*;
 
+const COL_P50: Color = Color::rgb(0.26, 0.84, 0.96);
+const COL_P95: Color = Color::rgb(0.98, 0.72, 0.18);
+const COL_P99: Color = Color::rgb(0.98, 0.28, 0.38);
+
+fn frametime_legend_item(
+    local_id: &str,
+    ctx: &mut UIScopeContext,
+    label: &'static str,
+    value_ms: f32,
+    color: Color,
+) {
+    container(
+        local_id,
+        ctx,
+        container_props_init(value_ms)
+            .layout(UILayoutC::row().with_align(CrossAlign::Center))
+            .callbacks(ui_callbacks().interaction(false)),
+        move |ctx, value_ms| {
+            container(
+                make_static_id!(),
+                ctx,
+                container_props()
+                    .layout(UILayoutC::new().with_fixed_width(10.0).with_fixed_height(3.0))
+                    .callbacks(ui_callbacks().interaction(false))
+                    .background(Some(background::solid_color(color)))
+                    .corner_radius(1.5),
+                |_, ()| {},
+            );
+            width_spacer(make_static_id!(), ctx, 5.0);
+            ui_text(
+                make_static_id!(),
+                ctx,
+                ui_text_props(format!("{label}: {value_ms:.1} ms"))
+                    .callbacks(ui_callbacks().interaction(false))
+                    .style(TextStyle::new().with_color(color).with_font_size(14.0))
+                    .wrap(false),
+            );
+        },
+    );
+}
+
+fn frametime_section(ctx: &mut UIScopeContext) {
+    let stats = ctx.subscribe(&ctx.root_state(&ui_root_states::FRAMETIME_STATS));
+    let stats_val = stats.clone();
+
+    let one_pct_low_fps = if stats_val.p99_ms > 0.001 {
+        1000.0 / stats_val.p99_ms
+    } else {
+        0.0
+    };
+
+    ui_text(
+        make_static_id!(),
+        ctx,
+        ui_text_props(format!(
+            "Frame: {:.1} ms ({:.0} FPS)  |  1% low: {:.0} FPS",
+            stats_val.current_ms, stats_val.fps, one_pct_low_fps
+        ))
+        .layout(UILayoutC::new().with_width_grow())
+        .callbacks(ui_callbacks().interaction(false))
+        .style(TextStyle::new().with_color(Color::grayscale(0.96)).with_font_size(15.0))
+        .wrap(false),
+    );
+    height_spacer(make_static_id!(), ctx, 5.0);
+
+    // Color-coded p50 / p95 / p99 legend matching the graph overlay lines
+    container(
+        make_static_id!(),
+        ctx,
+        container_props_init((stats_val.p50_ms, stats_val.p95_ms, stats_val.p99_ms))
+            .layout(UILayoutC::row().with_width_grow().with_align(CrossAlign::Center))
+            .callbacks(ui_callbacks().interaction(false)),
+        move |ctx, (p50, p95, p99)| {
+            frametime_legend_item(make_static_id!(), ctx, "p50", p50, COL_P50);
+            width_spacer(make_static_id!(), ctx, 14.0);
+            frametime_legend_item(make_static_id!(), ctx, "p95", p95, COL_P95);
+            width_spacer(make_static_id!(), ctx, 14.0);
+            frametime_legend_item(make_static_id!(), ctx, "p99", p99, COL_P99);
+        },
+    );
+    height_spacer(make_static_id!(), ctx, 6.0);
+
+    // GPU-rendered 128-frame frametime bar chart with p50 / p95 / p99 + 60/120 FPS lines
+    container(
+        make_static_id!(),
+        ctx,
+        container_props()
+            .layout(UILayoutC::new().with_width_grow().with_fixed_height(88.0))
+            .callbacks(ui_callbacks().interaction(false))
+            .corner_radius(6.0)
+            .background(Some(backgrounds::frametime_graph(
+                stats_val.p50_ms,
+                stats_val.p95_ms,
+                stats_val.p99_ms,
+                stats_val.max_ms,
+                stats_val.sample_count,
+                stats_val.packed_samples,
+            ))),
+        |_, ()| {},
+    );
+    height_spacer(make_static_id!(), ctx, 4.0);
+
+    ui_text(
+        make_static_id!(),
+        ctx,
+        ui_text_props(format!(
+            "128 frames | scale 0-{:.0} ms | dashed: 8.3 ms (120) / 16.7 ms (60)",
+            stats_val.max_ms
+        ))
+        .layout(UILayoutC::new().with_width_grow())
+        .callbacks(ui_callbacks().interaction(false))
+        .style(TextStyle::new().with_color(Color::grayscale(0.62)).with_font_size(12.0))
+        .wrap(false),
+    );
+}
+
 pub fn debug_overlay(ctx: &mut UIScopeContext) {
     let visible = ctx.subscribe(&ctx.root_state(&ui_root_states::DEBUG_INFO_VISIBLE));
-    let opacity = if *visible { 1.0 } else { 0.0 };
+    if !*visible {
+        return;
+    }
 
     container(
         make_static_id!(),
@@ -11,23 +129,72 @@ pub fn debug_overlay(ctx: &mut UIScopeContext) {
             .layout(
                 UILayoutC::column()
                     .with_grow()
-                    .with_position(Position::Relative(Vec2::zeros())),
+                    .with_position(Position::Relative(Vec2::zeros()))
+                    .with_padding(Padding::equal(14.0)),
             )
-            .callbacks(ui_callbacks().interaction(false))
-            .opacity(opacity),
+            .callbacks(ui_callbacks().interaction(false)),
         |ctx, ()| {
-            let debug_info = ctx.subscribe(&ctx.root_state(&ui_root_states::DEBUG_INFO));
+            container(
+                make_static_id!(),
+                ctx,
+                container_props()
+                    .layout(
+                        UILayoutC::column()
+                            .with_preferred_width(480.0)
+                            .with_max_width(560.0)
+                            .with_padding(Padding::equal(14.0)),
+                    )
+                    .callbacks(ui_callbacks().interaction(false))
+                    .background(Some(background::solid_color(Color::BLACK.with_alpha(0.66))))
+                    .corner_radius(12.0),
+                |ctx, ()| {
+                    ui_text(
+                        make_static_id!(),
+                        ctx,
+                        ui_text_props("DEBUG (F3)")
+                            .callbacks(ui_callbacks().interaction(false))
+                            .style(TextStyle::new().with_color(TAB_TITLE_COLOR).with_font_size(14.0))
+                            .wrap(false),
+                    );
+                    height_spacer(make_static_id!(), ctx, 6.0);
 
-            for (idx, str_info) in debug_info.iter().enumerate() {
-                ui_text(
-                    &make_static_id!(idx),
-                    ctx,
-                    ui_text_props(str_info.clone())
-                        .layout(UILayoutC::new().with_width_grow())
-                        .style(TextStyle::new().with_font_size(20.0))
-                        .wrap(true),
-                );
-            }
+                    frametime_section(ctx);
+
+                    let debug_info = ctx.subscribe(&ctx.root_state(&ui_root_states::DEBUG_INFO));
+                    if !debug_info.is_empty() {
+                        height_spacer(make_static_id!(), ctx, 10.0);
+                        container(
+                            make_static_id!(),
+                            ctx,
+                            container_props()
+                                .layout(UILayoutC::new().with_width_grow().with_fixed_height(1.0))
+                                .callbacks(ui_callbacks().interaction(false))
+                                .background(Some(background::solid_color(Color::WHITE.with_alpha(0.14)))),
+                            |_, ()| {},
+                        );
+                        height_spacer(make_static_id!(), ctx, 8.0);
+                    }
+
+                    for (idx, str_info) in debug_info.iter().enumerate() {
+                        ui_text(
+                            &make_static_id!(idx),
+                            ctx,
+                            ui_text_props(str_info.clone())
+                                .layout(UILayoutC::new().with_width_grow())
+                                .callbacks(ui_callbacks().interaction(false))
+                                .style(
+                                    TextStyle::new()
+                                        .with_color(Color::grayscale(0.93))
+                                        .with_font_size(15.0),
+                                )
+                                .wrap(true),
+                        );
+                        if idx + 1 < debug_info.len() {
+                            height_spacer(&make_static_id!(idx), ctx, 3.0);
+                        }
+                    }
+                },
+            );
         },
     );
 }

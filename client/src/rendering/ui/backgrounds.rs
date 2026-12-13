@@ -317,6 +317,56 @@ mod model_3d {
     }
 }
 
+mod frametime_graph {
+    use super::*;
+    use engine::module::main_renderer::shader::VkwShaderBundleDeviceExt;
+
+    pub const MATERIAL_PIPE_RES_NAME: &str = make_static_id!();
+
+    #[derive(Copy, Clone)]
+    #[repr(C)]
+    pub struct UniformData {
+        pub p50_ms: f32,
+        pub p95_ms: f32,
+        pub p99_ms: f32,
+        pub max_ms: f32,
+        pub sample_count: u32,
+        pub packed_samples: [u32; 32],
+    }
+
+    // Ensure Model (64) + UI UniformData (24) + custom UniformData <= 256 bytes
+    const _: () = assert!(std::mem::size_of::<UniformData>() <= 168);
+
+    pub fn register(ctx: &EngineContext) {
+        let mut renderer = ctx.module_mut::<MainRenderer>();
+        let scene = ctx.module_mut::<Scene>();
+
+        let vertex = renderer
+            .device()
+            .load_vertex_shader_bundle(
+                include_bytes!("../../../res/shaders/ui_rect.vert.b"),
+                &[],
+                "ui_rect.vert",
+            )
+            .unwrap();
+        let pixel = renderer
+            .device()
+            .load_pixel_shader_bundle(
+                include_bytes!("../../../res/shaders/ui_background_frametime_graph.frag.b"),
+                "ui_background_frametime_graph.frag",
+            )
+            .unwrap();
+
+        let mat_pipe_id = renderer.register_material_pipeline(
+            &[vertex, pixel],
+            PrimitiveTopology::TRIANGLE_STRIP,
+            CullMode::BACK,
+        );
+
+        scene.register_named_resource(MATERIAL_PIPE_RES_NAME, mat_pipe_id);
+    }
+}
+
 pub fn fancy(color: Color) -> ContainerBackground {
     ContainerBackground::new_raw(
         fancy::MATERIAL_PIPE_RES_NAME,
@@ -395,6 +445,29 @@ pub fn model_3d(mesh: Arc<RawVertexMesh>, material_id: u32) -> ContainerBackgrou
     )
 }
 
+pub fn frametime_graph(
+    p50_ms: f32,
+    p95_ms: f32,
+    p99_ms: f32,
+    max_ms: f32,
+    sample_count: u32,
+    packed_samples: [u32; 32],
+) -> ContainerBackground {
+    ContainerBackground::new_raw(
+        frametime_graph::MATERIAL_PIPE_RES_NAME,
+        frametime_graph::UniformData {
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            max_ms,
+            sample_count,
+            packed_samples,
+        },
+        None,
+        vec![],
+    )
+}
+
 pub fn register(ctx: &EngineContext) {
     fancy::register(ctx);
     game_effects::register(ctx);
@@ -403,6 +476,7 @@ pub fn register(ctx: &EngineContext) {
     item_slot::register(ctx);
     material_item::register(ctx);
     model_3d::register(ctx);
+    frametime_graph::register(ctx);
 }
 
 pub const DEFAULT_FANCY_COLOR: Color = Color::rgb(0.4, 0.5, 0.4);

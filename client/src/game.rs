@@ -39,7 +39,6 @@ use engine::module::ui::UIRenderer;
 use engine::module::ui::reactive::UIReactor;
 use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
-use engine::utils::transition::{AnimatedValue, TransitionTarget};
 use engine::utils::wsi::find_best_video_mode;
 use engine::vkw::utils::GLSLBool;
 use engine::winit::event::MouseButton;
@@ -57,7 +56,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use self::ui::common::ui_root_states;
+use self::ui::common::{FRAMETIME_GRAPH_SAMPLES, FrametimeStats, ui_root_states};
 
 const PROGRAM_NAME: &str = "project-107cf1";
 const DEF_WINDOW_SIZE: (u32, u32) = (1280, 720);
@@ -102,6 +101,9 @@ impl EngineCtxGameExt for EngineContext<'_> {
 
 struct GameSettings {
     fov_y: f32,
+    mouse_sensitivity: f64,
+    head_bobbing_enabled: bool,
+    render_distance: u32,
 }
 
 pub struct MainApp {
@@ -116,6 +118,7 @@ pub struct MainApp {
     material_pipelines: MaterialPipelines,
     game_state: Option<Arc<Mutex<GameProcessState>>>,
     settings: GameSettings,
+    selected_hotbar_slot: u32,
     post_distortions_uniforms: Arc<Mutex<PostProcessDistortionsUniforms>>,
 
     cursor_grab: bool,
@@ -123,10 +126,59 @@ pub struct MainApp {
     ui_reactor: Lrc<UIReactor>,
 
     test_mesh: Arc<RawVertexMesh>,
-    fps_samples: VecDeque<f64>,
+    frametime_samples_ms: VecDeque<f64>,
+    graph_max_ms: f32,
 }
 
-const WALK_VELOCITY: f64 = 3.0;
+const WALK_VELOCITY: f64 = 4.6;
+const SPRINT_MULTIPLIER: f64 = 1.5;
+const CROUCH_MULTIPLIER: f64 = 0.45;
+const FLY_SPRINT_MULTIPLIER: f64 = 2.5;
+const WATER_SPEED_MULTIPLIER: f64 = 0.75;
+const JUMP_VELOCITY: f32 = 8.7;
+const COYOTE_TIME: f64 = 0.11;
+const JUMP_BUFFER_TIME: f64 = 0.12;
+const CROUCH_EYE_DROP: f64 = 0.25;
+const WATER_GRAVITY: f32 = -4.5;
+const WATER_TERMINAL_VEL: f32 = -2.5;
+const WATER_SWIM_UP_VEL: f32 = 4.2;
+
+fn has_ground_support(overworld: &Overworld, pos: DVec3, player_aabb: &AABB) -> bool {
+    let foot_min_y = pos.y + player_aabb.min().y - 0.15;
+    let foot_max_y = pos.y + player_aabb.min().y + 0.01;
+    let probe_aabb = AABB::new(
+        DVec3::new(pos.x + player_aabb.min().x, foot_min_y, pos.z + player_aabb.min().z),
+        DVec3::new(pos.x + player_aabb.max().x, foot_max_y, pos.z + player_aabb.max().z),
+    );
+
+    let start: I64Vec3 = glm::convert_unchecked(glm::floor(probe_aabb.min()));
+    let end: I64Vec3 = glm::convert_unchecked(glm::floor(probe_aabb.max()));
+
+    let reg = overworld.main_registry().registry();
+    let mut access = overworld.access();
+
+    for x in start.x..=end.x {
+        for y in start.y..=end.y {
+            for z in start.z..=end.z {
+                let bpos = BlockPos(I64Vec3::new(x, y, z));
+                let Some(entry) = access.get_block(&bpos) else {
+                    continue;
+                };
+                let block = reg.get_block(entry.block_id()).unwrap();
+                if let Some(model) = reg.get_block_model(block.model_id()) {
+                    let offset: DVec3 = glm::convert(bpos.0);
+                    for block_aabb in model.aabbs() {
+                        if block_aabb.translate(&offset).collides_with(&probe_aabb) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
 
 fn calc_bobbing_displacement(walk_time: f64, walk_vel: f64, camera_orientation: Vec3) -> DVec3 {
     const BOBBING_HEIGHT: f64 = 0.05;
@@ -151,14 +203,14 @@ struct PostProcessDistortionsUniforms {
 }
 
 impl MainApp {
-    const MOUSE_SENSITIVITY: f64 = 0.2;
-    const PLAYER_MASS: f32 = 80.0; // health won't automatically regenerate past this value
+    const BASE_MOUSE_SENSITIVITY: f64 = 0.0022;
+    const PLAYER_MASS: f32 = 80.0;
     const DAY_CYCLE_TIME_INTERVAL: f64 = 60.0 * 30.0; // 30 minutes
     const SATIETY_IDLE_DECREASE_SPEED: f64 = 1.0 / Self::DAY_CYCLE_TIME_INTERVAL;
     const HEALTH_MAX_REGEN_SPEED: f64 = 1.0 / 200.0;
     const HEALTH_REGEN_THRESHOLD: f64 = 0.5; // health won't automatically regenerate past this value
-    const MAX_SAFE_PLAYER_VELOCITY: f32 = 12.0;
-    const FATAL_PLAYER_VELOCITY: f32 = 21.0;
+    const MAX_SAFE_PLAYER_VELOCITY: f32 = 16.0;
+    const FATAL_PLAYER_VELOCITY: f32 = 28.0;
 
     pub fn init(ctx: &EngineContext) {
         ctx.register_module(Scene::new());
@@ -189,7 +241,7 @@ impl MainApp {
                 prefer_triple_buffering: true,
                 textures_mipmaps: true,
                 texture_quality: main_renderer::TextureQuality::STANDARD,
-                textures_max_anisotropy: 1.0,
+                textures_max_anisotropy: 16.0,
             },
             512,
             |_adapter| 0,
@@ -256,13 +308,20 @@ impl MainApp {
             tick_timer: None,
             material_pipelines: mat_pipelines,
             game_state: None,
-            settings: GameSettings { fov_y: FRAC_PI_2 },
+            settings: GameSettings {
+                fov_y: 80.0_f32.to_radians(),
+                mouse_sensitivity: 1.0,
+                head_bobbing_enabled: true,
+                render_distance: 256,
+            },
+            selected_hotbar_slot: 0,
             post_distortions_uniforms,
             cursor_grab: false,
             root_entity,
             ui_reactor: Lrc::wrap(ui_reactor),
             test_mesh: test_mesh.raw(),
-            fps_samples: VecDeque::with_capacity(300),
+            frametime_samples_ms: VecDeque::with_capacity(300),
+            graph_max_ms: 25.0,
         };
         ctx.register_module(game);
 
@@ -310,6 +369,17 @@ impl MainApp {
             return;
         }
         self.cursor_grab = enabled;
+        self.cursor_rel = Vec2::zeros();
+
+        if !enabled {
+            if let Some(game_state) = self.game_state.as_ref() {
+                let mut curr_state = game_state.lock();
+                curr_state.do_set_block = false;
+                curr_state.do_remove_block = false;
+                curr_state.pending_set_block = false;
+                curr_state.pending_remove_block = false;
+            }
+        }
 
         if enabled {
             window
@@ -329,6 +399,75 @@ impl MainApp {
 
     pub fn is_cursor_grabbed(&self) -> bool {
         self.cursor_grab
+    }
+
+    pub fn fov_degrees(&self) -> f32 {
+        self.settings.fov_y.to_degrees()
+    }
+
+    pub fn set_fov_degrees(&mut self, deg: f32) {
+        self.settings.fov_y = deg.clamp(50.0, 110.0).to_radians();
+    }
+
+    pub fn mouse_sensitivity(&self) -> f64 {
+        self.settings.mouse_sensitivity
+    }
+
+    pub fn set_mouse_sensitivity(&mut self, sens: f64) {
+        self.settings.mouse_sensitivity = sens.clamp(0.2, 3.0);
+    }
+
+    pub fn head_bobbing_enabled(&self) -> bool {
+        self.settings.head_bobbing_enabled
+    }
+
+    pub fn set_head_bobbing_enabled(&mut self, enabled: bool) {
+        self.settings.head_bobbing_enabled = enabled;
+    }
+
+    pub fn render_distance(&self) -> u32 {
+        self.settings.render_distance
+    }
+
+    pub fn set_render_distance(&mut self, dist: u32) {
+        let dist = dist.clamp(64, 512);
+        self.settings.render_distance = dist;
+        if let Some(game_state) = self.game_state.as_ref() {
+            let state = game_state.lock();
+            if let Some(orchestrator) = state.overworld_orchestrator.as_ref() {
+                let mut orch = orchestrator.lock();
+                orch.set_xz_render_distance(dist as u64);
+                orch.set_y_render_distance(dist as u64);
+            }
+        }
+    }
+
+    pub fn select_hotbar_slot(&mut self, slot: u32) {
+        let slot = slot % 3;
+        self.selected_hotbar_slot = slot;
+
+        if let Some(game_state) = self.game_state.as_ref() {
+            let mut curr_state = game_state.lock();
+            match slot {
+                0 => {
+                    curr_state.curr_block = self.main_registry.block_test.into_any();
+                    curr_state.set_water = false;
+                }
+                1 => {
+                    curr_state.curr_block = self.main_registry.block_glow.into_any();
+                    curr_state.set_water = false;
+                }
+                _ => {
+                    curr_state.set_water = true;
+                }
+            }
+        }
+
+        if let Ok(ui_reactor) = self.ui_reactor.try_borrow() {
+            if let Some(state) = ui_reactor.root_state(&ui_root_states::SELECTED_INVENTORY_ITEM_IDX) {
+                state.update(slot);
+            }
+        }
     }
 
     pub fn show_main_menu(&self, visible: bool) {
@@ -389,9 +528,9 @@ impl MainApp {
         let _player_velocity = params.player_state().velocity();
 
         let mut overworld_orchestrator = OverworldOrchestrator::new(&overworld);
-        overworld_orchestrator.set_xz_render_distance(256);
-        // overworld_orchestrator.set_xz_render_distance(1024);
-        overworld_orchestrator.set_y_render_distance(256);
+        let render_dist = self.settings.render_distance as u64;
+        overworld_orchestrator.set_xz_render_distance(render_dist);
+        overworld_orchestrator.set_y_render_distance(render_dist);
         overworld_orchestrator.set_stream_pos(player_pos);
         let overworld_orchestrator = Arc::new(Mutex::new(overworld_orchestrator));
 
@@ -423,9 +562,17 @@ impl MainApp {
             player_aabb: AABB::from_size(DVec3::new(0.6, 1.75, 0.6)),
             fall_time: 0.0,
             walk_time: 0.0,
-            walk_velocity: Default::default(),
-            bobbing_offset: Default::default(),
-            curr_jump_force: 0.0,
+            walk_velocity: Vec3::zeros(),
+            bobbing_offset: Vec3::zeros(),
+            is_grounded: false,
+            is_sprinting: false,
+            is_crouching: false,
+            in_water: false,
+            coyote_timer: 0.0,
+            jump_buffer_timer: 0.0,
+            crouch_offset: 0.0,
+            landing_dip_offset: 0.0,
+            current_fov_y: self.settings.fov_y,
             look_at_block: None,
             block_set_cooldown: 0.0,
             do_set_block: false,
@@ -434,9 +581,12 @@ impl MainApp {
             change_stream_pos: true,
             player_collision_enabled: true,
             do_remove_block: false,
+            pending_set_block: false,
+            pending_remove_block: false,
         }));
 
         self.game_state = Some(Arc::clone(&new_game_state));
+        self.select_hotbar_slot(self.selected_hotbar_slot);
         self.tick_timer = Some(IntervalTimer::start(
             Duration::from_millis(20),
             VirtualProcessor::new(&self.default_queue),
@@ -483,13 +633,22 @@ impl MainApp {
     }
 
     pub fn respawn_player(&self) {
-        let game_state = self.game_state.as_ref().unwrap().lock();
+        let mut game_state = self.game_state.as_ref().unwrap().lock();
 
         let player_pos = {
             let block_spawn_point = game_state.overworld.interface().generator().gen_spawn_point().0;
             let real_spawn_point: DVec3 = glm::convert(block_spawn_point);
             real_spawn_point + glm::vec3(0.5, 0.5, 0.5)
         };
+
+        game_state.fall_time = 0.0;
+        game_state.walk_velocity = Vec3::zeros();
+        game_state.bobbing_offset = Vec3::zeros();
+        game_state.is_grounded = false;
+        game_state.coyote_timer = 0.0;
+        game_state.jump_buffer_timer = 0.0;
+        game_state.crouch_offset = 0.0;
+        game_state.landing_dip_offset = 0.0;
 
         game_state.overworld.interface().update_persisted_state(&|state| {
             state.update_player_state(|p_state| {
@@ -522,74 +681,88 @@ impl MainApp {
     fn on_game_wsi_event(&mut self, main_window: &Window, event: &WSIEvent, ctx: &EngineContext) {
         use engine::winit::event::ElementState;
 
-        let main_state = self.game_state.as_ref().unwrap();
-        let player_state = main_state
-            .lock()
-            .overworld
-            .interface()
-            .persisted_state()
-            .player_state();
-
         match event {
             WSIEvent::KeyboardInput { input } => {
                 let WSIKeyboardInput::Virtual(virtual_keycode, state, _) = input else {
                     return;
                 };
 
-                if *state != ElementState::Released {
+                if *state != ElementState::Pressed {
                     return;
                 }
-
-                let mut curr_state = main_state.lock_arc();
 
                 let Some(virtual_keycode) = virtual_keycode else {
                     return;
                 };
 
                 match virtual_keycode {
+                    KeyCode::Space => {
+                        let mut curr_state = self.game_state.as_ref().unwrap().lock();
+                        curr_state.jump_buffer_timer = JUMP_BUFFER_TIME;
+                    }
                     KeyCode::KeyL => {
+                        let mut curr_state = self.game_state.as_ref().unwrap().lock();
                         curr_state.change_stream_pos = !curr_state.change_stream_pos;
                     }
                     KeyCode::KeyC => {
+                        let mut curr_state = self.game_state.as_ref().unwrap().lock();
                         curr_state.player_collision_enabled = !curr_state.player_collision_enabled;
                     }
                     KeyCode::KeyP => {
+                        let player_state = self
+                            .game_state
+                            .as_ref()
+                            .unwrap()
+                            .lock()
+                            .overworld
+                            .interface()
+                            .persisted_state()
+                            .player_state();
                         println!("{:?}", player_state.position());
                     }
                     KeyCode::KeyT => {
                         self.grab_cursor(main_window, !self.cursor_grab, ctx);
                     }
-                    KeyCode::KeyJ => {
-                        // TODO: move into on_tick
-                        // let camera = renderer.active_camera();
-                        // let mut access = curr_state.overworld.access();
-                        // let block = access.get_block_at_ray(
-                        //     &camera.position(),
-                        //     &glm::convert(camera.direction()),
-                        //     7.0,
-                        // );
-                        // if let Some((pos, facing)) = block {
-                        //     let pos = pos.offset_i32(&Facing::PositiveY.direction());
-                        //     let data = access.get_block(&pos);
-                        //
-                        //     if let Some(data) = data {
-                        //         let level = data.liquid_state().level();
-                        //         println!("LIQ LEVEL: {level}");
-                        //     }
-                        // }
-                    }
+                    KeyCode::KeyJ => {}
                     KeyCode::Digit1 => {
-                        curr_state.curr_block = self.main_registry.block_test.into_any();
-                        curr_state.set_water = false;
+                        self.select_hotbar_slot(0);
                     }
                     KeyCode::Digit2 => {
-                        curr_state.curr_block = self.main_registry.block_glow.into_any();
-                        curr_state.set_water = false;
+                        self.select_hotbar_slot(1);
                     }
                     KeyCode::Digit3 => {
-                        curr_state.set_water = true;
+                        self.select_hotbar_slot(2);
                     }
                     _ => {}
+                }
+            }
+            WSIEvent::MouseInput { state, button } => {
+                let mut curr_state = self.game_state.as_ref().unwrap().lock();
+                match (*button, *state) {
+                    (MouseButton::Left, ElementState::Pressed) => {
+                        curr_state.pending_set_block = true;
+                        curr_state.do_set_block = true;
+                    }
+                    (MouseButton::Right, ElementState::Pressed) => {
+                        curr_state.pending_remove_block = true;
+                        curr_state.do_remove_block = true;
+                    }
+                    (MouseButton::Left, ElementState::Released) => {
+                        curr_state.do_set_block = false;
+                        curr_state.block_set_cooldown = 0.0;
+                    }
+                    (MouseButton::Right, ElementState::Released) => {
+                        curr_state.do_remove_block = false;
+                        curr_state.block_set_cooldown = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+            WSIEvent::MouseWheel { delta } => {
+                if delta.abs() > 1e-6 {
+                    let step: i32 = if *delta > 0.0 { -1 } else { 1 };
+                    let next_slot = (self.selected_hotbar_slot as i32 + step).rem_euclid(3) as u32;
+                    self.select_hotbar_slot(next_slot);
                 }
             }
             WSIEvent::MouseMotion { delta } => {
@@ -599,23 +772,77 @@ impl MainApp {
         }
     }
 
-    fn calculate_p_fps(&mut self, current_fps: f64, p: f64) -> f64 {
-        self.fps_samples.push_back(current_fps);
-        if self.fps_samples.len() > 300 {
-            self.fps_samples.pop_front();
+    fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
         }
-
-        if self.fps_samples.is_empty() {
-            return current_fps;
-        }
-
-        let mut sorted_samples: Vec<f64> = self.fps_samples.iter().copied().collect();
-        sorted_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let p_index = ((sorted_samples.len() as f64 * (1.0 - p)) as usize).min(sorted_samples.len() - 1);
-        sorted_samples[p_index]
+        let pos = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        let frac = pos - lo as f64;
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
     }
 
-    fn calc_player_velocity(kb: &Keyboard, state: &GameProcessState, orientation: Vec3) -> Vec3 {
+    fn record_frametime(&mut self, delta_time: f64) -> FrametimeStats {
+        let current_ms = (delta_time * 1000.0).clamp(0.001, 1000.0);
+        self.frametime_samples_ms.push_back(current_ms);
+        if self.frametime_samples_ms.len() > 300 {
+            self.frametime_samples_ms.pop_front();
+        }
+
+        let mut sorted: Vec<f64> = self.frametime_samples_ms.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+
+        let p50_ms = Self::percentile_sorted(&sorted, 0.50) as f32;
+        let p95_ms = Self::percentile_sorted(&sorted, 0.95) as f32;
+        let p99_ms = Self::percentile_sorted(&sorted, 0.99) as f32;
+
+        let visible_count = self.frametime_samples_ms.len().min(FRAMETIME_GRAPH_SAMPLES);
+        let skip = self.frametime_samples_ms.len() - visible_count;
+
+        let visible_max = self
+            .frametime_samples_ms
+            .iter()
+            .skip(skip)
+            .copied()
+            .fold(0.0_f64, f64::max) as f32;
+
+        let target_max_ms = (visible_max * 1.15).max(p99_ms * 1.2).clamp(25.0, 200.0);
+        if target_max_ms > self.graph_max_ms {
+            self.graph_max_ms = target_max_ms;
+        } else {
+            let decay = (1.0 - (-2.5 * delta_time.min(0.1)).exp()) as f32;
+            self.graph_max_ms += (target_max_ms - self.graph_max_ms) * decay;
+        }
+        let max_ms = self.graph_max_ms.max(25.0);
+
+        let mut packed_samples = [0_u32; FRAMETIME_GRAPH_SAMPLES / 4];
+        for (i, &ms) in self.frametime_samples_ms.iter().skip(skip).enumerate() {
+            let norm = ((ms as f32) / max_ms).clamp(0.0, 1.0);
+            let byte = (norm * 255.0).round() as u32;
+            packed_samples[i >> 2] |= byte << ((i & 3) * 8);
+        }
+
+        FrametimeStats {
+            current_ms: current_ms as f32,
+            fps: (1000.0 / current_ms) as f32,
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            max_ms,
+            sample_count: visible_count as u32,
+            packed_samples,
+        }
+    }
+
+    fn calc_player_velocity(
+        kb: &Keyboard,
+        collision_enabled: bool,
+        is_sprinting: bool,
+        is_crouching: bool,
+        in_water: bool,
+        orientation: Vec3,
+    ) -> Vec3 {
         let mut vel_front_back = 0;
         let mut vel_left_right = 0;
         let mut vel_up_down = 0;
@@ -632,29 +859,57 @@ impl MainApp {
         if kb.is_key_pressed(KeyCode::KeyD) {
             vel_left_right += 1;
         }
-        if kb.is_key_pressed(KeyCode::Space) {
-            if !state.player_collision_enabled {
+        if !collision_enabled {
+            if kb.is_key_pressed(KeyCode::Space) {
                 vel_up_down += 1;
             }
-        }
-        if kb.is_key_pressed(KeyCode::ShiftLeft) {
-            vel_up_down -= 1;
+            if kb.is_key_pressed(KeyCode::ShiftLeft) {
+                vel_up_down -= 1;
+            }
         }
 
-        let horizontal_move: Vec3 = glm::convert(camera::move_xz(
+        let mut horizontal_move: Vec3 = glm::convert(camera::move_xz(
             orientation,
             vel_front_back as f64,
             vel_left_right as f64,
         ));
+        let horiz_len = horizontal_move.magnitude();
+        if horiz_len > 1e-6 {
+            horizontal_move /= horiz_len;
+        }
+
         let vertical_move = Vec3::new(0.0, vel_up_down as f32, 0.0);
 
-        (horizontal_move + vertical_move) * (WALK_VELOCITY as f32)
+        let speed_mult = if !collision_enabled {
+            if is_sprinting {
+                FLY_SPRINT_MULTIPLIER
+            } else {
+                1.0
+            }
+        } else {
+            let base_mult = if is_crouching {
+                CROUCH_MULTIPLIER
+            } else if is_sprinting {
+                SPRINT_MULTIPLIER
+            } else {
+                1.0
+            };
+            if in_water {
+                base_mult * WATER_SPEED_MULTIPLIER
+            } else {
+                base_mult
+            }
+        };
+
+        (horizontal_move + vertical_move) * (WALK_VELOCITY * speed_mult) as f32
     }
 
     fn on_update_game_input(&mut self, delta_time: f64, ctx: &EngineContext) {
         let Some(main_state) = self.game_state.as_ref() else {
             return;
         };
+
+        let dt = delta_time.min(0.05);
 
         let input = ctx.module::<Input>();
         let kb = input.keyboard();
@@ -663,144 +918,325 @@ impl MainApp {
         let player_state = curr_state.overworld.interface().persisted_state().player_state();
 
         if player_state.is_dead() {
+            self.cursor_rel = Vec2::zeros();
             return;
         }
         let Some(player_position) = player_state.position() else {
+            self.cursor_rel = Vec2::zeros();
             return;
         };
 
-        if kb.is_key_pressed(KeyCode::Space) && curr_state.fall_time == 0.0 {
-            curr_state.curr_jump_force = MainApp::PLAYER_MASS * 5.5 / delta_time as f32;
-        }
-
-        {
-            let move_vel =
-                Self::calc_player_velocity(kb, &curr_state, glm::convert(player_state.orientation()));
-            curr_state
-                .walk_velocity
-                .retarget(TransitionTarget::new(move_vel, 0.07));
-            curr_state.walk_velocity.advance(delta_time);
-        }
-        let walk_vel = *curr_state.walk_velocity.current();
-
-        if walk_vel.xz().magnitude() as f64 >= 0.5 {
-            // velocity is greater than 0.5 m/s => walking
+        // Handle framerate-independent mouse look
+        let rotation = {
             let mut renderer = ctx.module_mut::<MainRenderer>();
             let camera = renderer.active_camera_mut();
 
-            let bobbing_offset =
-                calc_bobbing_displacement(curr_state.walk_time, WALK_VELOCITY, *camera.rotation());
+            let sensitivity = (Self::BASE_MOUSE_SENSITIVITY * self.settings.mouse_sensitivity) as f32;
+            let cursor_offset = self.cursor_rel * sensitivity;
 
-            const SMOOTHING_TIME: f64 = 0.2;
-            let bobbing_offset_smoothed = glm::convert::<_, Vec3>(bobbing_offset)
-                * (curr_state.walk_time.min(SMOOTHING_TIME) / SMOOTHING_TIME) as f32;
+            const MAX_PITCH: f32 = FRAC_PI_2 - 0.001;
+            let mut rotation = *camera.rotation();
+            rotation.x = (rotation.x + cursor_offset.y).clamp(-MAX_PITCH, MAX_PITCH);
+            rotation.y += cursor_offset.x;
 
-            curr_state.bobbing_offset.retarget(bobbing_offset_smoothed.into());
-            curr_state.walk_time += delta_time;
-        } else if curr_state.walk_time != 0.0 {
-            curr_state.walk_time = 0.0;
-            curr_state
-                .bobbing_offset
-                .retarget(TransitionTarget::new(Vec3::zeros(), 0.2));
+            camera.set_rotation(rotation);
+            self.cursor_rel = Vec2::zeros();
+            *camera.rotation()
+        };
+        let new_player_orientation: DVec3 = glm::convert(rotation);
+
+        // Check chunk availability and whether player is in liquid
+        let (chunk_loaded, in_water) = {
+            let mut access = curr_state.overworld.access();
+            let (chunk_loaded, body_in_liquid) =
+                match access.get_block(&BlockPos::from_f64(&player_position)) {
+                    Some(b) => (true, !b.liquid_state().is_empty()),
+                    None => (false, false),
+                };
+            let in_water = if curr_state.player_collision_enabled {
+                let feet_in_liquid = access
+                    .get_block(&BlockPos::from_f64(
+                        &(player_position - DVec3::new(0.0, 0.4, 0.0)),
+                    ))
+                    .map(|b| !b.liquid_state().is_empty())
+                    .unwrap_or(false);
+                body_in_liquid || feet_in_liquid
+            } else {
+                false
+            };
+            (chunk_loaded, in_water)
+        };
+        curr_state.in_water = in_water;
+
+        // Crouch & sprint states
+        let is_crouching = curr_state.player_collision_enabled && kb.is_key_pressed(KeyCode::ShiftLeft);
+        let is_sprinting = if curr_state.player_collision_enabled {
+            kb.is_key_pressed(KeyCode::ControlLeft)
+                && kb.is_key_pressed(KeyCode::KeyW)
+                && !is_crouching
+                && !in_water
+        } else {
+            kb.is_key_pressed(KeyCode::ControlLeft)
+        };
+        curr_state.is_crouching = is_crouching;
+        curr_state.is_sprinting = is_sprinting;
+
+        // Update coyote time & hold-to-jump buffer
+        if curr_state.is_grounded && curr_state.player_collision_enabled && !in_water {
+            curr_state.coyote_timer = COYOTE_TIME;
+        } else {
+            curr_state.coyote_timer = (curr_state.coyote_timer - dt).max(0.0);
         }
-        curr_state.bobbing_offset.advance(delta_time);
+        if kb.is_key_pressed(KeyCode::Space)
+            && curr_state.is_grounded
+            && curr_state.player_collision_enabled
+            && !in_water
+        {
+            curr_state.jump_buffer_timer = JUMP_BUFFER_TIME;
+        }
 
-        let (mut new_player_velocity, motion_delta) = {
-            let g_force = calc_force(MainApp::PLAYER_MASS, Vec3::new(0.0, -G_ACCEL as f32, 0.0));
+        // Framerate-independent exponential damping for horizontal/fly velocity
+        let target_vel = Self::calc_player_velocity(
+            kb,
+            curr_state.player_collision_enabled,
+            is_sprinting,
+            is_crouching,
+            in_water,
+            rotation,
+        );
+        if curr_state.player_collision_enabled {
+            curr_state.walk_velocity.y = 0.0;
+        }
 
-            let mut total_force = Vec3::zeros();
-
-            if curr_state.player_collision_enabled {
-                let mut blocks = curr_state.overworld.access();
-                if blocks.get_block(&BlockPos::from_f64(&player_position)).is_some() {
-                    let jump_force = Vec3::new(0.0, curr_state.curr_jump_force, 0.0);
-                    total_force += g_force + jump_force;
-                }
+        let accel_rate = if !curr_state.player_collision_enabled {
+            if target_vel.magnitude_squared() > 0.001 {
+                16.0
+            } else {
+                14.0
             }
-
-            let new_player_velocity = player_state.velocity()
-                + calc_acceleration(total_force, MainApp::PLAYER_MASS) * delta_time as f32;
-            let motion_delta = glm::convert::<_, DVec3>(new_player_velocity + walk_vel) * delta_time;
-
-            (new_player_velocity, motion_delta)
+        } else if in_water {
+            7.0
+        } else if curr_state.is_grounded {
+            if target_vel.xz().magnitude_squared() > 0.001 {
+                18.0
+            } else {
+                22.0
+            }
+        } else {
+            6.5
         };
 
-        curr_state.curr_jump_force = 0.0;
-        let mut new_jump_force = curr_state.curr_jump_force;
+        let vel_factor = (1.0 - (-accel_rate * dt).exp()) as f32;
+        let prev_walk_vel = curr_state.walk_velocity;
+        curr_state.walk_velocity = prev_walk_vel + (target_vel - prev_walk_vel) * vel_factor;
+        if target_vel == Vec3::zeros() && curr_state.walk_velocity.magnitude_squared() < 1e-6 {
+            curr_state.walk_velocity = Vec3::zeros();
+        }
+        let walk_vel = curr_state.walk_velocity;
+
+        // Vertical physics integration (gravity, jump impulse, water buoyancy)
+        let mut new_player_velocity = player_state.velocity();
+        let mut motion_delta: DVec3;
+
+        if curr_state.player_collision_enabled {
+            if chunk_loaded {
+                if in_water {
+                    curr_state.fall_time = 0.0;
+                    curr_state.coyote_timer = 0.0;
+                    curr_state.jump_buffer_timer = 0.0;
+
+                    if kb.is_key_pressed(KeyCode::Space) {
+                        let swim_factor = (1.0 - (-8.0 * dt).exp()) as f32;
+                        new_player_velocity.y +=
+                            (WATER_SWIM_UP_VEL - new_player_velocity.y) * swim_factor;
+                    } else {
+                        new_player_velocity.y = (new_player_velocity.y + WATER_GRAVITY * dt as f32)
+                            .max(WATER_TERMINAL_VEL);
+                    }
+                } else {
+                    let g_force =
+                        calc_force(MainApp::PLAYER_MASS, Vec3::new(0.0, -G_ACCEL as f32, 0.0));
+                    new_player_velocity +=
+                        calc_acceleration(g_force, MainApp::PLAYER_MASS) * dt as f32;
+
+                    if curr_state.jump_buffer_timer > 0.0 && curr_state.coyote_timer > 0.0 {
+                        new_player_velocity.y = JUMP_VELOCITY;
+                        curr_state.coyote_timer = 0.0;
+                        curr_state.jump_buffer_timer = 0.0;
+                        curr_state.is_grounded = false;
+                        curr_state.fall_time = 0.0;
+                    }
+                }
+            } else {
+                new_player_velocity = Vec3::zeros();
+            }
+
+            curr_state.jump_buffer_timer = (curr_state.jump_buffer_timer - dt).max(0.0);
+            motion_delta = glm::convert::<_, DVec3>(new_player_velocity + walk_vel) * dt;
+        } else {
+            new_player_velocity = Vec3::zeros();
+            curr_state.is_grounded = false;
+            curr_state.fall_time = 0.0;
+            curr_state.coyote_timer = 0.0;
+            curr_state.jump_buffer_timer = 0.0;
+            motion_delta = glm::convert::<_, DVec3>(walk_vel) * dt;
+        }
+
         let mut new_player_pos = player_position;
         let mut health_decrease = 0.0;
 
         if curr_state.player_collision_enabled {
             let prev_pos = player_position;
+            let was_grounded = curr_state.is_grounded;
+
+            // Ledge edge protection when grounded and crouching
+            if was_grounded && is_crouching && !in_water {
+                if has_ground_support(&curr_state.overworld, prev_pos, &curr_state.player_aabb) {
+                    if motion_delta.x != 0.0
+                        && !has_ground_support(
+                            &curr_state.overworld,
+                            prev_pos + DVec3::new(motion_delta.x, 0.0, 0.0),
+                            &curr_state.player_aabb,
+                        )
+                    {
+                        motion_delta.x = 0.0;
+                        curr_state.walk_velocity.x = 0.0;
+                    }
+                    if motion_delta.z != 0.0
+                        && !has_ground_support(
+                            &curr_state.overworld,
+                            prev_pos + DVec3::new(0.0, 0.0, motion_delta.z),
+                            &curr_state.player_aabb,
+                        )
+                    {
+                        motion_delta.z = 0.0;
+                        curr_state.walk_velocity.z = 0.0;
+                    }
+                    if motion_delta.x != 0.0
+                        && motion_delta.z != 0.0
+                        && !has_ground_support(
+                            &curr_state.overworld,
+                            prev_pos + DVec3::new(motion_delta.x, 0.0, motion_delta.z),
+                            &curr_state.player_aabb,
+                        )
+                    {
+                        motion_delta.x = 0.0;
+                        motion_delta.z = 0.0;
+                        curr_state.walk_velocity.x = 0.0;
+                        curr_state.walk_velocity.z = 0.0;
+                    }
+                }
+            }
 
             let new_pos =
                 curr_state
                     .overworld
                     .try_resolve_collisions(prev_pos, motion_delta, &curr_state.player_aabb);
 
-            if new_pos.y.abs_diff_eq(&prev_pos.y, MOTION_EPSILON) {
-                if new_player_velocity.y < -Self::MAX_SAFE_PLAYER_VELOCITY {
+            let expected_y = prev_pos.y + motion_delta.y;
+            let hit_ground = motion_delta.y < 0.0
+                && (new_pos.y > expected_y + MOTION_EPSILON
+                    || new_pos.y.abs_diff_eq(&prev_pos.y, MOTION_EPSILON));
+            let hit_ceiling = motion_delta.y > 0.0
+                && (new_pos.y < expected_y - MOTION_EPSILON
+                    || new_pos.y.abs_diff_eq(&prev_pos.y, MOTION_EPSILON));
+
+            if hit_ground {
+                if !in_water && new_player_velocity.y < -Self::MAX_SAFE_PLAYER_VELOCITY {
                     health_decrease = ((new_player_velocity.y.abs() - Self::MAX_SAFE_PLAYER_VELOCITY)
                         / (Self::FATAL_PLAYER_VELOCITY - Self::MAX_SAFE_PLAYER_VELOCITY))
                         as f64;
                 }
 
-                // Note: the ground is reached
-                new_jump_force = 0.0;
-                new_player_velocity = Vec3::zeros();
+                if !was_grounded && curr_state.fall_time > 0.15 && !in_water {
+                    let impact_speed = (-new_player_velocity.y).max(0.0) as f64;
+                    let dip = -(impact_speed * 0.012).min(0.14);
+                    curr_state.landing_dip_offset = curr_state.landing_dip_offset.min(dip);
+                }
+
+                new_player_velocity.y = 0.0;
                 curr_state.fall_time = 0.0;
+                curr_state.is_grounded = true;
+            } else if hit_ceiling {
+                new_player_velocity.y = 0.0;
+                curr_state.is_grounded = false;
+                if !in_water {
+                    curr_state.fall_time += dt;
+                }
             } else {
-                curr_state.fall_time += delta_time;
+                curr_state.is_grounded = false;
+                if !in_water {
+                    curr_state.fall_time += dt;
+                }
             }
 
             new_player_pos = new_pos;
         } else {
-            new_player_velocity = Vec3::zeros();
             new_player_pos += motion_delta;
         }
-        curr_state.curr_jump_force = new_jump_force;
 
-        let new_player_orientation;
-        {
-            let mut renderer = ctx.module_mut::<MainRenderer>();
-            let camera = renderer.active_camera_mut();
+        // Smooth crouch eye height & landing dip recovery
+        let target_crouch_offset = if is_crouching { -CROUCH_EYE_DROP } else { 0.0 };
+        let crouch_factor = 1.0 - (-14.0 * dt).exp();
+        curr_state.crouch_offset += (target_crouch_offset - curr_state.crouch_offset) * crouch_factor;
 
-            // Handle rotation
-            let cursor_offset = self.cursor_rel * (Self::MOUSE_SENSITIVITY * delta_time) as f32;
-
-            let mut rotation = *camera.rotation();
-            rotation.x = (rotation.x + cursor_offset.y).clamp(-FRAC_PI_2, FRAC_PI_2);
-            rotation.y += cursor_offset.x;
-
-            let bobbing_offset: DVec3 = glm::convert(*curr_state.bobbing_offset.current());
-
-            camera.set_rotation(rotation);
-            camera.set_position(new_player_pos + PLAYER_CAMERA_OFFSET + bobbing_offset);
-            self.cursor_rel = Vec2::new(0.0, 0.0);
-
-            new_player_orientation = glm::convert(rotation);
+        let dip_recover = 1.0 - (-14.0 * dt).exp();
+        curr_state.landing_dip_offset += (0.0 - curr_state.landing_dip_offset) * dip_recover;
+        if curr_state.landing_dip_offset.abs() < 1e-4 {
+            curr_state.landing_dip_offset = 0.0;
         }
 
-        // Handle Look-at
+        // Head bobbing (only on ground, walking, not crouching/water/noclip, when enabled)
+        let horiz_speed = curr_state.walk_velocity.xz().magnitude() as f64;
+        let should_bob = self.settings.head_bobbing_enabled
+            && curr_state.player_collision_enabled
+            && curr_state.is_grounded
+            && !is_crouching
+            && !in_water
+            && horiz_speed >= 0.4;
+
+        let target_bobbing = if should_bob {
+            let speed_scale = (horiz_speed / WALK_VELOCITY).clamp(0.0, 1.5);
+            curr_state.walk_time += dt * speed_scale;
+            let raw_bob = calc_bobbing_displacement(curr_state.walk_time, WALK_VELOCITY, rotation);
+            glm::convert::<_, Vec3>(raw_bob) * speed_scale as f32
+        } else {
+            curr_state.walk_time = 0.0;
+            Vec3::zeros()
+        };
+        let bob_factor = (1.0 - (-12.0 * dt).exp()) as f32;
+        let prev_bobbing = curr_state.bobbing_offset;
+        curr_state.bobbing_offset = prev_bobbing + (target_bobbing - prev_bobbing) * bob_factor;
+        if !should_bob && curr_state.bobbing_offset.magnitude_squared() < 1e-8 {
+            curr_state.bobbing_offset = Vec3::zeros();
+        }
+
+        let eye_offset = PLAYER_CAMERA_OFFSET
+            + DVec3::new(0.0, curr_state.crouch_offset + curr_state.landing_dip_offset, 0.0);
+        let bobbing_offset: DVec3 = glm::convert(curr_state.bobbing_offset);
+
+        // Apply camera position & look-at raycast (5.0 block reach)
         {
             let mut renderer = ctx.module_mut::<MainRenderer>();
             let camera = renderer.active_camera_mut();
+            camera.set_position(new_player_pos + eye_offset + bobbing_offset);
 
             let cam_pos = camera.position();
             let cam_dir = camera.direction();
 
             let mut access = curr_state.overworld.access();
-            curr_state.look_at_block = access.get_block_at_ray(cam_pos, &glm::convert(cam_dir), 3.0);
+            curr_state.look_at_block = access.get_block_at_ray(cam_pos, &glm::convert(cam_dir), 5.0);
         }
 
-        // Handle inside-block vision filters
+        // Handle inside-block vision filters & smooth FOV (sprint + underwater)
         {
             let registry = self.main_registry.registry();
             let reactor = self.ui_reactor();
             let vision_obstructed_state = reactor.root_state(&ui_root_states::VISION_OBSTRUCTED).unwrap();
             let mut access = curr_state.overworld.access();
 
-            let block_pos = BlockPos::from_f64(&(new_player_pos + PLAYER_CAMERA_OFFSET));
+            let block_pos = BlockPos::from_f64(&(new_player_pos + eye_offset));
+            let mut inside_liquid = false;
 
             if let Some(data) = access.get_block(&block_pos) {
                 let block = registry.get_block(data.block_id()).unwrap();
@@ -808,26 +1244,31 @@ impl MainApp {
                 vision_obstructed_state
                     .update(!block.transparent() && registry.get_block_model(block.model_id()).is_some());
 
-                let inside_liquid = !data.liquid_state().is_empty();
-
-                {
-                    let mut post_distortions = self.post_distortions_uniforms.lock();
-                    post_distortions.inside_water = inside_liquid as GLSLBool;
-                };
-
-                let mut renderer = ctx.module_mut::<MainRenderer>();
-                let camera = renderer.active_camera_mut();
-
-                if inside_liquid {
-                    camera.set_fovy(self.settings.fov_y * 0.75);
-                } else {
-                    camera.set_fovy(self.settings.fov_y);
-                }
+                inside_liquid = !data.liquid_state().is_empty();
             }
+
+            {
+                let mut post_distortions = self.post_distortions_uniforms.lock();
+                post_distortions.inside_water = inside_liquid as GLSLBool;
+            }
+
+            let target_fov = if inside_liquid {
+                self.settings.fov_y * 0.82
+            } else if is_sprinting && curr_state.walk_velocity.magnitude() > 1.0 {
+                self.settings.fov_y + 8.0_f32.to_radians()
+            } else {
+                self.settings.fov_y
+            };
+            let fov_factor = (1.0 - (-10.0 * dt).exp()) as f32;
+            curr_state.current_fov_y += (target_fov - curr_state.current_fov_y) * fov_factor;
+
+            let mut renderer = ctx.module_mut::<MainRenderer>();
+            let camera = renderer.active_camera_mut();
+            camera.set_fovy(curr_state.current_fov_y);
         }
 
-        curr_state.do_set_block = input.mouse().is_button_pressed(MouseButton::Left);
-        curr_state.do_remove_block = input.mouse().is_button_pressed(MouseButton::Right);
+        curr_state.do_set_block = self.cursor_grab && input.mouse().is_button_pressed(MouseButton::Left);
+        curr_state.do_remove_block = self.cursor_grab && input.mouse().is_button_pressed(MouseButton::Right);
 
         curr_state.overworld.interface().update_persisted_state(&|state| {
             state.update_player_state(|p_state| {
@@ -880,23 +1321,36 @@ impl EngineModule for MainApp {
             });
         }
 
-        let fps = 1.0 / delta_time;
-        let p99_fps = self.calculate_p_fps(fps, 0.99);
+        let frametime_stats = self.record_frametime(delta_time);
+        let debug_visible = {
+            let reactor = self.ui_reactor();
+            let visible = reactor
+                .root_state(&ui_root_states::DEBUG_INFO_VISIBLE)
+                .map(|s| *s.value())
+                .unwrap_or(false);
+            if visible {
+                if let Some(ft_state) = reactor.root_state(&ui_root_states::FRAMETIME_STATS) {
+                    ft_state.update(frametime_stats);
+                }
+            }
+            visible
+        };
 
         if let Some(curr_state) = self.game_state.as_ref().map(|v| v.lock()) {
             let reactor = self.ui_reactor();
+            let player_state = curr_state.overworld.interface().persisted_state().player_state();
+
             // Update HUD
             {
                 let player_health_state = reactor.root_state(&ui_root_states::PLAYER_HEALTH).unwrap();
                 let player_satiety_state = reactor.root_state(&ui_root_states::PLAYER_SATIETY).unwrap();
 
-                let player_state = curr_state.overworld.interface().persisted_state().player_state();
                 player_health_state.update(player_state.health());
                 player_satiety_state.update(player_state.satiety());
             }
 
-            // Update debug info
-            {
+            // Update debug info only while F3 overlay is visible
+            if debug_visible {
                 let app_time = ctx.module_last_update_time::<MainApp>();
                 let input_time = ctx.module_last_update_time::<Input>();
                 let ui_inter_manager_time = ctx.module_last_update_time::<UIInteractionManager>();
@@ -906,9 +1360,59 @@ impl EngineModule for MainApp {
 
                 let renderer_timings = ctx.module::<MainRenderer>().last_timings();
 
+                let pos_line = if let Some(p) = player_state.position() {
+                    format!("Pos: {:.2} {:.2} {:.2}", p.x, p.y, p.z)
+                } else {
+                    "Pos: none".to_string()
+                };
+
+                let total_vel = player_state.velocity() + curr_state.walk_velocity;
+                let mut state_flags = Vec::new();
+                if !curr_state.player_collision_enabled {
+                    state_flags.push("NOCLIP");
+                } else if curr_state.is_grounded {
+                    state_flags.push("GROUND");
+                } else {
+                    state_flags.push("AIR");
+                }
+                if curr_state.is_sprinting {
+                    state_flags.push("SPRINT");
+                }
+                if curr_state.is_crouching {
+                    state_flags.push("CROUCH");
+                }
+                if curr_state.in_water {
+                    state_flags.push("WATER");
+                }
+                let vel_line = format!(
+                    "Vel: {:.2} {:.2} {:.2} | State: {}",
+                    total_vel.x,
+                    total_vel.y,
+                    total_vel.z,
+                    state_flags.join(" ")
+                );
+
+                let look_at_line = if let Some((pos, facing)) = curr_state.look_at_block {
+                    format!("LookAt: ({}, {}, {}) [{:?}]", pos.0.x, pos.0.y, pos.0.z, facing)
+                } else {
+                    "LookAt: none".to_string()
+                };
+
+                let selected_name = if curr_state.set_water {
+                    "Water"
+                } else if curr_state.curr_block.block_id == self.main_registry.block_glow.block_id {
+                    "Glow"
+                } else {
+                    "Block"
+                };
+                let selected_line = format!("Selected: {selected_name}");
+
                 let debug_info_state = reactor.root_state(&ui_root_states::DEBUG_INFO).unwrap();
                 debug_info_state.update(vec![
-                    format!("{fps:.1} fps (p99: {p99_fps:.1})"),
+                    pos_line,
+                    vel_line,
+                    look_at_line,
+                    selected_line,
                     format!("MainApp: {:.1} ms", app_time * 1000.0),
                     format!("Input: {:.1} ms", input_time * 1000.0),
                     format!("UIInteractionManager: {:.1} ms", ui_inter_manager_time * 1000.0),
@@ -951,7 +1455,7 @@ impl EngineModule for MainApp {
                 let WSIKeyboardInput::Virtual(virtual_keycode, state, _) = input else {
                     return;
                 };
-                if *state != ElementState::Released {
+                if *state != ElementState::Pressed {
                     return;
                 }
 
@@ -962,7 +1466,24 @@ impl EngineModule for MainApp {
                 match virtual_keycode {
                     KeyCode::Escape => {
                         if self.is_in_game() {
-                            self.show_main_menu(!self.is_menu_visible().unwrap_or(false));
+                            let closed_inventory = {
+                                let ui_reactor = self.ui_reactor.borrow();
+                                if let Some(inv_state) =
+                                    ui_reactor.root_state(&ui_root_states::INVENTORY_VISIBLE)
+                                {
+                                    if *inv_state.value() {
+                                        inv_state.update(false);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if !closed_inventory {
+                                self.show_main_menu(!self.is_menu_visible().unwrap_or(false));
+                            }
                         }
                     }
                     KeyCode::F11 => {
@@ -993,9 +1514,17 @@ struct GameProcessState {
     player_aabb: AABB,
     fall_time: f64,
     walk_time: f64,
-    walk_velocity: AnimatedValue<Vec3>,
-    bobbing_offset: AnimatedValue<Vec3>,
-    curr_jump_force: f32,
+    walk_velocity: Vec3,
+    bobbing_offset: Vec3,
+    is_grounded: bool,
+    is_sprinting: bool,
+    is_crouching: bool,
+    in_water: bool,
+    coyote_timer: f64,
+    jump_buffer_timer: f64,
+    crouch_offset: f64,
+    landing_dip_offset: f64,
+    current_fov_y: f32,
     look_at_block: Option<(BlockPos, Facing)>,
     curr_block: AnyBlockState,
     set_water: bool,
@@ -1005,6 +1534,8 @@ struct GameProcessState {
     block_set_cooldown: f64,
     do_set_block: bool,
     do_remove_block: bool,
+    pending_set_block: bool,
+    pending_remove_block: bool,
 }
 
 fn on_tick(main_state: Arc<Mutex<GameProcessState>>, overworld_renderer: Arc<Mutex<OverworldRenderer>>) {
@@ -1047,14 +1578,20 @@ fn player_on_update(main_state: &Arc<Mutex<GameProcessState>>, new_actions: &mut
         return;
     };
     let registry = curr_state.overworld.main_registry();
-    let delta_time = (start_t - curr_state.last_tick_start).as_secs_f64();
+    let delta_time = (start_t - curr_state.last_tick_start).as_secs_f64().min(0.1);
 
-    let mut new_block_set_cooldown = curr_state.block_set_cooldown;
-    let overworld = Arc::clone(&main_state.lock().overworld);
+    let overworld = Arc::clone(&curr_state.overworld);
+    let mut consumed_set = false;
+    let mut consumed_remove = false;
+    let mut did_block_action = false;
 
-    // Set block on mouse button click
+    // Set/remove block on mouse button click or buffered quick tap
     if curr_state.block_set_cooldown == 0.0 {
-        if curr_state.do_set_block {
+        let wants_set = curr_state.pending_set_block || curr_state.do_set_block;
+        let wants_remove = curr_state.pending_remove_block || curr_state.do_remove_block;
+
+        if wants_set {
+            consumed_set = true;
             if let Some((pos, facing)) = curr_state.look_at_block {
                 let dir: I64Vec3 = glm::convert(*facing.direction());
                 let set_pos = pos.offset(&dir);
@@ -1081,9 +1618,10 @@ fn player_on_update(main_state: &Arc<Mutex<GameProcessState>>, new_actions: &mut
 
                 check_block(registry.registry(), &mut overworld.access(), &set_pos);
 
-                new_block_set_cooldown = 0.15;
+                did_block_action = true;
             }
-        } else if curr_state.do_remove_block {
+        } else if wants_remove {
+            consumed_remove = true;
             if let Some(inter) = curr_state.look_at_block {
                 overworld.access().update_block(&inter.0, |data| {
                     data.set(registry.block_empty);
@@ -1091,29 +1629,27 @@ fn player_on_update(main_state: &Arc<Mutex<GameProcessState>>, new_actions: &mut
                 });
                 check_block(registry.registry(), &mut overworld.access(), &inter.0);
 
-                let mut access = main_state.lock().overworld.access().into_read_only();
+                let mut access = overworld.access().into_read_only();
                 let data = access.get_block(&inter.0).unwrap();
 
                 base::on_light_tick(
                     &inter.0,
                     data,
                     registry.registry(),
-                    &mut main_state.lock().overworld.access().into_read_only(),
+                    &mut overworld.access().into_read_only(),
                     new_actions.builder(),
                 );
                 base::on_sky_light_tick(
                     &inter.0,
                     data,
                     registry.registry(),
-                    &mut main_state.lock().overworld.access().into_read_only(),
+                    &mut overworld.access().into_read_only(),
                     new_actions.builder(),
                 );
 
-                new_block_set_cooldown = 0.15;
+                did_block_action = true;
             }
         }
-    } else {
-        new_block_set_cooldown = (curr_state.block_set_cooldown - delta_time).max(0.0);
     }
 
     if curr_state.change_stream_pos {
@@ -1125,9 +1661,25 @@ fn player_on_update(main_state: &Arc<Mutex<GameProcessState>>, new_actions: &mut
             .set_stream_pos(player_pos);
     }
 
-    let mut new_state = main_state.lock();
-    new_state.last_tick_start = start_t;
-    new_state.block_set_cooldown = new_block_set_cooldown;
+    {
+        let mut new_state = main_state.lock();
+        new_state.last_tick_start = start_t;
+        if consumed_set {
+            new_state.pending_set_block = false;
+        }
+        if consumed_remove {
+            new_state.pending_remove_block = false;
+        }
+        if did_block_action {
+            if new_state.do_set_block || new_state.do_remove_block {
+                new_state.block_set_cooldown = 0.15;
+            } else {
+                new_state.block_set_cooldown = 0.0;
+            }
+        } else {
+            new_state.block_set_cooldown = (new_state.block_set_cooldown - delta_time).max(0.0);
+        }
+    }
 
     curr_state.overworld.interface().update_persisted_state(&|state| {
         state.update_player_state(|p_state| {

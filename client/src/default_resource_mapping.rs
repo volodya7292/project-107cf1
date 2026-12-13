@@ -6,6 +6,7 @@ use crate::rendering::ui::image::ImageSource;
 use crate::resource_mapping::ResourceMapping;
 use base::main_registry::MainRegistry;
 use base::registry::Registry;
+use common::glm::Vec4;
 use common::resource_file::BufferedResourceReader;
 use engine::module::main_renderer::TextureAtlasType;
 use engine::module::main_renderer::material::MatComponent;
@@ -56,11 +57,14 @@ impl DefaultResourceMapping {
 
         // Materials
         let material_lawn = map.register_material(TextureMaterial::new(MatComponent::Texture(tex_lawn)));
-        let material_glow = map.register_material(TextureMaterial::new(MatComponent::Texture(tex_glow)));
+        let material_glow = map.register_material(
+            TextureMaterial::new(MatComponent::Texture(tex_glow))
+                .with_emission(Vec4::new(2.2, 1.65, 0.85, 1.0)),
+        );
         let material_water = map.register_material(
             TextureMaterial::new(
                 // MatComponent::Texture(tex_water),
-                MatComponent::Color(Color::from_hex(0x2036c5ff).with_alpha(0.4)),
+                MatComponent::Color(Color::from_hex(0x16688cff).with_alpha(0.52)),
             )
             .with_translucent(true),
         );
