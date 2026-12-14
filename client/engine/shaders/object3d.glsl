@@ -14,7 +14,13 @@
 #define RENDER_CLOSEST_DEPTHS 0
 #endif
 
-#ifdef ENGINE_PIXEL_SHADER_UI
+#if defined(ENGINE_PIXEL_SHADER_UI) || defined(ENGINE_PIXEL_SHADER_WORLD_OVERLAY)
+#define ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT 1
+#else
+#define ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT 0
+#endif
+
+#if ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT
 #if RENDER_DEPTH_ONLY == 0
 layout(location = 0) out vec4 outAlbedo;
 #endif
@@ -51,7 +57,11 @@ layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_ALBEDO_ATLAS) uniform samp
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_SPECULAR_ATLAS) uniform sampler2D specularAtlas;
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_NORMAL_ATLAS) uniform sampler2D normalAtlas;
 
-#ifndef ENGINE_PIXEL_SHADER_UI
+#ifdef ENGINE_PIXEL_SHADER_WORLD_OVERLAY
+layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_SCENE_DEPTH) uniform sampler2D sceneDepth;
+#endif
+
+#if !ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_TRANSPARENCY_DEPTHS, std430) coherent buffer TranslucentDepthsArray {
     uint depthsArray[];
 };
@@ -85,7 +95,7 @@ vec4 textureAtlas(in sampler2D atlas, uint tile_width, vec2 tex_coord, uint tile
     return textureLod(atlas, tex_coord, lod);
 }
 
-#ifdef ENGINE_PIXEL_SHADER_UI
+#if ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT
 void writeOutput(vec4 albedo) {
 #if RENDER_DEPTH_ONLY == 0
     outAlbedo = albedo;

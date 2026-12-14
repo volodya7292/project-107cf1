@@ -9,7 +9,8 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use vk_wrapper::pipeline::CullMode;
 use vk_wrapper::{
-    DescriptorPool, DescriptorSet, DeviceBuffer, PipelineSignature, PrimitiveTopology, Sampler,
+    AttachmentColorBlend, DescriptorPool, DescriptorSet, DeviceBuffer, PipelineSignature, PrimitiveTopology,
+    Sampler,
 };
 
 pub(crate) const N_CUSTOM_DESCRIPTORS: usize = 1;
@@ -44,6 +45,6 @@ pub struct Renderable {
 pub struct MaterialPipelineParams<'a> {
     pub topology: PrimitiveTopology,
     pub cull: CullMode,
-    // pub main_signature: &'a Arc<PipelineSignature>,
+    pub blend: AttachmentColorBlend,
     pub signatures: &'a HashMap<ShaderVariantConfig, Arc<PipelineSignature>>,
 }

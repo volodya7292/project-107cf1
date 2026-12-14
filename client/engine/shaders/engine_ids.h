@@ -14,6 +14,8 @@
 #define BINDING_TRANSPARENCY_COLORS 6
 /// Solid depths attachment (only used in translucency depths pass)
 #define BINDING_SOLID_DEPTHS 7
+/// Scene depth texture sampled in overlay shaders (in DEPTH_STENCIL_READ layout)
+#define BINDING_SCENE_DEPTH 8
 
 
 /// Specific to material pipeline descriptor set for its per-frame resources

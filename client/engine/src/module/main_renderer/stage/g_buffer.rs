@@ -471,7 +471,7 @@ impl RenderStage for GBufferStage {
                 subpass_index: 1,
                 cull: params.cull,
                 // Subpass 1 has a single color attachment at subpass index 0 (pointing to gAlbedo).
-                blend_attachments: &[0],
+                blend_attachments: &[(0, params.blend)],
                 depth_test: true,
                 depth_write: false,
                 spec_consts: &[],
@@ -484,7 +484,7 @@ impl RenderStage for GBufferStage {
                 signature: &params.signatures[&shader_variant::GBUFFER_OVERLAY],
                 subpass_index: 0,
                 cull: params.cull,
-                blend_attachments: &[Self::OVERLAY_ALBEDO_ATTACHMENT_ID],
+                blend_attachments: &[(Self::OVERLAY_ALBEDO_ATTACHMENT_ID, params.blend)],
                 depth_test: true,
                 depth_write: true,
                 spec_consts: &[],
@@ -497,7 +497,7 @@ impl RenderStage for GBufferStage {
                 signature: &params.signatures[&shader_variant::GBUFFER_OVERLAY],
                 subpass_index: 0,
                 cull: params.cull,
-                blend_attachments: &[Self::OVERLAY_ALBEDO_ATTACHMENT_ID],
+                blend_attachments: &[(Self::OVERLAY_ALBEDO_ATTACHMENT_ID, params.blend)],
                 // Over the whole scene; the UI drawn after it is not hidden either
                 depth_test: false,
                 depth_write: false,

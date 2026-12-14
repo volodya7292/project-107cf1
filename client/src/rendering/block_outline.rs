@@ -70,13 +70,14 @@ fn box_edges(min: Vec3, max: Vec3) -> Vec<OutlineVertex> {
             side,
             outward,
         };
+        // Swapping `position` and `other` flips `normal` in the shader
         vertices.extend([
             v(pa, pb, -1.0),
             v(pa, pb, 1.0),
             v(pb, pa, 1.0),
             v(pb, pa, 1.0),
+            v(pa, pb, 1.0),
             v(pb, pa, -1.0),
-            v(pa, pb, -1.0),
         ]);
     }
     vertices
@@ -101,8 +102,6 @@ impl BlockOutline {
                 Some(parent),
                 VertexMeshObject::new(
                     TransformC::new(),
-                    // Over the finished image: nothing in front hides the lines, and neither light
-                    // nor water changes them. The shader hides the edges behind the box.
                     MeshRenderConfigC::new(mat_pipeline, false).with_render_layer(RenderLayer::WorldOverlay),
                     Default::default(),
                 ),
@@ -170,5 +169,35 @@ mod tests {
         edges.sort();
         edges.dedup();
         assert_eq!(edges.len(), 12);
+    }
+
+    #[test]
+    fn edge_quads_tile_rectangle_without_notch() {
+        let project = |p: Vec3| common::glm::vec2(p.x * 10.0, p.y * 10.0);
+        let reach = 2.0f32;
+        let expand = |v: &OutlineVertex| {
+            let s = project(v.position);
+            let o = project(v.other);
+            let dir = (s - o).normalize();
+            let normal = common::glm::vec2(-dir.y, dir.x);
+            s + (normal * v.side + dir) * reach
+        };
+        let signed_area2 = |a: common::glm::Vec2, b: common::glm::Vec2, c: common::glm::Vec2| {
+            let ab = b - a;
+            let ac = c - a;
+            ab.x * ac.y - ab.y * ac.x
+        };
+
+        let vertices = box_edges(Vec3::zeros(), Vec3::new(1.0, 1.0, 1.0));
+        let quad = vertices
+            .chunks_exact(6)
+            .find(|q| (q[0].other.x - q[0].position.x).abs() > 0.5)
+            .unwrap();
+
+        let p: Vec<_> = quad.iter().map(expand).collect();
+        let a1 = signed_area2(p[0], p[1], p[2]);
+        let a2 = signed_area2(p[3], p[4], p[5]);
+        assert!((a1 - a2).abs() < 1e-4, "unequal triangle areas: {a1} vs {a2}");
+        assert!(((a1 + a2).abs() - 2.0 * 14.0 * 4.0).abs() < 1e-3);
     }
 }

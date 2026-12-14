@@ -39,7 +39,7 @@ pub struct DepthStage {
     depth_render_pass: Arc<RenderPass>,
 
     depth_pyramid_pipeline: Arc<Pipeline>,
-    depth_pyramid_sampler: Arc<Sampler>,
+    depth_sampler: Arc<Sampler>,
     cull_pipeline: Arc<Pipeline>,
 
     shadow_map_render_pass: Arc<RenderPass>,
@@ -158,7 +158,7 @@ impl DepthStage {
             .create_pipeline_signature(&[depth_pyramid_compute], &[])
             .unwrap();
         let depth_pyramid_pipeline = device.create_compute_pipeline(&depth_pyramid_signature).unwrap();
-        let depth_pyramid_sampler = device
+        let depth_sampler = device
             .create_sampler(
                 SamplerFilter::NEAREST,
                 SamplerFilter::NEAREST,
@@ -180,7 +180,7 @@ impl DepthStage {
             device: Arc::clone(device),
             depth_render_pass,
             depth_pyramid_pipeline,
-            depth_pyramid_sampler,
+            depth_sampler,
             cull_pipeline,
             shadow_map_render_pass,
             depth_write_pipe: u32::MAX,
@@ -700,6 +700,15 @@ impl RenderStage for DepthStage {
                         0,
                         BindingRes::Image(Arc::clone(&depth_image), None, ImageLayout::DEPTH_STENCIL_READ),
                     ),
+                    ctx.g_per_frame_pool.create_binding(
+                        shader_ids::BINDING_SCENE_DEPTH,
+                        0,
+                        BindingRes::Image(
+                            Arc::clone(&depth_image),
+                            Some(Arc::clone(&self.depth_sampler)),
+                            ImageLayout::DEPTH_STENCIL_READ,
+                        ),
+                    ),
                 ],
             );
 
@@ -713,13 +722,13 @@ impl RenderStage for DepthStage {
                             if i == 0 {
                                 BindingRes::ImageView(
                                     Arc::clone(depth_image.view()),
-                                    Some(Arc::clone(&self.depth_pyramid_sampler)),
+                                    Some(Arc::clone(&self.depth_sampler)),
                                     ImageLayout::SHADER_READ,
                                 )
                             } else {
                                 BindingRes::ImageView(
                                     Arc::clone(&depth_pyramid_views[i - 1]),
-                                    Some(Arc::clone(&self.depth_pyramid_sampler)),
+                                    Some(Arc::clone(&self.depth_sampler)),
                                     ImageLayout::GENERAL,
                                 )
                             },
@@ -745,7 +754,7 @@ impl RenderStage for DepthStage {
                         0,
                         BindingRes::Image(
                             Arc::clone(&depth_pyramid_image),
-                            Some(Arc::clone(&self.depth_pyramid_sampler)),
+                            Some(Arc::clone(&self.depth_sampler)),
                             ImageLayout::GENERAL,
                         ),
                     ),

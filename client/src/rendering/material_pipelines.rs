@@ -79,11 +79,13 @@ pub fn create(resources: &Arc<BufferedResourceReader>, ctx: &EngineContext) -> M
             )
             .unwrap();
 
-        // The winding of the widened edges depends on the view
-        renderer.register_material_pipeline(
+        // The winding of the widened edges depends on the view; component-wise MAX blending keeps
+        // premultiplied color and opacity uniform where three edges meet at a corner.
+        renderer.register_material_pipeline_with_blend(
             &[vertex, pixel],
             PrimitiveTopology::TRIANGLE_LIST,
             CullMode::NONE,
+            vkw::AttachmentColorBlend::max(),
         )
     };
 

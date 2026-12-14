@@ -159,6 +159,26 @@ impl AttachmentColorBlend {
         )
     }
 
+    pub fn max() -> Self {
+        Self(
+            vk::PipelineColorBlendAttachmentState::builder()
+                .blend_enable(true)
+                .color_blend_op(vk::BlendOp::MAX)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::MAX)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .color_write_mask(
+                    vk::ColorComponentFlags::R
+                        | vk::ColorComponentFlags::G
+                        | vk::ColorComponentFlags::B
+                        | vk::ColorComponentFlags::A,
+                )
+                .build(),
+        )
+    }
+
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.0.blend_enable = enabled as u32;
         self

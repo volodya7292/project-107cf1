@@ -11,7 +11,7 @@ pub struct PipelineConfig<'a> {
     pub signature: &'a Arc<vkw::PipelineSignature>,
     pub subpass_index: u32,
     pub cull: CullMode,
-    pub blend_attachments: &'a [u32],
+    pub blend_attachments: &'a [(u32, AttachmentColorBlend)],
     pub depth_test: bool,
     pub depth_write: bool,
     pub spec_consts: &'a [(SpecConstId, SpecConstValue)],
@@ -49,11 +49,7 @@ impl MaterialPipelineSet {
                     // Reversed-Z
                     .depth_compare_op(CompareOp::GREATER_OR_EQUAL),
                 vkw::PipelineRasterization::new().cull(params.cull),
-                &params
-                    .blend_attachments
-                    .iter()
-                    .map(|id| (*id, AttachmentColorBlend::default().enabled(true)))
-                    .collect::<Vec<_>>(),
+                params.blend_attachments,
                 params.signature,
                 params.spec_consts,
             )

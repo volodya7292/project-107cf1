@@ -423,7 +423,7 @@ lazy_static! {
         "pipeline_cache"
     };
 
-    pub(crate) static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 9] = [
+    pub(crate) static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 10] = [
         // Per frame info
         (
             BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_FRAME_INFO),
@@ -493,6 +493,15 @@ lazy_static! {
             ShaderBinding {
                 stage_flags: ShaderStageFlags::PIXEL,
                 binding_type: BindingType::INPUT_ATTACHMENT,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Scene depth texture (sampled by overlay shaders)
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_SCENE_DEPTH),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::SAMPLED_IMAGE,
                 count: 1,
             }.auto_describe(),
         ),
@@ -985,6 +994,22 @@ impl MainRenderer {
         topology: PrimitiveTopology,
         cull: CullMode,
     ) -> MaterialPipelineId {
+        self.register_material_pipeline_with_blend(
+            shader_components,
+            topology,
+            cull,
+            vkw::AttachmentColorBlend::default().enabled(true),
+        )
+    }
+
+    /// Returns id of registered material pipeline with a custom blend state for blended passes.
+    pub fn register_material_pipeline_with_blend(
+        &mut self,
+        shader_components: &[Arc<VkwShaderBundle>],
+        topology: PrimitiveTopology,
+        cull: CullMode,
+        blend: vkw::AttachmentColorBlend,
+    ) -> MaterialPipelineId {
         let signatures: HashMap<ShaderVariantConfig, Arc<PipelineSignature>> = shader_variant::ALL
             .iter()
             .map(|config| {
@@ -1029,6 +1054,7 @@ impl MainRenderer {
                 MaterialPipelineParams {
                     topology,
                     cull,
+                    blend,
                     signatures: &signatures,
                 },
                 &mut pipeline_set,
