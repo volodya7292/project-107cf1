@@ -1,7 +1,7 @@
 [package]
 name = "project-107cf1"
 version = "0.1.0"
-authors = ["volodya7292 <a7292969@gmail.com>"]
+authors = ["Volodymyr Shulakov <volodymyr.shulakov@gmail.com>"]
 edition = "2024"
 
 [dependencies]
