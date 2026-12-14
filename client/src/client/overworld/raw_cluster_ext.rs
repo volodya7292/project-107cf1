@@ -90,6 +90,50 @@ fn calculate_ao(
     level * 85
 }
 
+/// Which cells around a block hold something that takes ambient light away (solid blocks and
+/// foliage), for the ambient occlusion of quads that reach out of the block.
+struct AmbientCells([f32; 27]);
+
+impl AmbientCells {
+    fn new(accessor: &ClusterNeighbourhoodAccessor, res_map: &ResourceMapping, pos: &RelativeBlockPos) -> Self {
+        let registry = accessor.registry();
+        let mut cells = [0.0; 27];
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let i = i as i32;
+            let offset = I32Vec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1);
+            let Some(state) = accessor.get_block(&pos.offset(&offset)) else {
+                continue;
+            };
+            let block = registry.get_block(state.block_id()).unwrap();
+            let fills = !block.occluder().is_empty()
+                || res_map.textured_model_for_block(state.block_id()).scatter().is_some();
+            *cell = fills as u8 as f32;
+        }
+        Self(cells)
+    }
+
+    /// Ambient occlusion at `p` (relative to the block): how much of the space around it is
+    /// filled, interpolated between the cells. 255 where at most half of it is filled, like
+    /// on a flat outside of a crown, 0 where all of it is.
+    fn ao_at(&self, p: Vec3) -> u8 {
+        // Coordinates of the cell centers: the block's own is at 0
+        let q = (p - Vec3::from_element(0.5)).map(|c| c.clamp(-1.0, 1.0));
+        let base = q.map(|c| c.floor().min(0.0));
+        let frac = q - base;
+
+        let mut filled = 0.0;
+        for corner in 0..8 {
+            let d = I32Vec3::new(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+            let weight = (0..3)
+                .map(|axis| if d[axis] == 1 { frac[axis] } else { 1.0 - frac[axis] })
+                .product::<f32>();
+            let cell = |axis: usize| (base[axis] as i32 + d[axis] + 1) as usize;
+            filled += weight * self.0[cell(0) + cell(1) * 3 + cell(2) * 9];
+        }
+        (((1.0 - filled) * 2.0).clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
 /// How bright a vertex appears, to choose the diagonal of its quad.
 fn vertex_brightness(v: &Vertex) -> u32 {
     let light = |raw: u16| ((raw >> 10) & 0x1f) as u32 + ((raw >> 5) & 0x1f) as u32 + (raw & 0x1f) as u32;
@@ -404,9 +448,10 @@ impl BlockRng {
 }
 
 /// Places the quads of `scatter` in the block at `pos`: every block gets its own positions,
-/// turns, tilts and sizes.
+/// turns, tilts and sizes. Corners deep in foliage or next to solid blocks get darker.
 fn gen_scattered_quads(
     accessor: &ClusterNeighbourhoodAccessor,
+    ambient: &AmbientCells,
     pos: &RelativeBlockPos,
     scatter: &TexturedScatter,
     vertices: &mut Vec<PackedVertex>,
@@ -456,17 +501,18 @@ fn gen_scattered_quads(
             (center - right * half - up * half, Vec2::new(u0, v1)),
             (center + right * half + up * half, Vec2::new(u1, v0)),
             (center + right * half - up * half, Vec2::new(u1, v1)),
-        ];
+        ]
+        .map(|(position, tex_uv)| (position, tex_uv, ambient.ao_at(position)));
         // Both windings, so the quad is visible from either side
         for order in [[0, 1, 2, 3], [2, 3, 0, 1]] {
             let quad = order.map(|c| corners[c]);
             let normal = common::utils::calc_triangle_normal(&quad[0].0, &quad[1].0, &quad[2].0);
-            vertices.extend(quad.map(|(position, tex_uv)| {
+            vertices.extend(quad.map(|(position, tex_uv, ao)| {
                 Vertex {
                     position: posf + position,
                     normal,
                     tex_uv,
-                    ao: u8::MAX,
+                    ao,
                     // Lit like the block's own cell
                     lighting: state.regular_light_state().raw(),
                     sky_lighting: state.sky_light_state().raw(),
@@ -528,10 +574,14 @@ fn gen_block_vertices(
         return;
     }
 
+    // Quads within the block (plants, foliage) darken where they reach into foliage or walls
+    let ambient = (model.scatter().is_some() || !model.get_inner_quads().is_empty())
+        .then(|| AmbientCells::new(accessor, res_map, pos));
+
     // Scattered quads leave gaps, so a crown's inside shows through its outside: every block
     // gets its quads, else the crown looks hollow
-    if let Some(scatter) = model.scatter() {
-        gen_scattered_quads(accessor, pos, scatter, vertices);
+    if let (Some(scatter), Some(ambient)) = (model.scatter(), &ambient) {
+        gen_scattered_quads(accessor, ambient, pos, scatter, vertices);
     }
 
     // Inner quads inside a block cannot be seen when the same block surrounds it on all sides
@@ -557,10 +607,11 @@ fn gen_block_vertices(
                 &quad_vertices[2].position,
             );
 
-            // Quads inside the block are lit by the block's own cell and not occluded by neighbours.
-            // Sampling a neighbour instead would darken them next to walls.
+            // Quads inside the block are lit by the block's own cell: sampling a neighbour would
+            // make them black next to walls. Filled cells around a vertex darken it softly.
+            let ambient = ambient.as_ref().unwrap();
             for vert in &mut quad_vertices {
-                vert.ao = u8::MAX;
+                vert.ao = ambient.ao_at(vert.position);
                 vert.lighting = state.regular_light_state().raw();
                 vert.sky_lighting = state.sky_light_state().raw();
             }
@@ -763,5 +814,43 @@ impl ClusterMeshBuilder for ClusterNeighbourhoodAccessor {
         };
 
         meshes
+    }
+}
+
+#[cfg(test)]
+mod ambient_tests {
+    use super::*;
+
+    /// Cells filled where `filled(offset)` says so.
+    fn cells(filled: impl Fn(I32Vec3) -> bool) -> AmbientCells {
+        AmbientCells(std::array::from_fn(|i| {
+            let i = i as i32;
+            filled(I32Vec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1)) as u8 as f32
+        }))
+    }
+
+    #[test]
+    fn corners_inside_foliage_are_dark() {
+        let all = cells(|_| true);
+        assert_eq!(all.ao_at(Vec3::new(0.5, 0.5, 0.5)), 0);
+        assert_eq!(all.ao_at(Vec3::new(-0.2, 1.3, 0.9)), 0);
+    }
+
+    #[test]
+    fn flat_outside_is_lit_and_darkens_inwards() {
+        // The block and everything below and beside it: the top of a crown
+        let crown = cells(|d| d.y <= 0);
+        assert_eq!(crown.ao_at(Vec3::new(0.3, 1.0, 0.7)), 255);
+        assert_eq!(crown.ao_at(Vec3::new(0.3, 1.2, 0.7)), 255);
+        assert_eq!(crown.ao_at(Vec3::new(0.3, 0.5, 0.7)), 0);
+        let half_way = crown.ao_at(Vec3::new(0.3, 0.75, 0.7));
+        assert!(half_way > 100 && half_way < 155, "{half_way}");
+    }
+
+    #[test]
+    fn a_lone_block_is_lit_at_its_corners() {
+        let lone = cells(|d| d == I32Vec3::zeros());
+        assert_eq!(lone.ao_at(Vec3::new(1.0, 1.0, 0.0)), 255);
+        assert_eq!(lone.ao_at(Vec3::new(1.2, -0.2, 1.1)), 255);
     }
 }
