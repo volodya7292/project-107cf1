@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub struct MaterialPipelines {
     pub cluster: MaterialPipelineId,
+    pub block_outline: MaterialPipelineId,
     pub text_3d: MaterialPipelineId,
 }
 
@@ -58,6 +59,34 @@ pub fn create(resources: &Arc<BufferedResourceReader>, ctx: &EngineContext) -> M
         )
     };
 
+    let block_outline = {
+        let vertex = load_vertex_shader_bundle(
+            &device,
+            &resources.get("shaders/block_outline.vert.b").unwrap(),
+            &[
+                ("inPosition", vkw::Format::RGB32_FLOAT),
+                ("inOther", vkw::Format::RGB32_FLOAT),
+                ("inSide", vkw::Format::R32_FLOAT),
+                ("inOutward", vkw::Format::RGB32_FLOAT),
+            ],
+            "block_outline.vert",
+        )
+        .unwrap();
+        let pixel = device
+            .load_pixel_shader_bundle(
+                &resources.get("shaders/block_outline.frag.b").unwrap(),
+                "block_outline.frag",
+            )
+            .unwrap();
+
+        // The winding of the widened edges depends on the view
+        renderer.register_material_pipeline(
+            &[vertex, pixel],
+            PrimitiveTopology::TRIANGLE_LIST,
+            CullMode::NONE,
+        )
+    };
+
     let text_3d = {
         let vertex = device
             .load_vertex_shader_bundle(
@@ -76,7 +105,11 @@ pub fn create(resources: &Arc<BufferedResourceReader>, ctx: &EngineContext) -> M
         text_renderer.register_text_pipeline(&mut renderer, &[vertex, pixel])
     };
 
-    MaterialPipelines { cluster, text_3d }
+    MaterialPipelines {
+        cluster,
+        block_outline,
+        text_3d,
+    }
 }
 
 #[derive(Default, Copy, Clone)]

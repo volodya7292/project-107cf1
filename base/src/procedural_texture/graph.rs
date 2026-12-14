@@ -359,8 +359,8 @@ pub fn disc(center: (f32, f32), radius: f32, petals: u32) -> Tex {
 }
 
 /// A spray of `count` separate leaves radiating from the middle of the tile, denser towards the
-/// middle and ragged at the rim; the corners of the tile stay empty. Leaves are `length` pixels
-/// long and `slenderness` times as wide (0.45: broad leaves, 0.2: needles). `spread` is the radius
+/// middle and ragged at the rim; the corners of the tile stay empty. Leaves are round-ended,
+/// `length` pixels long and `slenderness` times as wide (0.45: broad leaves, 0.2: needles). `spread` is the radius
 /// of the spray as a fraction of half the tile. Each leaf has its own tone with a darker lower
 /// half; later leaves lie over earlier ones. Sparse, not periodic.
 pub fn leaves(count: u32, length: (f32, f32), slenderness: f32, spread: f32) -> Tex {
@@ -810,8 +810,8 @@ impl Evaluator {
                             let (ox, oy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
                             let along = (ox * angle.cos() + oy * angle.sin()) / half_length;
                             let across = -ox * angle.sin() + oy * angle.cos();
-                            // Pointed at both ends
-                            if along.abs() > 1.0 || across.abs() > half_width * (1.0 - along * along) {
+                            // Elliptic: round at both ends instead of pointed
+                            if along.abs() > 1.0 || across.abs() > half_width * (1.0 - along * along).sqrt() {
                                 continue;
                             }
                             let shade = if across > half_width * 0.15 { -1.0 } else { 0.0 };

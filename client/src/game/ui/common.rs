@@ -20,12 +20,9 @@ pub use engine::ecs::component::simple_text::{StyledString, TextHAlign, TextStyl
 pub use engine::ecs::component::ui::{
     ClickedCallback, CrossAlign, FlowAlign, Padding, Position, Sizing, UILayoutC,
 };
-pub use engine::event::WSIKeyboardInput;
 pub use engine::module::ui::color::Color;
 pub use engine::module::ui::reactive::{ReactiveState, UIReactor, UIScopeContext};
 pub use engine::utils::transition::{AnimatedValue, TransitionTarget};
-pub use engine::winit::event::ElementState;
-pub use engine::winit::keyboard::KeyCode;
 pub use engine::{EngineContext, remember_state};
 pub use entity_data::EntityId;
 pub use std::sync::Arc;
@@ -76,6 +73,7 @@ impl Default for FrametimeStats {
 
 pub mod ui_root_states {
     use super::{FrametimeStats, FrametimeTextStats, ModalFn};
+    use crate::game::controls::Controls;
     use base::overworld::item::ItemStack;
     use engine::module::ui::reactive::StateId;
     use lazy_static::lazy_static;
@@ -98,6 +96,9 @@ pub mod ui_root_states {
         pub static ref INVENTORY_VISIBLE: StateId<bool> = "inventory_visible".into();
         pub static ref INVENTORY_ITEMS: StateId<Vec<ItemStack>> = "inventory_items".into();
         pub static ref SELECTED_INVENTORY_ITEM_IDX: StateId<u32> = "selected_inventory_item_idx".into();
+        pub static ref CONTROLS: StateId<Controls> = "controls".into();
+        /// Label of the action whose binding is being captured.
+        pub static ref BINDING_CAPTURE: StateId<Option<&'static str>> = "binding_capture".into();
     }
 }
 

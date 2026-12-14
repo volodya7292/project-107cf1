@@ -3,7 +3,7 @@ use common::glm::{DVec3, I32Vec3};
 use crate::overworld::facing::Facing;
 use crate::physics::MOTION_EPSILON;
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct AABB {
     min: DVec3,
     max: DVec3,

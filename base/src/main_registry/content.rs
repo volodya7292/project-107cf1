@@ -191,13 +191,16 @@ fn log_end() -> TextureRecipe {
         .oriented(Orientation::Free)
 }
 
-/// Foliage has no cube: every block is three large leaf sprays that move in the wind.
+/// Foliage has no cube: every block is a few large leaf sprays that move in the wind. Turned
+/// in their plane, so the crown does not show the block grid; large and close to the middle, so
+/// neighbouring blocks still overlap.
 fn leaf_sprays() -> QuadScatter {
     QuadScatter {
-        count: 3,
-        size: (1.3, 1.6),
-        spread: 0.15,
-        tilt: 0.7,
+        count: 4,
+        size: (1.25, 1.55),
+        spread: 0.18,
+        tilt: 0.8,
+        roll: true,
         sway: true,
     }
 }
@@ -212,13 +215,18 @@ struct LeafLayer {
 }
 
 /// A bushy spray for the loose quads of foliage blocks: a dense, darker core closes the gaps,
-/// lighter leaves on top reach further out and keep the outline leafy.
+/// lighter leaves on top reach further out and keep the outline leafy. Patches of the outline
+/// have a shadow edge.
 fn leaf_spray(core: LeafLayer, outer: LeafLayer) -> TextureRecipe {
     let layer = |l: LeafLayer| {
         let leaves = t::leaves(l.count, l.length, l.slenderness, l.spread);
         texture(l.palette, leaves.clone()).visible_where(leaves)
     };
-    layer(core).overlay(layer(outer)).oriented(Orientation::Free)
+    layer(core)
+        .overlay(layer(outer))
+        .smooth_outline()
+        .shadow_edges(t::noise((4, 4), 2).above(-0.08))
+        .oriented(Orientation::Free)
 }
 
 /// Stone with nuggets of the given palette.
@@ -330,16 +338,16 @@ pub fn terrain_blocks() -> Vec<BlockDef> {
                 LeafLayer {
                     palette: ramp(0x244b36, -0.03),
                     count: 170,
-                    length: (6.0, 10.0),
-                    slenderness: 0.22,
+                    length: (5.0, 8.0),
+                    slenderness: 0.32,
                     spread: 0.66,
                 },
                 LeafLayer {
                     palette: ramp(0x2c5a40, -0.03),
                     count: 55,
-                    length: (6.0, 11.0),
-                    slenderness: 0.2,
-                    spread: 0.86,
+                    length: (5.0, 8.0),
+                    slenderness: 0.3,
+                    spread: 0.8,
                 },
             ))
             .with_scatter(leaf_sprays()),

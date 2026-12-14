@@ -57,7 +57,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 dirs = "7.0"
 clipboard = "0.5"
 basis-universal = "0.3"
-winit = "0.30"
+winit = { version = "0.30", features = ["serde"] }
 rusttype = "0.9"
 unicode-normalization = "0.1"
 bitvec = "1.1"

@@ -29,6 +29,8 @@ pub struct QuadScatter {
     pub spread: f32,
     /// Largest tilt away from upright, in radians.
     pub tilt: f32,
+    /// Whether each quad turns by a random angle within its plane (textures without an up direction).
+    pub roll: bool,
     /// Whether the quads move in the wind.
     pub sway: bool,
 }

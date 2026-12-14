@@ -1,8 +1,11 @@
+pub mod controls;
 mod ui;
 
 use crate::default_resource_mapping::DefaultResourceMapping;
 use crate::dev_config::DevConfig;
 use crate::frame_timings_log::FrameTimingsLog;
+use crate::game::controls::{Action, Binding, BindingCapture, CAPTURE_CANCEL_KEY, CaptureResult, Controls};
+use crate::rendering::block_outline::BlockOutline;
 use crate::rendering::material_pipelines;
 use crate::rendering::material_pipelines::MaterialPipelines;
 use crate::rendering::overworld_renderer::OverworldRenderer;
@@ -33,22 +36,20 @@ use common::rayon::prelude::*;
 use common::resource_file::{BufferedResourceReader, ResourceFile};
 use common::threading::SafeThreadPool;
 use common::{glm, image};
-use engine::event::{WSIEvent, WSIKeyboardInput};
-use engine::module::input::{Input, Keyboard};
+use engine::event::WSIEvent;
+use engine::module::input::Input;
 use engine::module::main_renderer::vertex_mesh::{RawVertexMesh, VertexMeshCreate};
 use engine::module::main_renderer::{MainRenderer, PostProcess, WrapperObject, camera};
 use engine::module::scene::Scene;
 use engine::module::text_renderer::TextRenderer;
 use engine::module::ui::UIRenderer;
-use engine::module::ui::reactive::UIReactor;
+use engine::module::ui::reactive::{StateId, UIReactor};
 use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
 use engine::utils::basis::{Mipmaps, encode_rgba_to_basis};
 use engine::utils::srgb::srgb_to_linear_rgba8;
 use engine::vkw::utils::GLSLBool;
-use engine::winit::event::MouseButton;
 use engine::winit::event_loop::ActiveEventLoop;
-use engine::winit::keyboard::KeyCode;
 use engine::winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
 use engine::{EngineContext, winit};
 use entity_data::EntityId;
@@ -63,7 +64,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use self::ui::common::{FRAMETIME_GRAPH_SAMPLES, FrametimeStats, FrametimeTextStats, ui_root_states};
+use self::ui::common::{
+    FRAMETIME_GRAPH_SAMPLES, FrametimeStats, FrametimeTextStats, HOTBAR_SLOTS, ui_root_states,
+};
 
 const PROGRAM_NAME: &str = "project-107cf1";
 const DEF_WINDOW_SIZE: (u32, u32) = (1280, 720);
@@ -112,6 +115,37 @@ struct GameSettings {
     head_bobbing_enabled: bool,
     render_distance: u32,
     ui_scale: f32,
+    controls: Controls,
+}
+
+/// Actions polled every frame, read once per frame from their bindings.
+struct HeldActions {
+    forward: bool,
+    back: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+    down: bool,
+    sprint: bool,
+    place_block: bool,
+    break_block: bool,
+}
+
+impl HeldActions {
+    fn new(controls: &Controls, input: &Input) -> Self {
+        let held = |action| controls.is_held(action, input);
+        Self {
+            forward: held(Action::MoveForward),
+            back: held(Action::MoveBack),
+            left: held(Action::MoveLeft),
+            right: held(Action::MoveRight),
+            jump: held(Action::Jump),
+            down: held(Action::Down),
+            sprint: held(Action::Sprint),
+            place_block: held(Action::PlaceBlock),
+            break_block: held(Action::BreakBlock),
+        }
+    }
 }
 
 pub struct MainApp {
@@ -131,6 +165,7 @@ pub struct MainApp {
     post_distortions_enabled: Arc<AtomicBool>,
 
     cursor_grab: bool,
+    binding_capture: Option<BindingCapture>,
     root_entity: EntityId,
     ui_reactor: Lrc<UIReactor>,
 
@@ -140,12 +175,10 @@ pub struct MainApp {
     last_debug_text_update: Instant,
     dev_config: DevConfig,
     frame_timings_log: Option<FrameTimingsLog>,
+    /// Edges of the block the player looks at; exists while an overworld is open.
+    block_outline: Option<BlockOutline>,
 }
 
-/// Sprints while walking and flying.
-const SPRINT_KEY: KeyCode = KeyCode::ShiftLeft;
-/// Moves down: crouches while walking, descends while flying.
-const DOWN_KEY: KeyCode = KeyCode::ControlLeft;
 const WALK_VELOCITY: f64 = 4.6;
 const SPRINT_MULTIPLIER: f64 = 1.5;
 const CROUCH_MULTIPLIER: f64 = 0.45;
@@ -380,11 +413,13 @@ impl MainApp {
                 head_bobbing_enabled: true,
                 render_distance: 256,
                 ui_scale: 1.0,
+                controls: Controls::load(),
             },
             selected_hotbar_slot: 0,
             post_distortions_uniforms,
             post_distortions_enabled,
             cursor_grab: false,
+            binding_capture: None,
             root_entity,
             ui_reactor: Lrc::wrap(ui_reactor),
             test_mesh: test_mesh.raw(),
@@ -392,6 +427,7 @@ impl MainApp {
             graph_max_ms: 25.0,
             last_debug_text_update: Instant::now() - Duration::from_secs(1),
             frame_timings_log: dev_config.log_frame_timings.then(FrameTimingsLog::new),
+            block_outline: None,
             dev_config,
         };
         ctx.register_module(game);
@@ -682,6 +718,12 @@ impl MainApp {
         }));
 
         self.game_state = Some(Arc::clone(&new_game_state));
+        self.block_outline = Some(BlockOutline::new(
+            Arc::clone(ctx.module::<MainRenderer>().device()),
+            self.material_pipelines.block_outline,
+            &mut ctx.scene(),
+            self.root_entity,
+        ));
         self.select_hotbar_slot(self.selected_hotbar_slot);
         self.tick_timer = Some(IntervalTimer::start(
             Duration::from_millis(20),
@@ -695,6 +737,23 @@ impl MainApp {
         ));
 
         self.show_main_menu(false);
+    }
+
+    /// The block the player looks at and the box around its collision shapes.
+    fn look_at_block_bounds(&self) -> Option<(BlockPos, AABB)> {
+        let state = self.game_state.as_ref()?.lock();
+        let (pos, _) = state.look_at_block?;
+        let registry = self.main_registry.registry();
+        let block_id = state.overworld.access().get_block(&pos)?.block_id();
+        let block = registry.get_block(block_id)?;
+        let bounds = registry
+            .get_block_model(block.model_id())?
+            .aabbs()
+            .iter()
+            .copied()
+            .reduce(|a, b| a.combine(&b))
+            .unwrap_or_else(AABB::block);
+        Some((pos, bounds))
     }
 
     pub fn exit_overworld(&mut self, ctx: &EngineContext) {
@@ -712,6 +771,10 @@ impl MainApp {
             let overworld_renderer = game_state.overworld_renderer.take().unwrap();
             overworld_renderer.lock().cleanup_everything(&mut ctx.scene());
             drop(overworld_renderer);
+
+            if let Some(outline) = self.block_outline.take() {
+                outline.remove(&mut ctx.scene());
+            }
 
             println!("Overworld engine stopped. Saving changes...");
 
@@ -774,91 +837,11 @@ impl MainApp {
             .collect()
     }
 
-    fn on_game_wsi_event(&mut self, main_window: &Window, event: &WSIEvent, ctx: &EngineContext) {
-        use engine::winit::event::ElementState;
-
+    fn on_game_wsi_event(&mut self, main_window: &Window, event: &WSIEvent) {
         match event {
-            WSIEvent::KeyboardInput { input } => {
-                let WSIKeyboardInput::Virtual(virtual_keycode, state, _) = input else {
-                    return;
-                };
-
-                if *state != ElementState::Pressed {
-                    return;
-                }
-
-                let Some(virtual_keycode) = virtual_keycode else {
-                    return;
-                };
-
-                match virtual_keycode {
-                    KeyCode::Space => {
-                        let mut curr_state = self.game_state.as_ref().unwrap().lock();
-                        curr_state.jump_buffer_timer = JUMP_BUFFER_TIME;
-                    }
-                    KeyCode::KeyL => {
-                        let mut curr_state = self.game_state.as_ref().unwrap().lock();
-                        curr_state.change_stream_pos = !curr_state.change_stream_pos;
-                    }
-                    KeyCode::KeyC => {
-                        let mut curr_state = self.game_state.as_ref().unwrap().lock();
-                        curr_state.player_collision_enabled = !curr_state.player_collision_enabled;
-                    }
-                    KeyCode::KeyP => {
-                        let player_state = self
-                            .game_state
-                            .as_ref()
-                            .unwrap()
-                            .lock()
-                            .overworld
-                            .interface()
-                            .persisted_state()
-                            .player_state();
-                        println!("{:?}", player_state.position());
-                    }
-                    KeyCode::KeyT => {
-                        self.grab_cursor(main_window, !self.cursor_grab, ctx);
-                    }
-                    KeyCode::KeyJ => {}
-                    KeyCode::Digit1 => {
-                        self.select_hotbar_slot(0);
-                    }
-                    KeyCode::Digit2 => {
-                        self.select_hotbar_slot(1);
-                    }
-                    KeyCode::Digit3 => {
-                        self.select_hotbar_slot(2);
-                    }
-                    _ => {}
-                }
-            }
-            WSIEvent::MouseInput { state, button } => {
-                let mut curr_state = self.game_state.as_ref().unwrap().lock();
-                match (*button, *state) {
-                    (MouseButton::Left, ElementState::Pressed) => {
-                        curr_state.pending_set_block = true;
-                        curr_state.do_set_block = true;
-                    }
-                    (MouseButton::Right, ElementState::Pressed) => {
-                        curr_state.pending_remove_block = true;
-                        curr_state.do_remove_block = true;
-                    }
-                    (MouseButton::Left, ElementState::Released) => {
-                        curr_state.do_set_block = false;
-                        curr_state.block_set_cooldown = 0.0;
-                    }
-                    (MouseButton::Right, ElementState::Released) => {
-                        curr_state.do_remove_block = false;
-                        curr_state.block_set_cooldown = 0.0;
-                    }
-                    _ => {}
-                }
-            }
             WSIEvent::MouseWheel { delta } => {
                 if delta.abs() > 1e-6 {
-                    let step: i32 = if *delta > 0.0 { -1 } else { 1 };
-                    let next_slot = (self.selected_hotbar_slot as i32 + step).rem_euclid(3) as u32;
-                    self.select_hotbar_slot(next_slot);
+                    self.step_hotbar_slot(if *delta > 0.0 { -1 } else { 1 });
                 }
             }
             // Raw mouse motion also arrives while another app is in front (macOS)
@@ -867,6 +850,171 @@ impl MainApp {
             }
             _ => {}
         }
+    }
+
+    fn step_hotbar_slot(&mut self, delta: i32) {
+        let count = HOTBAR_SLOTS.len() as i32;
+        let next_slot = (self.selected_hotbar_slot as i32 + delta).rem_euclid(count) as u32;
+        self.select_hotbar_slot(next_slot);
+    }
+
+    /// Whether the HUD takes input: in game, menu closed and the player alive.
+    /// Unlike player control, this also holds while the inventory is open.
+    fn is_hud_active(&self) -> bool {
+        let ui_reactor = self.ui_reactor.borrow();
+        let flag = |id: &StateId<bool>| ui_reactor.root_state(id).is_some_and(|s| *s.value());
+        let health = ui_reactor
+            .root_state(&ui_root_states::PLAYER_HEALTH)
+            .map_or(0.0, |s| *s.value());
+        flag(&ui_root_states::IN_GAME_PROCESS) && !flag(&ui_root_states::MENU_VISIBLE) && health > 0.0
+    }
+
+    fn toggle_root_state(&self, id: &StateId<bool>) {
+        if let Some(state) = self.ui_reactor.borrow().root_state(id) {
+            state.update_with(|v| !*v);
+        }
+    }
+
+    /// Closes the inventory, otherwise toggles the menu while in game.
+    fn on_escape(&self) {
+        if !self.is_in_game() {
+            return;
+        }
+        let closed_inventory = {
+            let ui_reactor = self.ui_reactor.borrow();
+            match ui_reactor.root_state(&ui_root_states::INVENTORY_VISIBLE) {
+                Some(inv_state) if *inv_state.value() => {
+                    inv_state.update(false);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !closed_inventory {
+            self.show_main_menu(!self.is_menu_visible().unwrap_or(false));
+        }
+    }
+
+    /// Handles a press or release of a bound input. Held actions are polled in `on_update_game_input`.
+    fn on_action(&mut self, action: Action, pressed: bool, main_window: &Window, ctx: &EngineContext) {
+        let controls_player = self.cursor_grab && self.game_state.is_some();
+
+        match action {
+            Action::Fullscreen if pressed => {
+                Self::set_fullscreen(main_window, main_window.fullscreen().is_none());
+            }
+            Action::DebugInfo if pressed => {
+                self.toggle_root_state(&ui_root_states::DEBUG_INFO_VISIBLE);
+            }
+            Action::Inventory if pressed && self.is_hud_active() => {
+                self.toggle_root_state(&ui_root_states::INVENTORY_VISIBLE);
+            }
+            Action::HotbarPrev if pressed && self.is_hud_active() => self.step_hotbar_slot(-1),
+            Action::HotbarNext if pressed && self.is_hud_active() => self.step_hotbar_slot(1),
+            _ if !controls_player => {}
+            Action::HotbarSlot1 if pressed => self.select_hotbar_slot(0),
+            Action::HotbarSlot2 if pressed => self.select_hotbar_slot(1),
+            Action::HotbarSlot3 if pressed => self.select_hotbar_slot(2),
+            Action::ToggleCursorGrab if pressed => {
+                self.grab_cursor(main_window, !self.cursor_grab, ctx);
+            }
+            Action::Jump
+            | Action::ToggleFlying
+            | Action::ToggleStreamPos
+            | Action::PrintPosition
+            | Action::PlaceBlock
+            | Action::BreakBlock => {
+                let mut curr_state = self.game_state.as_ref().unwrap().lock();
+                match (action, pressed) {
+                    (Action::Jump, true) => curr_state.jump_buffer_timer = JUMP_BUFFER_TIME,
+                    (Action::ToggleFlying, true) => {
+                        curr_state.player_collision_enabled = !curr_state.player_collision_enabled;
+                    }
+                    (Action::ToggleStreamPos, true) => {
+                        curr_state.change_stream_pos = !curr_state.change_stream_pos;
+                    }
+                    (Action::PrintPosition, true) => {
+                        let player_state = curr_state.overworld.interface().persisted_state().player_state();
+                        println!("{:?}", player_state.position());
+                    }
+                    (Action::PlaceBlock, true) => {
+                        curr_state.pending_set_block = true;
+                        curr_state.do_set_block = true;
+                    }
+                    (Action::BreakBlock, true) => {
+                        curr_state.pending_remove_block = true;
+                        curr_state.do_remove_block = true;
+                    }
+                    (Action::PlaceBlock, false) => {
+                        curr_state.do_set_block = false;
+                        curr_state.block_set_cooldown = 0.0;
+                    }
+                    (Action::BreakBlock, false) => {
+                        curr_state.do_remove_block = false;
+                        curr_state.block_set_cooldown = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn controls(&self) -> &Controls {
+        &self.settings.controls
+    }
+
+    fn set_controls(&mut self, controls: Controls) {
+        controls.save();
+        self.settings.controls = controls.clone();
+        if let Some(state) = self.ui_reactor.borrow().root_state(&ui_root_states::CONTROLS) {
+            state.update(controls);
+        }
+    }
+
+    pub fn reset_controls(&mut self) {
+        self.set_controls(Controls::default());
+    }
+
+    /// Captures the next pressed input as the binding of the slot.
+    pub fn start_binding_capture(&mut self, action: Action, slot: usize) {
+        self.binding_capture = Some(BindingCapture::new(action, slot));
+        self.update_binding_capture_state();
+    }
+
+    fn update_binding_capture_state(&self) {
+        let label = self.binding_capture.map(|c| c.action.label());
+        if let Some(state) = self
+            .ui_reactor
+            .borrow()
+            .root_state(&ui_root_states::BINDING_CAPTURE)
+        {
+            state.update(label);
+        }
+    }
+
+    /// Applies the capture once it has a result.
+    fn update_binding_capture(&mut self) {
+        let Some(capture) = self.binding_capture else {
+            return;
+        };
+        let Some(result) = capture.result() else {
+            return;
+        };
+
+        let new_binding = match result {
+            CaptureResult::Cancel => None,
+            CaptureResult::Unbind => Some(None),
+            CaptureResult::Bind(binding) => Some(Some(binding)),
+        };
+        if let Some(new_binding) = new_binding {
+            let mut controls = self.settings.controls.clone();
+            controls.bind(capture.action, capture.slot, new_binding);
+            self.set_controls(controls);
+        }
+
+        self.binding_capture = None;
+        self.update_binding_capture_state();
     }
 
     fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -935,7 +1083,7 @@ impl MainApp {
     }
 
     fn calc_player_velocity(
-        kb: &Keyboard,
+        held: &HeldActions,
         collision_enabled: bool,
         is_sprinting: bool,
         is_crouching: bool,
@@ -946,23 +1094,23 @@ impl MainApp {
         let mut vel_left_right = 0;
         let mut vel_up_down = 0;
 
-        if kb.is_key_pressed(KeyCode::KeyW) {
+        if held.forward {
             vel_front_back += 1;
         }
-        if kb.is_key_pressed(KeyCode::KeyS) {
+        if held.back {
             vel_front_back -= 1;
         }
-        if kb.is_key_pressed(KeyCode::KeyA) {
+        if held.left {
             vel_left_right -= 1;
         }
-        if kb.is_key_pressed(KeyCode::KeyD) {
+        if held.right {
             vel_left_right += 1;
         }
         if !collision_enabled {
-            if kb.is_key_pressed(KeyCode::Space) {
+            if held.jump {
                 vel_up_down += 1;
             }
-            if kb.is_key_pressed(DOWN_KEY) {
+            if held.down {
                 vel_up_down -= 1;
             }
         }
@@ -1007,7 +1155,7 @@ impl MainApp {
         let dt = delta_time.min(0.05);
 
         let input = ctx.module::<Input>();
-        let kb = input.keyboard();
+        let held = HeldActions::new(&self.settings.controls, &input);
 
         let mut curr_state = main_state.lock();
         let player_state = curr_state.overworld.interface().persisted_state().player_state();
@@ -1064,11 +1212,11 @@ impl MainApp {
         curr_state.in_water = in_water;
 
         // Crouch & sprint states
-        let is_crouching = curr_state.player_collision_enabled && kb.is_key_pressed(DOWN_KEY);
+        let is_crouching = curr_state.player_collision_enabled && held.down;
         let is_sprinting = if curr_state.player_collision_enabled {
-            kb.is_key_pressed(SPRINT_KEY) && kb.is_key_pressed(KeyCode::KeyW) && !is_crouching && !in_water
+            held.sprint && held.forward && !is_crouching && !in_water
         } else {
-            kb.is_key_pressed(SPRINT_KEY)
+            held.sprint
         };
         curr_state.is_crouching = is_crouching;
         curr_state.is_sprinting = is_sprinting;
@@ -1079,17 +1227,13 @@ impl MainApp {
         } else {
             curr_state.coyote_timer = (curr_state.coyote_timer - dt).max(0.0);
         }
-        if kb.is_key_pressed(KeyCode::Space)
-            && curr_state.is_grounded
-            && curr_state.player_collision_enabled
-            && !in_water
-        {
+        if held.jump && curr_state.is_grounded && curr_state.player_collision_enabled && !in_water {
             curr_state.jump_buffer_timer = JUMP_BUFFER_TIME;
         }
 
         // Framerate-independent exponential damping for horizontal/fly velocity
         let target_vel = Self::calc_player_velocity(
-            kb,
+            &held,
             curr_state.player_collision_enabled,
             is_sprinting,
             is_crouching,
@@ -1137,7 +1281,7 @@ impl MainApp {
                     curr_state.coyote_timer = 0.0;
                     curr_state.jump_buffer_timer = 0.0;
 
-                    if kb.is_key_pressed(KeyCode::Space) {
+                    if held.jump {
                         let swim_factor = (1.0 - (-8.0 * dt).exp()) as f32;
                         new_player_velocity.y += (WATER_SWIM_UP_VEL - new_player_velocity.y) * swim_factor;
                     } else {
@@ -1358,8 +1502,8 @@ impl MainApp {
             camera.set_fovy(curr_state.current_fov_y);
         }
 
-        curr_state.do_set_block = self.cursor_grab && input.mouse().is_button_pressed(MouseButton::Left);
-        curr_state.do_remove_block = self.cursor_grab && input.mouse().is_button_pressed(MouseButton::Right);
+        curr_state.do_set_block = self.cursor_grab && held.place_block;
+        curr_state.do_remove_block = self.cursor_grab && held.break_block;
 
         curr_state.overworld.interface().update_persisted_state(&|state| {
             state.update_player_state(|p_state| {
@@ -1405,6 +1549,8 @@ impl EngineModule for MainApp {
     }
 
     fn on_update(&mut self, delta_time: f64, ctx: &EngineContext) {
+        self.update_binding_capture();
+
         {
             let ui_reactor = self.ui_reactor.clone();
             ctx.dispatch_callback(move |ctx, _| {
@@ -1413,7 +1559,10 @@ impl EngineModule for MainApp {
         }
 
         // Wait for the UI root states, otherwise the menu state set by loading is lost.
-        let ui_ready = self.ui_reactor().root_state(&ui_root_states::MENU_VISIBLE).is_some();
+        let ui_ready = self
+            .ui_reactor()
+            .root_state(&ui_root_states::MENU_VISIBLE)
+            .is_some();
         if ui_ready && let Some(world_name) = self.dev_config.autoload_world.take() {
             ctx.dispatch_callback(move |ctx, _| ui::actions::load_overworld(ctx, &world_name));
         }
@@ -1573,67 +1722,46 @@ impl EngineModule for MainApp {
         if let Some(mut or) = overworld_renderer.try_lock() {
             or.update_scene(&mut ctx.module_mut::<Scene>());
         }
+
+        let outline_target = self.look_at_block_bounds();
+        if let Some(outline) = &mut self.block_outline {
+            outline.update(&mut ctx.module_mut::<Scene>(), outline_target);
+        }
     }
 
     fn on_wsi_event(&mut self, main_window: &Window, event: &WSIEvent, ctx: &EngineContext) {
-        use engine::winit::event::ElementState;
+        let input = Binding::from_event(event);
 
-        if self.is_cursor_grabbed() && self.game_state.is_some() {
-            self.on_game_wsi_event(main_window, event, ctx);
+        if let Some(capture) = &mut self.binding_capture {
+            // Applied in `on_update`, after the UI has seen this event with the capture overlay on top
+            if let Some((binding, pressed)) = input {
+                capture.on_input(binding, pressed);
+            }
+        } else if let Some((binding, pressed)) = input {
+            if binding == Binding::Key(CAPTURE_CANCEL_KEY) {
+                if pressed {
+                    self.on_escape();
+                }
+            } else {
+                let actions: Vec<Action> = self.settings.controls.actions_for(binding).collect();
+                for action in actions {
+                    self.on_action(action, pressed, main_window, ctx);
+                }
+            }
         }
 
-        match event {
-            WSIEvent::KeyboardInput { input } => {
-                let WSIKeyboardInput::Virtual(virtual_keycode, state, _) = input else {
-                    return;
-                };
-                if *state != ElementState::Pressed {
-                    return;
-                }
+        if self.is_cursor_grabbed() && self.game_state.is_some() {
+            self.on_game_wsi_event(main_window, event);
+        }
 
-                let Some(virtual_keycode) = *virtual_keycode else {
-                    return;
-                };
-
-                match virtual_keycode {
-                    KeyCode::Escape => {
-                        if self.is_in_game() {
-                            let closed_inventory = {
-                                let ui_reactor = self.ui_reactor.borrow();
-                                if let Some(inv_state) =
-                                    ui_reactor.root_state(&ui_root_states::INVENTORY_VISIBLE)
-                                {
-                                    if *inv_state.value() {
-                                        inv_state.update(false);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            };
-                            if !closed_inventory {
-                                self.show_main_menu(!self.is_menu_visible().unwrap_or(false));
-                            }
-                        }
-                    }
-                    KeyCode::F11 => {
-                        Self::set_fullscreen(main_window, main_window.fullscreen().is_none());
-                    }
-                    _ => {}
+        if let WSIEvent::Resized(_) = event {
+            // The engine sends a resize after every fullscreen transition
+            let fullscreen = main_window.fullscreen().is_some();
+            if let Some(state) = self.ui_reactor.borrow().root_state(&ui_root_states::FULLSCREEN) {
+                if *state.value() != fullscreen {
+                    state.update(fullscreen);
                 }
             }
-            WSIEvent::Resized(_) => {
-                // The engine sends a resize after every fullscreen transition
-                let fullscreen = main_window.fullscreen().is_some();
-                if let Some(state) = self.ui_reactor.borrow().root_state(&ui_root_states::FULLSCREEN) {
-                    if *state.value() != fullscreen {
-                        state.update(fullscreen);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }

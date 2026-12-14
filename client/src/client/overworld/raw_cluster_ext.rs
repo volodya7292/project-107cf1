@@ -434,8 +434,16 @@ fn gen_scattered_quads(
         let turn = first_turn + i as f32 * step + jitter(step * 0.35);
         let tilt = jitter(layout.tilt);
         let half = rng.range(layout.size.0, layout.size.1) * 0.5;
-        let right = Vec3::new(turn.cos(), 0.0, turn.sin());
-        let up = Vec3::new(-turn.sin() * tilt.sin(), tilt.cos(), turn.cos() * tilt.sin());
+        let mut right = Vec3::new(turn.cos(), 0.0, turn.sin());
+        let mut up = Vec3::new(-turn.sin() * tilt.sin(), tilt.cos(), turn.cos() * tilt.sin());
+        if layout.roll {
+            // Turning within the plane keeps the quad's extent, so the overhang stays the same
+            let roll = rng.range(0.0, TAU);
+            (right, up) = (
+                right * roll.cos() + up * roll.sin(),
+                up * roll.cos() - right * roll.sin(),
+            );
+        }
 
         // Each quad shows the texture mirrored differently
         let flips = rng.next();
@@ -520,19 +528,18 @@ fn gen_block_vertices(
         return;
     }
 
-    // Quads inside a block cannot be seen when the same block surrounds it on all sides
-    // (the inside of a tree crown)
+    // Scattered quads leave gaps, so a crown's inside shows through its outside: every block
+    // gets its quads, else the crown looks hollow
+    if let Some(scatter) = model.scatter() {
+        gen_scattered_quads(accessor, pos, scatter, vertices);
+    }
+
+    // Inner quads inside a block cannot be seen when the same block surrounds it on all sides
     let enclosed_by_same = Facing::DIRECTIONS.iter().all(|dir| {
         accessor
             .get_block(&pos.offset(dir))
             .is_some_and(|neighbour| neighbour.block_id() == state.block_id())
     });
-
-    if let Some(scatter) = model.scatter()
-        && !enclosed_by_same
-    {
-        gen_scattered_quads(accessor, pos, scatter, vertices);
-    }
 
     // Generate inner faces
     if !block.is_model_invisible() && !model.get_inner_quads().is_empty() && !enclosed_by_same {

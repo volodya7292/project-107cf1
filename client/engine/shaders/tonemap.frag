@@ -10,14 +10,24 @@ layout(location = 0) in vec2 texCoord;
 
 layout(location = 0) out vec3 outColor;
 
-// Narkowicz 2015 ACES Filmic tone mapping curve
-vec3 tonemap_aces(vec3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+// Neutral tone mapping: colors below the shoulder stay as they are, so the textures keep their
+// palettes. Above it the brightest channel is compressed smoothly towards 1, keeping the ratio of
+// the channels (hue and saturation); very bright colors fade towards white, like a bright sun.
+// The shoulder of Khronos PBR Neutral, without its toe, which saturates dark colors.
+vec3 tonemap_neutral(vec3 color) {
+    const float shoulderStart = 0.76;
+    const float desaturation = 0.15;
+
+    float peak = max(color.r, max(color.g, color.b));
+    if (peak < shoulderStart) {
+        return color;
+    }
+    const float d = 1.0 - shoulderStart;
+    float newPeak = 1.0 - d * d / (peak + d - shoulderStart);
+    color *= newPeak / peak;
+
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return mix(color, vec3(newPeak), g);
 }
 
 vec3 normalize_balance(vec3 v) {
@@ -44,11 +54,11 @@ void main() {
     float contrib = max(bloomLum - threshold, soft) / max(bloomLum, 1e-4);
     vec3 bloomFiltered = bloomNorm * contrib;
 
-    // Blend HDR bloom before ACES filmic tonemapping
+    // Blend HDR bloom before tone mapping
     const float bloomStrength = 0.22;
-    const float exposure = 1.05;
+    const float exposure = 1.2;
     vec3 hdrColor = mainColor + bloomFiltered * bloomStrength;
-    vec3 main_tonemapped = tonemap_aces(hdrColor * exposure);
+    vec3 main_tonemapped = tonemap_neutral(hdrColor * exposure);
 
     // Keep UI overlay crisp and color-accurate on top of the tonemapped scene
     vec3 overlay_normalized = normalize_balance(overlayColor.rgb);

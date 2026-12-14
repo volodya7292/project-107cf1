@@ -150,6 +150,9 @@ pub enum RenderLayer {
     Main,
     /// Renders objects after the `MAIN` stage.
     Overlay,
+    /// Renders 3D objects seen through the main camera over the finished scene image, before
+    /// `Overlay`. They have no depth test, no lighting and no translucency sorting.
+    WorldOverlay,
 }
 
 pub struct MeshRenderConfigC {

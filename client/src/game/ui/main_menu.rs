@@ -1,9 +1,12 @@
 mod world_list;
 
 use super::common::*;
+use crate::game::controls::{Action, BINDING_SLOTS};
 use crate::game::ui::{
     actions::{close_overworld, load_overworld, update_overworlds_list},
-    elements::{action_button, setting_stepper_row, setting_toggle_row},
+    elements::{
+        action_button, setting_binding_row, setting_section_header, setting_stepper_row, setting_toggle_row,
+    },
     main_menu::world_list::world_selection_list,
 };
 
@@ -238,10 +241,14 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
         setting_stepper_row(local_id, ctx, label, value_text, on_dec, on_inc);
     }
 
-    container(
+    scrollable_container(
         local_id,
         ctx,
-        container_props().layout(UILayoutC::column().with_grow()),
+        // Right padding keeps the rows clear of the scroll bar
+        container_props().layout(UILayoutC::column().with_grow().with_padding(Padding {
+            right: 14.0,
+            ..Padding::ZERO
+        })),
         |ctx, ()| {
             let (init_fov, init_sens, init_bobbing, init_render_dist, init_ui_scale) = {
                 let app = ctx.ctx().app();
@@ -388,58 +395,144 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 },
             );
 
-            expander(make_static_id!(), ctx, 1.0);
+            height_spacer(make_static_id!(), ctx, 30.0);
+            controls_settings(make_static_id!(), ctx);
+        },
+    );
+}
+
+fn controls_settings(local_id: &str, ctx: &mut UIScopeContext) {
+    container(
+        local_id,
+        ctx,
+        container_props().layout(UILayoutC::column().with_width_grow()),
+        |ctx, ()| {
+            let controls = ctx.subscribe(&ctx.root_state(&ui_root_states::CONTROLS));
 
             container(
                 make_static_id!(),
                 ctx,
-                container_props()
-                    .layout(
-                        UILayoutC::column()
-                            .with_width_grow()
-                            .with_padding(Padding::hv(16.0, 12.0)),
-                    )
-                    .callbacks(ui_callbacks().interaction(false))
-                    .background(Some(background::solid_color(Color::BLACK.with_alpha(0.28))))
-                    .corner_radius(10.0),
+                container_props().layout(UILayoutC::row().with_width_grow()),
                 |ctx, ()| {
                     ui_text(
                         make_static_id!(),
                         ctx,
                         ui_text_props("Controls")
-                            .style(TextStyle::new().with_color(TAB_TITLE_COLOR).with_font_size(18.0))
+                            .layout(UILayoutC::new().with_align(CrossAlign::Center))
+                            .style(TextStyle::new().with_color(TAB_TITLE_COLOR).with_font_size(28.0))
                             .wrap(false),
                     );
-                    height_spacer(make_static_id!(), ctx, 6.0);
-                    ui_text(
+                    expander(make_static_id!(), ctx, 1.0);
+                    fancy_button(
                         make_static_id!(),
                         ctx,
-                        ui_text_props("WASD: Move  |  Space: Jump / Up  |  Ctrl: Crouch / Down  |  Shift: Sprint  |  LMB / RMB: Place / Break")
-                            .layout(UILayoutC::new().with_width_grow())
-                            .style(
-                                TextStyle::new()
-                                    .with_color(Color::grayscale(0.76))
-                                    .with_font_size(15.0),
-                            )
-                            .wrap(true),
-                    );
-                    height_spacer(make_static_id!(), ctx, 4.0);
-                    ui_text(
-                        make_static_id!(),
-                        ctx,
-                        ui_text_props(
-                            "1-3 / Q / E: Hotbar  |  Tab / I: Inventory  |  F3: Debug  |  F11: Fullscreen",
-                        )
-                        .layout(UILayoutC::new().with_width_grow())
-                        .style(
+                        UILayoutC::new()
+                            .with_padding(Padding::hv(14.0, 6.0))
+                            .with_align(CrossAlign::Center),
+                        StyledString::new(
+                            "RESET",
                             TextStyle::new()
-                                .with_color(Color::grayscale(0.76))
-                                .with_font_size(15.0),
-                        )
-                        .wrap(true),
+                                .with_color(BUTTON_TEXT_COLOR)
+                                .with_font_size(20.0),
+                        ),
+                        Arc::new(|_: &EntityId, ctx: &EngineContext, _| ctx.app().reset_controls()),
                     );
                 },
             );
+            ui_text(
+                make_static_id!(),
+                ctx,
+                ui_text_props("Click a binding, then press a key or mouse button.")
+                    .layout(UILayoutC::new().with_width_grow())
+                    .style(
+                        TextStyle::new()
+                            .with_color(Color::grayscale(0.7))
+                            .with_font_size(16.0),
+                    )
+                    .wrap(true),
+            );
+
+            for (section, actions) in Action::SECTIONS {
+                height_spacer(&make_static_id!(section), ctx, 14.0);
+                setting_section_header(&make_static_id!(section), ctx, section);
+
+                for &action in actions {
+                    height_spacer(&make_static_id!(action.label()), ctx, 6.0);
+                    let bindings = controls
+                        .bindings(action)
+                        .iter()
+                        .map(|b| b.map(|b| b.name().into_owned()))
+                        .collect();
+                    let on_click = (0..BINDING_SLOTS)
+                        .map(|slot| -> ClickedCallback {
+                            Arc::new(move |_: &EntityId, ctx: &EngineContext, _| {
+                                ctx.app().start_binding_capture(action, slot);
+                            })
+                        })
+                        .collect();
+                    setting_binding_row(
+                        &make_static_id!(action.label()),
+                        ctx,
+                        action.label(),
+                        bindings,
+                        on_click,
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// Covers the screen while a binding is captured, so the captured click hits nothing behind it.
+fn binding_capture_overlay(local_id: &str, ctx: &mut UIScopeContext, action_label: &'static str) {
+    container(
+        local_id,
+        ctx,
+        container_props_init(action_label)
+            .layout(
+                UILayoutC::column()
+                    .with_position(Position::Relative(Vec2::zeros()))
+                    .with_grow(),
+            )
+            .background(Some(background::solid_color(Color::BLACK.with_alpha(0.6)))),
+        |ctx, action_label| {
+            expander(make_static_id!(), ctx, 1.0);
+            container(
+                make_static_id!(),
+                ctx,
+                container_props_init(action_label)
+                    .layout(
+                        UILayoutC::column()
+                            .with_width(Sizing::FitContent)
+                            .with_height(Sizing::FitContent)
+                            .with_padding(Padding::equal(24.0))
+                            .with_align(CrossAlign::Center),
+                    )
+                    .background(Some(background::solid_color(Color::BLACK)))
+                    .corner_radius(10.0),
+                |ctx, action_label| {
+                    ui_text(
+                        make_static_id!(),
+                        ctx,
+                        ui_text_props(format!("Press a key or mouse button for \"{action_label}\""))
+                            .style(TextStyle::new().with_color(TEXT_COLOR).with_font_size(24.0))
+                            .wrap(false),
+                    );
+                    height_spacer(make_static_id!(), ctx, 10.0);
+                    ui_text(
+                        make_static_id!(),
+                        ctx,
+                        ui_text_props("Esc: cancel  |  Backspace: unbind")
+                            .style(
+                                TextStyle::new()
+                                    .with_color(Color::grayscale(0.7))
+                                    .with_font_size(18.0),
+                            )
+                            .wrap(false),
+                    );
+                },
+            );
+            expander(make_static_id!(), ctx, 1.0);
         },
     );
 }
@@ -587,5 +680,10 @@ pub fn main_menu_overlay(ctx: &mut UIScopeContext) {
                 expander(make_static_id!(), ctx, 1.0);
             },
         );
+    }
+
+    let binding_capture = ctx.subscribe(&ctx.root_state(&ui_root_states::BINDING_CAPTURE));
+    if let Some(action_label) = *binding_capture {
+        binding_capture_overlay(make_static_id!(), ctx, action_label);
     }
 }

@@ -6,6 +6,7 @@
 //!
 //! Every block texture has its own graph, which is what makes materials distinct.
 
+mod finish;
 pub mod graph;
 
 use graph::{Evaluator, Tex};
@@ -158,6 +159,10 @@ pub struct TextureRecipe {
     hidden: Vec<Tex>,
     overlays: Vec<TextureRecipe>,
     orientation: Orientation,
+    /// Where the outline gets a shadow edge.
+    shadow_edges: Option<Tex>,
+    /// Whether the outline is smoothed; see [`TextureRecipe::smooth_outline`].
+    smooth_outline: bool,
 }
 
 impl TextureRecipe {
@@ -173,6 +178,8 @@ impl TextureRecipe {
             hidden: Vec::new(),
             overlays: Vec::new(),
             orientation: Orientation::Fixed,
+            shadow_edges: None,
+            smooth_outline: false,
         }
     }
 
@@ -213,10 +220,39 @@ impl TextureRecipe {
         self
     }
 
+    /// Darkens the outline of the shape where `mask` covers, in a bluer tone (sprites with
+    /// holes). Not everywhere, or the outline looks drawn.
+    pub fn shadow_edges(mut self, mask: impl Into<Tex>) -> Self {
+        self.shadow_edges = Some(mask.into());
+        self
+    }
+
+    /// Rounds the outline of the shape: no 1 pixel wide tips or lines, no square bumps. For
+    /// organic sprites (leaves), not for ones made of thin lines (grass blades, stems).
+    pub fn smooth_outline(mut self) -> Self {
+        self.smooth_outline = true;
+        self
+    }
+
     /// Renders at the recipe's resolution. `seed` varies the details, not the look.
+    /// The result has no lone pixels; see [`finish`].
     pub fn render(&self, seed: u64) -> TextureImage {
-        let n = self.resolution as usize;
         let mut evaluator = Evaluator::new(self.resolution, seed);
+        let mut image = self.render_layers(&mut evaluator, seed);
+        if self.smooth_outline {
+            finish::smooth_outline(&mut image);
+        }
+        finish::remove_lone_shape_pixels(&mut image);
+        if let Some(mask) = &self.shadow_edges {
+            let covered: Vec<bool> = evaluator.eval(mask).coverage.iter().map(|c| *c > 0.5).collect();
+            finish::shadow_edges(&mut image, &covered);
+        }
+        image
+    }
+
+    /// This recipe with its overlays, without clean-up.
+    fn render_layers(&self, evaluator: &mut Evaluator, seed: u64) -> TextureImage {
+        let n = self.resolution as usize;
         let tone = evaluator.eval(&self.tone);
 
         let mut opaque = vec![true; n * n];
@@ -243,8 +279,12 @@ impl TextureRecipe {
             size: self.resolution,
             rgba,
         };
+        // Per layer: overlays have their own crumbs and specks (single ore pixels)
+        finish::remove_lone_shape_pixels(&mut image);
+        finish::remove_lone_color_pixels(&mut image);
         for (i, overlay) in self.overlays.iter().enumerate() {
-            image.composite(&overlay.render(graph::mix(seed, 0x0f00 + i as u64)));
+            let seed = graph::mix(seed, 0x0f00 + i as u64);
+            image.composite(&overlay.render_layers(&mut Evaluator::new(self.resolution, seed), seed));
         }
         image
     }

@@ -1,3 +1,4 @@
+pub mod block_outline;
 pub mod constants;
 pub mod item_visuals;
 pub mod material_pipelines;

@@ -31,6 +31,7 @@ pub struct GBufferStage {
     color_pipe: PipelineKindId,
     color_with_blending_pipe: PipelineKindId,
     overlay_pipe: PipelineKindId,
+    world_overlay_pipe: PipelineKindId,
     render_pass: Arc<RenderPass>,
     overlay_render_pass: Arc<RenderPass>,
     frame_infos_indices: Vec<usize>,
@@ -212,6 +213,7 @@ impl GBufferStage {
             color_pipe: u32::MAX,
             color_with_blending_pipe: u32::MAX,
             overlay_pipe: u32::MAX,
+            world_overlay_pipe: u32::MAX,
             render_pass,
             overlay_render_pass,
             frame_infos_indices: vec![],
@@ -346,10 +348,37 @@ impl GBufferStage {
     }
 
     fn record_overlay_cmd_list(&self, cl: &mut CmdList, framebuffer: &Framebuffer, ctx: &StageContext) {
-        let mat_pipelines = ctx.material_pipelines;
-
         cl.begin_secondary_graphics(true, &self.overlay_render_pass, 0, Some(framebuffer))
             .unwrap();
+
+        // The world under the UI
+        self.record_overlay_layer(
+            cl,
+            RenderLayer::WorldOverlay,
+            self.world_overlay_pipe,
+            self.frame_infos_indices[2],
+            ctx,
+        );
+        self.record_overlay_layer(
+            cl,
+            RenderLayer::Overlay,
+            self.overlay_pipe,
+            self.frame_infos_indices[1],
+            ctx,
+        );
+
+        cl.end().unwrap();
+    }
+
+    fn record_overlay_layer(
+        &self,
+        cl: &mut CmdList,
+        layer: RenderLayer,
+        pipeline_kind: PipelineKindId,
+        frame_info_index: usize,
+        ctx: &StageContext,
+    ) {
+        let mat_pipelines = ctx.material_pipelines;
 
         for renderable_id in ctx.ordered_entities {
             let (Some(h_cache), Some(render_config)) = (
@@ -358,7 +387,7 @@ impl GBufferStage {
             ) else {
                 continue;
             };
-            if render_config.render_layer != RenderLayer::Overlay || !h_cache.active {
+            if render_config.render_layer != layer || !h_cache.active {
                 continue;
             }
 
@@ -371,7 +400,7 @@ impl GBufferStage {
             let Some(renderable) = ctx.renderables.get(renderable_id) else {
                 continue;
             };
-            let pipeline = mat_pipeline.get_pipeline(self.overlay_pipe).unwrap();
+            let pipeline = mat_pipeline.get_pipeline(pipeline_kind).unwrap();
             let signature = pipeline.signature();
             cl.bind_pipeline(pipeline);
 
@@ -386,15 +415,13 @@ impl GBufferStage {
                 0,
                 &descriptors,
                 &[
-                    self.frame_infos_indices[1] as u32 * ctx.per_frame_ub.element_size() as u32,
+                    frame_info_index as u32 * ctx.per_frame_ub.element_size() as u32,
                     renderable.uniform_buf_index as u32 * BASIC_UNIFORM_BLOCK_MAX_SIZE as u32,
                 ],
             );
 
             cl.bind_and_draw_vertex_mesh(vertex_mesh);
         }
-
-        cl.end().unwrap();
     }
 }
 
@@ -404,11 +431,11 @@ impl RenderStage for GBufferStage {
     }
 
     fn num_pipeline_kinds(&self) -> u32 {
-        3
+        4
     }
 
     fn num_per_frame_infos(&self) -> u32 {
-        2
+        3
     }
 
     fn execution_dependencies(&self) -> Vec<RenderStageId> {
@@ -419,6 +446,7 @@ impl RenderStage for GBufferStage {
         self.color_pipe = pipeline_kinds[0];
         self.color_with_blending_pipe = pipeline_kinds[1];
         self.overlay_pipe = pipeline_kinds[2];
+        self.world_overlay_pipe = pipeline_kinds[3];
     }
 
     fn register_pipeline_kind(&self, params: MaterialPipelineParams, pipeline_set: &mut MaterialPipelineSet) {
@@ -462,6 +490,20 @@ impl RenderStage for GBufferStage {
                 spec_consts: &[],
             },
         );
+        pipeline_set.prepare_pipeline(
+            self.world_overlay_pipe,
+            &PipelineConfig {
+                render_pass: &self.overlay_render_pass,
+                signature: &params.signatures[&shader_variant::GBUFFER_OVERLAY],
+                subpass_index: 0,
+                cull: params.cull,
+                blend_attachments: &[Self::OVERLAY_ALBEDO_ATTACHMENT_ID],
+                // Over the whole scene; the UI drawn after it is not hidden either
+                depth_test: false,
+                depth_write: false,
+                spec_consts: &[],
+            },
+        );
     }
 
     fn update_frame_infos(
@@ -471,6 +513,10 @@ impl RenderStage for GBufferStage {
         ctx: &FrameContext,
     ) {
         self.frame_infos_indices = frame_infos_indices.to_vec();
+        // The main camera, in the coordinates of the overlay framebuffer
+        let world_overlay = &mut infos[frame_infos_indices[2]];
+        world_overlay.frame_size = world_overlay.surface_size;
+
         let overlay = &mut infos[frame_infos_indices[1]];
         // Overlay shaders work in the coordinates of the overlay framebuffer
         overlay.frame_size = overlay.surface_size;
