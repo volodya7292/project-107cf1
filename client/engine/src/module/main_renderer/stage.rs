@@ -27,6 +27,7 @@ pub(crate) struct StageContext<'a> {
     pub active_camera: &'a PerspectiveCamera,
     pub relative_camera_pos: Vec3,
     pub main_light_dir: Vec3,
+    pub fog_end: f32,
     pub curr_vertex_meshes: &'a HashMap<EntityId, Arc<RawVertexMesh>>,
     pub renderables: &'a HashMap<EntityId, Renderable>,
     pub g_per_frame_pool: &'a DescriptorPool,

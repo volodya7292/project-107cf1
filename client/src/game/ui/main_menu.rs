@@ -335,12 +335,12 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 "Render Distance",
                 render_distance.state(),
                 format!("{}", *render_distance),
-                |app, _| {
-                    app.set_render_distance(app.render_distance().saturating_sub(32).max(64));
+                |app, ctx| {
+                    app.set_render_distance(app.render_distance().saturating_sub(32).max(64), ctx);
                     app.render_distance()
                 },
-                |app, _| {
-                    app.set_render_distance(app.render_distance().saturating_add(32).min(1024));
+                |app, ctx| {
+                    app.set_render_distance(app.render_distance().saturating_add(32).min(1024), ctx);
                     app.render_distance()
                 },
             );

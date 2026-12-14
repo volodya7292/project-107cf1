@@ -64,7 +64,7 @@ use crate::utils::wsi::{WSISize, real_window_size};
 use basis_universal::{TranscodeParameters, TranscoderTextureFormat};
 use camera::PerspectiveCamera;
 use common::glm;
-use common::glm::{DVec3, Mat4, U32Vec2, U32Vec4, UVec2, Vec3, Vec4};
+use common::glm::{DVec3, Mat4, U32Vec2, U32Vec4, UVec2, Vec2, Vec3, Vec4};
 use common::lrc::Lrc;
 use common::lrc::LrcExt;
 use common::parking_lot::Mutex;
@@ -199,6 +199,7 @@ pub struct MainRenderer {
     update_handlers: Vec<Box<UpdateHandler>>,
     stage_manager: StageManager,
     main_light_dir: Vec3,
+    fog_distance: Vec2,
 
     last_timings: RendererTimings,
 }
@@ -301,6 +302,7 @@ pub(crate) struct FrameInfo {
     surface_size: UVec2,
     scale_factor: f32,
     time: f32,
+    fog_distance: Vec2,
 }
 
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the
@@ -882,6 +884,7 @@ impl MainRenderer {
             update_handlers: vec![],
             stage_manager,
             main_light_dir: Vec3::new(-0.48, -0.72, -0.50).normalize(),
+            fog_distance: Vec2::zeros(),
             last_timings: Default::default(),
         };
         renderer.on_resize(curr_size);
@@ -899,6 +902,12 @@ impl MainRenderer {
 
     pub fn active_camera_mut(&mut self) -> &mut PerspectiveCamera {
         &mut self.active_camera
+    }
+
+    /// Sets the start and end distance of atmospheric post-process fog (`end <= 0.0` disables fog).
+    /// Objects completely beyond `end` are culled before rendering.
+    pub fn set_fog_distance(&mut self, start: f32, end: f32) {
+        self.fog_distance = Vec2::new(start, end);
     }
 
     pub fn settings(&self) -> &Settings {
@@ -1489,6 +1498,7 @@ impl MainRenderer {
                 surface_size: self.surface_size,
                 scale_factor: self.scale_factor,
                 time: self.shader_time,
+                fog_distance: self.fog_distance,
             };
 
             let frame_ctx = FrameContext {
@@ -1576,6 +1586,7 @@ impl MainRenderer {
             active_camera: &self.active_camera,
             relative_camera_pos: self.relative_camera_pos,
             main_light_dir: self.main_light_dir,
+            fog_end: self.fog_distance.y,
             curr_vertex_meshes: &self.res.curr_vertex_meshes,
             renderables: &self.res.renderables,
             g_per_frame_pool: &self.res.g_per_frame_pool,

@@ -187,15 +187,10 @@ void main() {
         diffuse += vec3(0.35, 0.52, 0.68) * fresnel * 0.25 * vs_in.sky_light;
     }
 
-    // Smooth atmospheric distance fog matching post_sky.frag horizon color
-    float fog = smoothstep(85.0, 230.0, dist);
-    vec3 fogColor = vec3(0.42, 0.54, 0.70);
+    vec4 outAlbedo = vec4(clamp(diffuse, 0.0, 1.0), mat.diffuse.a);
 
-    vec3 finalRgb = mix(diffuse, fogColor, fog);
-    vec4 outAlbedo = vec4(clamp(finalRgb, 0.0, 1.0), mat.diffuse.a);
-
-    // Real HDR material emission attenuated cleanly by distance fog
-    vec3 emission = mat.emission * (0.35 + 0.65 * mat.diffuse.rgb) * (1.0 - fog);
+    // Real HDR material emission (attenuated by distance fog in the post-process merge pass)
+    vec3 emission = mat.emission * (0.35 + 0.65 * mat.diffuse.rgb);
 
     writeOutput(vs_in.world_pos, outAlbedo, mat.specular, emission, N);
 }

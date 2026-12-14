@@ -71,26 +71,57 @@ layout(binding = 8, rgba8) uniform image2DArray translucencyColorsArray;
 //     return shadowFactor;
 // }
 
+float fog_visibility(float ndcDepth, float rayLen, float fogStart, float fogEnd) {
+    if (fogEnd <= 0.0) {
+        return 1.0;
+    }
+    if (ndcDepth <= 0.0) {
+        return 0.0;
+    }
+    float dist = (info.camera.z_near / ndcDepth) * rayLen;
+    return 1.0 - smoothstep(fogStart, fogEnd, dist);
+}
+
 void main() {
     ivec2 coord = ivec2(gl_FragCoord.xy);
     uint coordIdx = info.frame_size.x * coord.y + coord.x;
     uint depthSliceSize = info.frame_size.x * info.frame_size.y;
 
-    vec3 transpPremul = vec3(0.0);
-    float transpAlpha = 0.0;
+    float fogStart = info.fog_distance.x;
+    float fogEnd = info.fog_distance.y;
 
-    // Collect translucency front-to-back in premultiplied form. Each used layer is reset here
-    // for the next frame, which replaces clearing both arrays every frame.
+    // View-space ray length per unit planar depth, turning z_near / ndc_z into 3D Euclidean distance
+    float rayLen = 1.0;
+    if (fogEnd > 0.0) {
+        vec2 frameSize = vec2(info.frame_size);
+        float ct = tan(info.camera.fovy * 0.5);
+        vec2 clipCoord = gl_FragCoord.xy / frameSize * 2.0 - 1.0;
+        vec2 screenPos = clipCoord * vec2(ct * (frameSize.x / frameSize.y), -ct);
+        rayLen = length(vec3(screenPos, -1.0));
+    }
+
+    vec3 transpPremul = vec3(0.0);
+    float transpVisAlpha = 0.0;
+    float transpAlpha = 0.0;
+    float lastOitDepth = 0.0;
+
+    // Collect translucency front-to-back in premultiplied form, attenuating each layer by its
+    // atmospheric transmittance so `post_sky.frag` fills the fogged remainder with exact sky color.
+    // Each used layer is reset here for the next frame, which replaces clearing both arrays every frame.
     for (uint i = 0; i < OIT_N_CLOSEST_LAYERS; i++) {
         uint depthIdx = coordIdx + i * depthSliceSize;
-        if (depthsArray[depthIdx] == FARTHEST_DEPTH_UINT) {
+        uint rawDepth = depthsArray[depthIdx];
+        if (rawDepth == FARTHEST_DEPTH_UINT) {
             // The following layers do not contain any colors, stop the loop
             break;
         }
+        lastOitDepth = uintBitsToFloat(rawDepth);
+        float vis = fog_visibility(lastOitDepth, rayLen, fogStart, fogEnd);
         vec4 nextColor = imageLoad(translucencyColorsArray, ivec3(coord, i));
-        float remain = 1.0 - transpAlpha;
-        transpPremul += nextColor.rgb * (nextColor.a * remain);
-        transpAlpha += nextColor.a * remain;
+        float weight = nextColor.a * (1.0 - transpAlpha);
+        transpPremul += nextColor.rgb * (weight * vis);
+        transpVisAlpha += weight * vis;
+        transpAlpha += weight;
 
         depthsArray[depthIdx] = FARTHEST_DEPTH_UINT;
         imageStore(translucencyColorsArray, ivec3(coord, i), vec4(0));
@@ -98,14 +129,18 @@ void main() {
 
     vec4 solidColor = texture(gAlbedo, inUV);
     vec4 emission = texture(gEmissive, inUV);
+    float solidDepth = texture(gDepth, inUV).r;
+    float effectiveDepth = solidDepth > 0.0 ? solidDepth : lastOitDepth;
+    float solidVis = fog_visibility(effectiveDepth, rayLen, fogStart, fogEnd);
 
-    // Combine solid albedo with un-clamped HDR emission before overlaying translucency
-    vec3 solidPremul = solidColor.rgb * solidColor.a + emission.rgb;
+    // Combine solid albedo with un-clamped HDR emission, attenuated by distance fog
+    vec3 solidPremul = (solidColor.rgb * solidColor.a + emission.rgb) * solidVis;
 
-    // Composite translucency over solid (premultiplied output for downstream sky pass)
+    // Composite translucency over solid (premultiplied output; `1 - mainColor.a` is sky + fog)
+    float solidRemain = 1.0 - transpAlpha;
     vec4 mainColor;
-    mainColor.rgb = transpPremul + solidPremul * (1.0 - transpAlpha);
-    mainColor.a = transpAlpha + solidColor.a * (1.0 - transpAlpha);
+    mainColor.rgb = transpPremul + solidPremul * solidRemain;
+    mainColor.a = transpVisAlpha + (solidColor.a * solidVis) * solidRemain;
 
     outMainColor = mainColor;
 }

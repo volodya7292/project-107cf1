@@ -64,6 +64,7 @@ struct FrameInfo {
     uvec2 surface_size;
     float scale_factor;
     float time;
+    vec2 fog_distance; // .x: fog start, .y: fog end (<= 0 disables fog)
 };
 
 vec2 normalToSphericalAngles(vec3 normal) {

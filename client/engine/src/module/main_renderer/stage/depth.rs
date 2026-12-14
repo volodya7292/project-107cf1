@@ -249,8 +249,12 @@ impl DepthStage {
                     if let Some(sphere) = vertex_mesh.sphere() {
                         let center = sphere.center() + h_cache.position_f32();
                         let radius = sphere.radius() * h_cache.scale.max();
+                        let max_dist = ctx.fog_end + radius;
 
-                        if !frustum.is_sphere_visible(&center, radius) {
+                        if (ctx.fog_end > 0.0
+                            && (center - ctx.relative_camera_pos).norm_squared() >= max_dist * max_dist)
+                            || !frustum.is_sphere_visible(&center, radius)
+                        {
                             continue;
                         }
 

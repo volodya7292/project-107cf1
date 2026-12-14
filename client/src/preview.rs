@@ -155,21 +155,37 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+fn sky_color(dir: Vec3) -> [f32; 3] {
+    let y = dir.normalize().y;
+    if y >= 0.0 {
+        let t = (y * 2.0).clamp(0.0, 1.0);
+        [
+            lerp(FOG_COLOR[0], 0.22, t),
+            lerp(FOG_COLOR[1], 0.38, t),
+            lerp(FOG_COLOR[2], 0.62, t),
+        ]
+    } else {
+        let t = (-y * 1.6).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        [
+            lerp(FOG_COLOR[0], 0.26, t),
+            lerp(FOG_COLOR[1], 0.35, t),
+            lerp(FOG_COLOR[2], 0.48, t),
+        ]
+    }
+}
+
 /// `cluster.frag` without waves and emission.
-fn shade(albedo: [f32; 4], normal: Vec3, a: &Attrs, dist: f32) -> [f32; 3] {
+fn shade(albedo: [f32; 4], normal: Vec3, a: &Attrs) -> [f32; 3] {
     let hemi = normal.y * 0.5 + 0.5;
     let sky_shade = lerp(0.72, 1.0, hemi);
     let ao = lerp(0.45, 1.0, a[2].clamp(1e-4, 1.0).powf(1.2));
-    let fog = {
-        let t = ((dist - 85.0) / (230.0 - 85.0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
     let block_tint = [1.08, 0.92, 0.72];
     let cave = [0.035, 0.04, 0.05];
     let mut out = [0.0; 3];
     for c in 0..3 {
         let total = (a[6 + c] * sky_shade).max(cave[c] * lerp(0.85, 1.0, hemi)) + a[3 + c] * block_tint[c];
-        out[c] = lerp(albedo[c] * total * ao, FOG_COLOR[c], fog);
+        out[c] = albedo[c] * total * ao;
     }
     out
 }
@@ -264,12 +280,23 @@ fn rasterize(
                 if material.is_some_and(|m| m.cutout()) && albedo[3] < 0.5 {
                     continue;
                 }
-                let dist = Vec3::new(a[9], a[10], a[11]).magnitude();
-                let rgb = shade(albedo, tri.normal, &a, dist);
+                let rel = Vec3::new(a[9], a[10], a[11]);
+                let dist = rel.magnitude();
+                if dist >= 230.0 {
+                    continue;
+                }
+                let fog = {
+                    let t = ((dist - 85.0) / (230.0 - 85.0)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let lit = shade(albedo, tri.normal, &a);
+                let bg = sky_color(rel);
+                let rgb = std::array::from_fn(|c| lerp(lit[c], bg[c], fog));
                 let dst = &mut target.color[idx];
                 if translucent {
+                    let vis_alpha = albedo[3] * (1.0 - fog);
                     for c in 0..3 {
-                        dst[c] = lerp(dst[c], rgb[c], albedo[3]);
+                        dst[c] = lerp(dst[c], lit[c], vis_alpha);
                     }
                 } else {
                     *dst = rgb;
@@ -466,12 +493,7 @@ fn render_scene_preview() {
         for px in 0..width {
             let dir = camera.forward * camera.focal + camera.right * (px as f32 - width as f32 * 0.5)
                 - camera.up * (py as f32 - height as f32 * 0.5);
-            let t = (dir.normalize().y * 2.0).clamp(0.0, 1.0);
-            target.color[py * width + px] = [
-                lerp(FOG_COLOR[0], 0.22, t),
-                lerp(FOG_COLOR[1], 0.38, t),
-                lerp(FOG_COLOR[2], 0.62, t),
-            ];
+            target.color[py * width + px] = sky_color(dir);
         }
     }
     for (solid, _) in &meshes {

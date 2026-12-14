@@ -109,6 +109,16 @@ impl EngineCtxGameExt for EngineContext<'_> {
     }
 }
 
+const DEFAULT_RENDER_DISTANCE: u32 = 256;
+
+fn fog_range_for_render_distance(render_distance: u32) -> (f32, f32) {
+    // End fog inside the loaded cluster sphere (one 24-block cluster plus margin before the load
+    // boundary) so distant clusters are 100% faded into the sky and culled before the edge.
+    let fog_end = (render_distance as f32 - 26.0).max(38.0);
+    let fog_start = fog_end * 0.37;
+    (fog_start, fog_end)
+}
+
 struct GameSettings {
     fov_y: f32,
     mouse_sensitivity: f64,
@@ -298,7 +308,7 @@ impl MainApp {
                 enabled: Some(post_distortions_enabled.clone()),
             },
         ];
-        let renderer = MainRenderer::new(
+        let mut renderer = MainRenderer::new(
             "VulkanRenderer",
             &ctx.window(),
             main_renderer::Settings {
@@ -315,6 +325,8 @@ impl MainApp {
             ctx,
             renderer_post_processes,
         );
+        let (fog_start, fog_end) = fog_range_for_render_distance(DEFAULT_RENDER_DISTANCE);
+        renderer.set_fog_distance(fog_start, fog_end);
         ctx.register_module(renderer);
 
         ctx.register_module(TextRenderer::new(ctx));
@@ -411,7 +423,7 @@ impl MainApp {
                 fov_y: 80.0_f32.to_radians(),
                 mouse_sensitivity: 1.0,
                 head_bobbing_enabled: true,
-                render_distance: 256,
+                render_distance: DEFAULT_RENDER_DISTANCE,
                 ui_scale: 1.0,
                 controls: Controls::load(),
             },
@@ -536,9 +548,11 @@ impl MainApp {
         self.settings.render_distance
     }
 
-    pub fn set_render_distance(&mut self, dist: u32) {
-        let dist = dist.clamp(64, 512);
+    pub fn set_render_distance(&mut self, dist: u32, ctx: &EngineContext) {
+        let dist = dist.clamp(64, 1024);
         self.settings.render_distance = dist;
+        let (fog_start, fog_end) = fog_range_for_render_distance(dist);
+        ctx.module_mut::<MainRenderer>().set_fog_distance(fog_start, fog_end);
         if let Some(game_state) = self.game_state.as_ref() {
             let state = game_state.lock();
             if let Some(orchestrator) = state.overworld_orchestrator.as_ref() {
@@ -757,20 +771,24 @@ impl MainApp {
     }
 
     pub fn exit_overworld(&mut self, ctx: &EngineContext) {
-        self.tick_timer.take().unwrap().stop_and_join();
-        println!("World timer stopped.");
+        if let Some(tick_timer) = self.tick_timer.take() {
+            tick_timer.stop_and_join();
+            println!("World timer stopped.");
+        }
 
-        let game_state = self.game_state.take().unwrap();
+        let Some(game_state) = self.game_state.take() else {
+            return;
+        };
         {
             let mut game_state = game_state.lock();
 
-            let overworld_orchestrator = game_state.overworld_orchestrator.take().unwrap();
-            overworld_orchestrator.lock().stop_and_join();
-            drop(overworld_orchestrator);
+            if let Some(overworld_orchestrator) = game_state.overworld_orchestrator.take() {
+                overworld_orchestrator.lock().stop_and_join();
+            }
 
-            let overworld_renderer = game_state.overworld_renderer.take().unwrap();
-            overworld_renderer.lock().cleanup_everything(&mut ctx.scene());
-            drop(overworld_renderer);
+            if let Some(overworld_renderer) = game_state.overworld_renderer.take() {
+                overworld_renderer.lock().cleanup_everything(&mut ctx.scene());
+            }
 
             if let Some(outline) = self.block_outline.take() {
                 outline.remove(&mut ctx.scene());
@@ -1762,6 +1780,12 @@ impl EngineModule for MainApp {
                     state.update(fullscreen);
                 }
             }
+        }
+    }
+
+    fn on_stop(&mut self, ctx: &EngineContext) {
+        if self.is_in_game() {
+            self.exit_overworld(ctx);
         }
     }
 }
