@@ -1,5 +1,7 @@
 mod client;
 mod default_resource_mapping;
+mod dev_config;
+mod frame_timings_log;
 mod game;
 #[cfg(test)]
 mod preview;

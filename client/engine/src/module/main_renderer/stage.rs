@@ -33,7 +33,10 @@ pub(crate) struct StageContext<'a> {
     pub g_per_frame_in: DescriptorSet,
     pub per_frame_ub: &'a DeviceBuffer,
     pub uniform_buffer_basic: &'a DeviceBuffer,
+    /// Size of the scene images.
     pub render_size: (u32, u32),
+    /// Size of the swapchain images; the UI overlay and the final output use it.
+    pub surface_size: (u32, u32),
     pub swapchain: &'a Arc<Swapchain>,
     pub render_sw_image: &'a SwapchainImage,
 }

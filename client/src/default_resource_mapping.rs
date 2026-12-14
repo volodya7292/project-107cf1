@@ -45,7 +45,7 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
                 has_holes |= cutout;
 
                 let texture =
-                    map.register_generated_texture(TextureAtlasType::ALBEDO, image.size, image.rgba);
+                    map.register_generated_texture(TextureAtlasType::ALBEDO, image.size, image.rgba, cutout);
                 map.register_material(
                     TextureMaterial::new(MatComponent::Texture(texture))
                         .with_uv_mapped(true)

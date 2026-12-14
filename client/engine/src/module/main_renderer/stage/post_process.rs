@@ -44,7 +44,8 @@ pub struct PostProcessStage {
     bloom_upscale_render_pass: Arc<RenderPass>,
     bloom_downscale_pipeline: Arc<Pipeline>,
     bloom_upscale_pipeline: Arc<Pipeline>,
-    bloom_sampler: Arc<Sampler>,
+    /// Bilinear, clamped to the edge: bloom pyramid and the upscaling of the scene in tonemap
+    linear_sampler: Arc<Sampler>,
 
     post_processes: Vec<CustomPostProcess>,
 
@@ -369,7 +370,7 @@ impl PostProcessStage {
             )
             .unwrap();
 
-        let bloom_sampler = device
+        let linear_sampler = device
             .create_sampler(
                 SamplerFilter::LINEAR,
                 SamplerFilter::LINEAR,
@@ -401,7 +402,7 @@ impl PostProcessStage {
             bloom_upscale_render_pass,
             bloom_downscale_pipeline,
             bloom_upscale_pipeline,
-            bloom_sampler,
+            linear_sampler,
             post_processes: vec![],
             tonemap_render_pass,
             tonemap_pipeline,
@@ -470,8 +471,7 @@ impl PostProcessStage {
 
         let translucency_depths_image: Arc<DeviceBuffer> =
             resources.get(DepthStage::RES_TRANSLUCENCY_DEPTHS_IMAGE);
-        let translucency_colors_image: Arc<Image> =
-            resources.get(GBufferStage::RES_TRANSLUCENCY_COLORS_IMAGE);
+        let translucency_colors_image: Arc<Image> = resources.get(DepthStage::RES_TRANSLUCENCY_COLORS_IMAGE);
 
         let g_position = g_framebuffer
             .get_image(GBufferStage::POSITION_ATTACHMENT_ID)
@@ -841,7 +841,7 @@ impl PostProcessStage {
                             } else {
                                 Arc::clone(&bloom_image_views[i - 1])
                             },
-                            Some(Arc::clone(&self.bloom_sampler)),
+                            Some(Arc::clone(&self.linear_sampler)),
                             ImageLayout::SHADER_READ,
                         ),
                     )],
@@ -855,7 +855,7 @@ impl PostProcessStage {
                         0,
                         BindingRes::ImageView(
                             Arc::clone(&bloom_image_views[bloom_image_views.len() - 1 - i]),
-                            Some(Arc::clone(&self.bloom_sampler)),
+                            Some(Arc::clone(&self.linear_sampler)),
                             ImageLayout::SHADER_READ,
                         ),
                     )],
@@ -928,7 +928,11 @@ impl PostProcessStage {
                     tonemap_desc.create_binding(
                         0,
                         0,
-                        BindingRes::Image(Arc::clone(main_source_image), None, ImageLayout::SHADER_READ),
+                        BindingRes::Image(
+                            Arc::clone(main_source_image),
+                            Some(Arc::clone(&self.linear_sampler)),
+                            ImageLayout::SHADER_READ,
+                        ),
                     ),
                     tonemap_desc.create_binding(
                         1,
@@ -938,19 +942,24 @@ impl PostProcessStage {
                     tonemap_desc.create_binding(
                         2,
                         0,
-                        BindingRes::ImageView(Arc::clone(bloom), None, ImageLayout::SHADER_READ),
+                        BindingRes::ImageView(
+                            Arc::clone(bloom),
+                            Some(Arc::clone(&self.linear_sampler)),
+                            ImageLayout::SHADER_READ,
+                        ),
                     ),
                 ],
             );
         }
 
+        // Output at surface size: upscales the scene (bilinear) under the native-resolution UI
         let tonemap_fb = resources.request(
             Self::RES_OUTPUT_FRAMEBUFFER,
-            (ctx.render_size,),
-            |(render_size,), _| {
+            (ctx.surface_size,),
+            |(surface_size,), _| {
                 self.tonemap_render_pass
                     .create_framebuffer(
-                        *render_size,
+                        *surface_size,
                         &[(0, ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED))],
                     )
                     .unwrap()

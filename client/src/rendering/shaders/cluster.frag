@@ -135,7 +135,7 @@ void main() {
 #if RENDER_GBUFFER_TRANSPARENCY == 0 && RENDER_CLOSEST_DEPTHS == 0
     // Cutout (foliage, plants). The solid depth pass discards too, so holes show what is behind.
     if ((materials[vs_in.material_id].flags & MATERIAL_FLAG_CUTOUT) != 0u) {
-        if (mat.diffuse.a < 0.5) {
+        if (mat.diffuse.a < CUTOUT_ALPHA_THRESHOLD) {
             discard;
         }
         mat.diffuse.a = 1.0;

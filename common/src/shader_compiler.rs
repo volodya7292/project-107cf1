@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
-use std::collections::{BTreeSet, HashMap, HashSet, hash_map};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::SystemTime;
-use std::{env, fs};
+use std::{fs, iter};
 
 #[derive(Hash, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct ShaderVariantConfig {
@@ -98,38 +98,43 @@ pub fn compile_shader(
     Ok(())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct TSMetaData {
-    pub modified: SystemTime,
+/// Newest modification time of `src_path` and of the files directly in `dependency_dirs`, which
+/// hold the files it may include.
+fn newest_input_time(src_path: &Path, dependency_dirs: &[&Path]) -> SystemTime {
+    let modified = |path: &Path| {
+        path.metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    };
+    dependency_dirs
+        .iter()
+        .filter_map(|dir| dir.read_dir().ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .map(|path| modified(&path))
+        .fold(modified(src_path), SystemTime::max)
+}
+
+/// Whether `dst_path` is missing or older than the shader source or any file it may include.
+fn is_outdated(src_path: &Path, dst_path: &Path, dependency_dirs: &[&Path]) -> bool {
+    match dst_path.metadata().and_then(|m| m.modified()) {
+        Ok(compiled) => newest_input_time(src_path, dependency_dirs) > compiled,
+        Err(_) => true,
+    }
 }
 
 pub fn compile_shader_cached(
     src_path: &Path,
     dst_path: &Path,
     config: &ShaderVariantConfig,
-    timestamps: &mut HashMap<String, TSMetaData>,
-    force_recompile: bool,
+    dependency_dirs: &[&Path],
     log: &mut dyn Write,
 ) -> Result<(), String> {
-    // Get new metadata
-    let entry_metadata = src_path.metadata().unwrap();
-    let new_ts = TSMetaData {
-        modified: entry_metadata.modified().unwrap(),
-    };
-
-    // Check for modification
-    let modified = match timestamps.entry(src_path.to_str().unwrap().to_owned()) {
-        hash_map::Entry::Occupied(a) => new_ts.modified > a.get().modified,
-        hash_map::Entry::Vacant(a) => {
-            a.insert(new_ts);
-            true
-        }
-    };
-
-    if !force_recompile && !modified && dst_path.exists() {
+    if !is_outdated(src_path, dst_path, dependency_dirs) {
         return Ok(());
     }
-
     compile_shader(src_path, dst_path, config, log)
 }
 
@@ -137,8 +142,7 @@ pub fn compile_shader_cached_to_memory(
     src_path: &Path,
     cache_dir: &Path,
     config: &ShaderVariantConfig,
-    timestamps: &mut HashMap<String, TSMetaData>,
-    force_recompile: bool,
+    dependency_dirs: &[&Path],
     log: &mut dyn Write,
 ) -> Result<Vec<u8>, String> {
     let src_dir = src_path.parent().unwrap();
@@ -149,7 +153,7 @@ pub fn compile_shader_cached_to_memory(
         config.uid(),
     ));
 
-    compile_shader_cached(src_path, &dst_path, config, timestamps, force_recompile, log)?;
+    compile_shader_cached(src_path, &dst_path, config, dependency_dirs, log)?;
 
     let code = fs::read(&dst_path).unwrap();
     Ok(code)
@@ -166,22 +170,14 @@ pub fn compile_shader_bundle(
     src_path: &Path,
     cache_dir: &Path,
     variant_configs: &HashSet<ShaderVariantConfig>,
-    timestamps: &mut HashMap<String, TSMetaData>,
-    force_recompile: bool,
+    dependency_dirs: &[&Path],
     log: &mut dyn Write,
 ) -> ShaderBundle {
     let variants: HashMap<ShaderVariantConfig, ShaderSpirvCode> = variant_configs
         .iter()
         .map(|config| {
-            let code = compile_shader_cached_to_memory(
-                src_path,
-                cache_dir,
-                config,
-                timestamps,
-                force_recompile,
-                log,
-            )
-            .unwrap();
+            let code =
+                compile_shader_cached_to_memory(src_path, cache_dir, config, dependency_dirs, log).unwrap();
             (config.clone(), ByteBuf::from(code))
         })
         .collect();
@@ -202,11 +198,14 @@ pub fn is_shader_source_ext(ext: &str) -> bool {
     matches!(ext, "vert" | "frag" | "comp" | "hlsl")
 }
 
+/// Compiles every shader in `src_dir` into a bundle of its variants. A shader is recompiled when it,
+/// or any file in `src_dir` or `include_dirs`, is newer than its compiled variants.
 pub fn compile_shader_bundles(
     src_dir: &Path,
     dst_dir: &Path,
     cache_dir: &Path,
     variant_configs: &HashSet<ShaderVariantConfig>,
+    include_dirs: &[&Path],
 ) {
     if !dst_dir.exists() {
         fs::create_dir(dst_dir).unwrap();
@@ -215,17 +214,8 @@ pub fn compile_shader_bundles(
         fs::create_dir(cache_dir).unwrap();
     }
 
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let ts_path_s = out_dir + "/shader_timestamps";
-    let ts_path = Path::new(&ts_path_s);
-
     let mut log_file = File::create(dst_dir.join("output.log")).unwrap();
-
-    let mut timestamps = File::open(ts_path)
-        .map(|f| serde_yaml::from_reader::<_, HashMap<String, TSMetaData>>(f).ok())
-        .ok()
-        .flatten()
-        .unwrap_or(Default::default());
+    let dependency_dirs: Vec<&Path> = iter::once(src_dir).chain(include_dirs.iter().copied()).collect();
 
     // Compile new bundles
     for entry in src_dir.read_dir().unwrap().filter_map(Result::ok) {
@@ -245,13 +235,11 @@ pub fn compile_shader_bundles(
             dst_dir.join(format!("{}.b", stripped_filename.to_str().unwrap()))
         };
 
-        let force_recompile = !bundle_path.exists();
         let bundle = compile_shader_bundle(
             &entry,
             cache_dir,
             variant_configs,
-            &mut timestamps,
-            force_recompile,
+            &dependency_dirs,
             &mut log_file,
         );
         save_shader_bundle(bundle_path, &bundle);
@@ -278,12 +266,11 @@ pub fn compile_shader_bundles(
             fs::remove_file(entry).unwrap();
         }
     }
-
-    // Save timestamps file
-    fs::write(ts_path, serde_yaml::to_string(&timestamps).unwrap()).unwrap();
 }
 
-pub fn compile_shaders<P: AsRef<Path>>(src_dir: P, dst_dir: P) {
+/// Compiles every shader in `src_dir` to SPIR-V in `dst_dir`. A shader is recompiled when it, or any
+/// file in `src_dir` or `include_dirs`, is newer than its output.
+pub fn compile_shaders<P: AsRef<Path>>(src_dir: P, dst_dir: P, include_dirs: &[&Path]) {
     let src_dir = src_dir.as_ref();
     let dst_dir = dst_dir.as_ref();
 
@@ -291,18 +278,8 @@ pub fn compile_shaders<P: AsRef<Path>>(src_dir: P, dst_dir: P) {
         fs::create_dir(dst_dir).unwrap();
     }
 
-    let out_dir = env::var("OUT_DIR").unwrap();
-    let ts_path_s = out_dir + "/shader_timestamps";
-    let ts_path = Path::new(&ts_path_s);
-
     let mut log_file = File::create(dst_dir.join("output.log")).unwrap();
-
-    // Read timestamp file
-    let mut timestamps = File::open(ts_path)
-        .map(|f| serde_yaml::from_reader::<_, HashMap<String, TSMetaData>>(f).ok())
-        .ok()
-        .flatten()
-        .unwrap_or(Default::default());
+    let dependency_dirs: Vec<&Path> = iter::once(src_dir).chain(include_dirs.iter().copied()).collect();
 
     for entry in src_dir.read_dir().unwrap() {
         let Ok(entry) = entry else {
@@ -323,22 +300,7 @@ pub fn compile_shaders<P: AsRef<Path>>(src_dir: P, dst_dir: P) {
         let dst_path_s = dst_dir.to_str().unwrap().to_owned() + "/" + stripped.to_str().unwrap() + ".spv";
         let dst_path = Path::new(&dst_path_s);
 
-        // Get new metadata
-        let entry_metadata = entry.metadata().unwrap();
-        let new_ts = TSMetaData {
-            modified: entry_metadata.modified().unwrap(),
-        };
-
-        // Check for modification
-        let modified = match timestamps.entry(entry.to_str().unwrap().to_owned()) {
-            hash_map::Entry::Occupied(a) => new_ts.modified > a.get().modified,
-            hash_map::Entry::Vacant(a) => {
-                a.insert(new_ts);
-                true
-            }
-        };
-
-        if !modified && dst_path.exists() {
+        if !is_outdated(&entry, dst_path, &dependency_dirs) {
             continue;
         }
 
@@ -424,7 +386,4 @@ pub fn compile_shaders<P: AsRef<Path>>(src_dir: P, dst_dir: P) {
             }
         }
     }
-
-    // Save timestamp file
-    fs::write(ts_path, serde_yaml::to_string(&timestamps).unwrap()).unwrap();
 }

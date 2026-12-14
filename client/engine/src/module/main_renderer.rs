@@ -222,7 +222,12 @@ pub struct Settings {
     pub textures_mipmaps: bool,
     pub texture_quality: TextureQuality,
     pub textures_max_anisotropy: f32,
+    /// Scene resolution relative to the surface, in `MIN_RENDER_SCALE..=1.0`. The scene is
+    /// upscaled bilinearly; the UI overlay always renders at full resolution.
+    pub render_scale: f32,
 }
+
+pub const MIN_RENDER_SCALE: f32 = 0.25;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -232,8 +237,14 @@ impl Default for Settings {
             textures_mipmaps: true,
             texture_quality: TextureQuality::STANDARD,
             textures_max_anisotropy: 1.0,
+            render_scale: 1.0,
         }
     }
+}
+
+/// Scene render size for a surface size and a render scale (at least 1x1).
+fn scaled_render_size(surface_size: U32Vec2, render_scale: f32) -> U32Vec2 {
+    surface_size.map(|v| ((v as f32 * render_scale).round() as u32).max(1))
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
@@ -295,7 +306,7 @@ pub(crate) struct FrameInfo {
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the
 /// world-space anti-tiling projection. For pixel art and sprites.
 pub const MATERIAL_FLAG_UV_MAPPED: u32 = 1;
-/// Fragments whose diffuse alpha is below one half are discarded (foliage, plants).
+/// Fragments whose diffuse alpha is below `CUTOUT_ALPHA_THRESHOLD` are discarded (foliage, plants).
 pub const MATERIAL_FLAG_CUTOUT: u32 = 2;
 /// Shades upward faces as a waving liquid surface; goes with vertices marked as waving.
 pub const MATERIAL_FLAG_WAVES: u32 = 4;
@@ -392,7 +403,7 @@ pub(crate) struct ParallelJob {
 }
 
 pub use constants::{
-    COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, CUSTOM_OBJ_BINDING_START_ID, N_MAX_MATERIALS,
+    COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, CUSTOM_OBJ_BINDING_START_ID, CUTOUT_ALPHA_THRESHOLD, N_MAX_MATERIALS,
     RESET_CAMERA_POS_THRESHOLD, STAGING_BUFFER_SIZE, TEXTURE_ID_NONE,
 };
 
@@ -842,7 +853,7 @@ impl MainRenderer {
             swapchain: None,
             surface_changed: false,
             surface_size: glm::convert_unchecked(curr_size.real()),
-            render_size: glm::convert_unchecked(curr_size.real()),
+            render_size: scaled_render_size(glm::convert_unchecked(curr_size.real()), settings.render_scale),
             backing_scale: curr_size.backing_scale(),
             scale_factor: curr_size.scale_factor(),
             settings,
@@ -897,9 +908,12 @@ impl MainRenderer {
         self.scale_factor
     }
 
-    pub fn set_settings(&mut self, settings: Settings) {
-        // TODO: change rendering according to settings
+    pub fn set_settings(&mut self, mut settings: Settings) {
+        // TODO: apply the remaining settings
+        settings.render_scale = settings.render_scale.clamp(MIN_RENDER_SCALE, 1.0);
         self.settings = settings;
+        // Stage resources are keyed by the render size and get recreated on the next frame
+        self.render_size = scaled_render_size(self.surface_size, settings.render_scale);
     }
 
     pub fn register_update_handler(&mut self, handler: Box<UpdateHandler>) {
@@ -1543,6 +1557,7 @@ impl MainRenderer {
             per_frame_ub: &self.res.per_frame_ub,
             uniform_buffer_basic: &self.res.uniform_buffer_basic,
             render_size: (self.render_size.x, self.render_size.y),
+            surface_size: (self.surface_size.x, self.surface_size.y),
             swapchain: self.swapchain.as_ref().unwrap(),
             render_sw_image: sw_image,
         };
@@ -1586,10 +1601,9 @@ impl MainRenderer {
                 return timings;
             }
             self.surface_size = glm::vec2(surf_size.0, surf_size.1);
-            // Keep render_size locked 1:1 with the physical surface extent to avoid fractional resampling
-            self.render_size = self.surface_size;
+            self.render_size = scaled_render_size(self.surface_size, self.settings.render_scale);
             self.active_camera
-                .set_aspect(self.render_size.x, self.render_size.y);
+                .set_aspect(self.surface_size.x, self.surface_size.y);
 
             // Ensure no in-flight presentation or GPU work still references the old swapchain.
             device.wait_idle().unwrap();
@@ -1662,25 +1676,23 @@ impl MainRenderer {
     }
 
     fn on_resize(&mut self, new_wsi_size: WSISize<u32>) {
-        let new_render_size = new_wsi_size.real();
+        let new_surface_size = new_wsi_size.real();
         let new_backing_scale = new_wsi_size.backing_scale();
-        if new_render_size.x == 0 || new_render_size.y == 0 {
+        if new_surface_size.x == 0 || new_surface_size.y == 0 {
             self.surface_changed = true;
             return;
         }
 
         let surface_needs_update = self.swapchain.is_none()
-            || new_render_size != self.render_size
+            || new_surface_size != self.surface_size
             || (new_backing_scale - self.backing_scale).abs() > 1e-4;
 
-        self.render_size = new_render_size;
         self.backing_scale = new_backing_scale;
         self.scale_factor = new_wsi_size.scale_factor();
 
+        // on_draw() takes the new surface size from the swapchain and derives the render size
         if surface_needs_update {
             self.surface_changed = true;
-            self.active_camera
-                .set_aspect(self.render_size.x, self.render_size.y);
         }
     }
 

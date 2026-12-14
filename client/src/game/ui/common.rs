@@ -86,6 +86,8 @@ pub mod ui_root_states {
         pub static ref FRAMETIME_STATS: StateId<FrametimeStats> = "frametime_stats".into();
         pub static ref FRAMETIME_TEXT_STATS: StateId<FrametimeTextStats> = "frametime_text_stats".into();
         pub static ref MENU_VISIBLE: StateId<bool> = "menu_visible".into();
+        /// Mirrors the window state, also when it changes outside the settings (F11, OS controls).
+        pub static ref FULLSCREEN: StateId<bool> = "fullscreen".into();
         pub static ref ACTIVE_MODAL_VIEWS: StateId<Vec<ModalFn>> = "curr_modal_view".into();
         pub static ref CURR_MENU_TAB: StateId<&'static str> = "curr_menu_tab".into();
         pub static ref IN_GAME_PROCESS: StateId<bool> = "in_game_process".into();

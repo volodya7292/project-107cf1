@@ -12,8 +12,13 @@ use std::sync::Arc;
 pub enum TextureSource {
     /// A `.basis` file.
     Resource(ResourceRef),
-    /// Square RGBA8 image generated at runtime.
-    Generated { size: u32, rgba: Arc<Vec<u8>> },
+    /// Square RGBA8 image generated at runtime. `cutout`: its alpha is tested against
+    /// `CUTOUT_ALPHA_THRESHOLD`, so its mipmaps must keep the coverage.
+    Generated {
+        size: u32,
+        rgba: Arc<Vec<u8>>,
+        cutout: bool,
+    },
 }
 
 pub struct ResourceMapping {
@@ -62,12 +67,19 @@ impl ResourceMapping {
         self.register_texture_source(ty, TextureSource::Resource(res_ref))
     }
 
-    pub fn register_generated_texture(&mut self, ty: TextureAtlasType, size: u32, rgba: Vec<u8>) -> u16 {
+    pub fn register_generated_texture(
+        &mut self,
+        ty: TextureAtlasType,
+        size: u32,
+        rgba: Vec<u8>,
+        cutout: bool,
+    ) -> u16 {
         self.register_texture_source(
             ty,
             TextureSource::Generated {
                 size,
                 rgba: Arc::new(rgba),
+                cutout,
             },
         )
     }

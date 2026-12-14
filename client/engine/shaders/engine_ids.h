@@ -29,5 +29,8 @@
 #define THREAD_GROUP_2D_SIZE 8
 #define THREAD_GROUP_1D_SIZE (THREAD_GROUP_2D_SIZE * THREAD_GROUP_2D_SIZE)
 
+/// Cutout materials (foliage) keep pixels whose albedo alpha reaches this; their mipmaps preserve the coverage
+#define CUTOUT_ALPHA_THRESHOLD 0.5
+
 #define OIT_N_CLOSEST_LAYERS 4
 #define FARTHEST_DEPTH_UINT 0u // z is reversed

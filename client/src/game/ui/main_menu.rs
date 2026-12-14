@@ -194,6 +194,22 @@ fn world_creation_view(local_id: &str, ctx: &mut UIScopeContext) {
     );
 }
 
+/// Selectable scene render scales.
+const RENDER_SCALE_STEPS: [f32; 5] = [0.25, 1.0 / 3.0, 0.5, 0.75, 1.0];
+
+fn render_scale_step(current: f32, up: bool) -> f32 {
+    let idx = RENDER_SCALE_STEPS
+        .iter()
+        .position(|s| (s - current).abs() < 1e-3)
+        .unwrap_or(RENDER_SCALE_STEPS.len() - 1);
+    let next = if up {
+        (idx + 1).min(RENDER_SCALE_STEPS.len() - 1)
+    } else {
+        idx.saturating_sub(1)
+    };
+    RENDER_SCALE_STEPS[next]
+}
+
 fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
     fn stepper_setting<T: Clone + PartialEq + Send + Sync + 'static>(
         local_id: &str,
@@ -237,12 +253,15 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     app.ui_scale(),
                 )
             };
+            let init_render_scale = MainApp::render_scale(ctx.ctx());
+            let fullscreen = *ctx.subscribe(&ctx.root_state(&ui_root_states::FULLSCREEN));
 
             remember_state!(ctx, fov_degrees, init_fov);
             remember_state!(ctx, mouse_sensitivity, init_sens);
             remember_state!(ctx, head_bobbing, init_bobbing);
             remember_state!(ctx, render_distance, init_render_dist);
             remember_state!(ctx, ui_scale, init_ui_scale);
+            remember_state!(ctx, render_scale, init_render_scale);
 
             stepper_setting(
                 make_static_id!(),
@@ -317,6 +336,38 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     app.set_render_distance(app.render_distance().saturating_add(32).min(1024));
                     app.render_distance()
                 },
+            );
+
+            height_spacer(make_static_id!(), ctx, 10.0);
+
+            stepper_setting(
+                make_static_id!(),
+                ctx,
+                "Render Resolution",
+                render_scale.state(),
+                format!("{:.0}%", *render_scale * 100.0),
+                |_, ctx| {
+                    MainApp::set_render_scale(render_scale_step(MainApp::render_scale(ctx), false), ctx);
+                    MainApp::render_scale(ctx)
+                },
+                |_, ctx| {
+                    MainApp::set_render_scale(render_scale_step(MainApp::render_scale(ctx), true), ctx);
+                    MainApp::render_scale(ctx)
+                },
+            );
+
+            height_spacer(make_static_id!(), ctx, 10.0);
+
+            // The FULLSCREEN root state follows the window, so this needs no local state
+            let on_fullscreen_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                MainApp::set_fullscreen(&ctx.window(), !fullscreen);
+            });
+            setting_toggle_row(
+                make_static_id!(),
+                ctx,
+                "Fullscreen",
+                fullscreen,
+                on_fullscreen_toggle,
             );
 
             height_spacer(make_static_id!(), ctx, 10.0);

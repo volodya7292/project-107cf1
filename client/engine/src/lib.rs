@@ -265,12 +265,15 @@ impl ApplicationHandler for Engine {
         device_id: winit::event::DeviceId,
         event: winit::event::DeviceEvent,
     ) {
+        // Device events (e.g. mouse motion) can arrive before the window is created
+        let (Some(main_window), Some(sizing_info)) = (self.main_window.as_ref(), self.curr_sizing_info.as_ref())
+        else {
+            return;
+        };
         let event = WEvent::DeviceEvent { device_id, event };
-        let main_window = self.main_window.as_ref().unwrap().borrow();
+        let main_window = main_window.borrow();
 
-        if let Some(event) =
-            WSIEvent::from_winit(&event, &main_window, self.curr_sizing_info.as_ref().unwrap())
-        {
+        if let Some(event) = WSIEvent::from_winit(&event, &main_window, sizing_info) {
             self.module_manager
                 .borrow()
                 .on_wsi_event(&main_window, &event, &self.context());

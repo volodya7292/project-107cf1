@@ -30,7 +30,7 @@ use vk_wrapper::{
     QueueType, RenderPass, Sampler, SamplerFilter, SamplerMipmap, Subpass, SubpassDependency,
 };
 
-const TRANSLUCENCY_N_DEPTH_LAYERS: u32 = 4;
+const TRANSLUCENCY_N_DEPTH_LAYERS: u32 = shader_ids::OIT_N_CLOSEST_LAYERS;
 
 pub type VisibilityType = u32;
 
@@ -78,6 +78,7 @@ impl DepthStage {
     pub const RES_DEPTH_IMAGE: &'static str = "depth_image";
     pub const RES_VISIBILITY_HOST_BUFFER: &'static str = "visibility_host_buffer";
     pub const RES_TRANSLUCENCY_DEPTHS_IMAGE: &'static str = "translucency_depths_image";
+    pub const RES_TRANSLUCENCY_COLORS_IMAGE: &'static str = "translucency_colors_image";
     pub const RES_MAIN_SHADOW_MAP: &'static str = "main_shadow_map";
     pub const RES_LIGHT_VIEW: &'static str = "depth-main_light_view";
     pub const RES_LIGHT_PROJ: &'static str = "depth-main_light_proj";
@@ -618,6 +619,18 @@ impl RenderStage for DepthStage {
             ),
         );
 
+        // Owned here, though the g-buffer pass writes it: this stage records first in the frame's
+        // submit and binds both translucency resources to the per-frame set before any recording
+        // uses it. Updating the set later would invalidate the already recorded command buffers.
+        let translucency_colors_image = resources.request_image(
+            Self::RES_TRANSLUCENCY_COLORS_IMAGE,
+            ImageParams::d2_array(
+                Format::RGBA8_UNORM,
+                ImageUsageFlags::STORAGE | ImageUsageFlags::TRANSFER_DST,
+                (ctx.render_size.0, ctx.render_size.1, TRANSLUCENCY_N_DEPTH_LAYERS),
+            ),
+        );
+
         let framebuffer = resources.request(
             "depth-framebuffer",
             (
@@ -676,6 +689,11 @@ impl RenderStage for DepthStage {
                         shader_ids::BINDING_TRANSPARENCY_DEPTHS,
                         0,
                         BindingRes::Buffer(translucency_depths_image.handle()),
+                    ),
+                    ctx.g_per_frame_pool.create_binding(
+                        shader_ids::BINDING_TRANSPARENCY_COLORS,
+                        0,
+                        BindingRes::Image(Arc::clone(&translucency_colors_image), None, ImageLayout::GENERAL),
                     ),
                     ctx.g_per_frame_pool.create_binding(
                         shader_ids::BINDING_SOLID_DEPTHS,
@@ -759,17 +777,56 @@ impl RenderStage for DepthStage {
 
         cl.begin(true).unwrap();
 
-        // Fill closest depths with the farthest value (z is reversed)
-        cl.fill_buffer(&*translucency_depths_image, shader_ids::FARTHEST_DEPTH_UINT);
+        if resources.was_created(Self::RES_TRANSLUCENCY_DEPTHS_IMAGE) {
+            // Fill closest depths with the farthest value (z is reversed). Afterwards the
+            // g-buffer merge pass resets the layers it used, so no fill is needed per frame.
+            cl.fill_buffer(&*translucency_depths_image, shader_ids::FARTHEST_DEPTH_UINT);
+            cl.barrier_buffer(
+                PipelineStageFlags::TRANSFER,
+                PipelineStageFlags::PIXEL_SHADER,
+                &[translucency_depths_image
+                    .barrier()
+                    .src_access_mask(AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(AccessFlags::SHADER_WRITE | AccessFlags::SHADER_READ)],
+            );
+        } else {
+            // Wait for the reset by the previous frame's merge pass
+            cl.barrier_buffer(
+                PipelineStageFlags::PIXEL_SHADER,
+                PipelineStageFlags::PIXEL_SHADER,
+                &[translucency_depths_image
+                    .barrier()
+                    .src_access_mask(AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(AccessFlags::SHADER_WRITE | AccessFlags::SHADER_READ)],
+            );
+        }
 
-        cl.barrier_buffer(
-            PipelineStageFlags::TRANSFER,
-            PipelineStageFlags::PIXEL_SHADER,
-            &[translucency_depths_image
-                .barrier()
-                .src_access_mask(AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(AccessFlags::SHADER_WRITE | AccessFlags::SHADER_READ)],
-        );
+        if resources.was_created(Self::RES_TRANSLUCENCY_COLORS_IMAGE) {
+            // Afterwards the g-buffer merge pass resets the layers it used, so no clear is needed per frame
+            cl.barrier_image(
+                PipelineStageFlags::TOP_OF_PIPE,
+                PipelineStageFlags::TRANSFER,
+                &[translucency_colors_image
+                    .barrier()
+                    .dst_access_mask(AccessFlags::TRANSFER_WRITE)
+                    .old_layout(ImageLayout::UNDEFINED)
+                    .new_layout(ImageLayout::GENERAL)],
+            );
+            cl.clear_image(
+                &translucency_colors_image,
+                ImageLayout::GENERAL,
+                ClearValue::ColorF32([0.0; 4]),
+            );
+            cl.barrier_image(
+                PipelineStageFlags::TRANSFER,
+                PipelineStageFlags::PIXEL_SHADER,
+                &[translucency_colors_image
+                    .barrier()
+                    .src_access_mask(AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(AccessFlags::SHADER_WRITE)
+                    .layout(ImageLayout::GENERAL)],
+            );
+        }
 
         // Render solid objects
         cl.begin_render_pass(
@@ -860,7 +917,9 @@ impl RenderStage for DepthStage {
             0,
             n_frustum_visible_objects as u64,
         );
-        cl.fill_buffer(&*visibility_buffer, 0);
+        // Objects the cull pass does not test (outside the frustum, inactive) count as visible:
+        // the g-buffer stage uses this result in the next frame and tests the frustum itself.
+        cl.fill_buffer(&*visibility_buffer, 1);
 
         cl.barrier_buffer(
             PipelineStageFlags::TRANSFER,

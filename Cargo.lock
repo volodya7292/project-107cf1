@@ -538,7 +538,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_bytes",
- "serde_yaml",
  "tokio",
 ]
 
@@ -2198,6 +2197,8 @@ dependencies = [
  "lazy_static",
  "rand",
  "rand_distr",
+ "serde",
+ "serde_yaml",
  "shader_ids",
  "simple_logger",
  "smallvec",

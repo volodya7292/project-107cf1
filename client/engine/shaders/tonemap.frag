@@ -27,8 +27,10 @@ vec3 normalize_balance(vec3 v) {
 }
 
 void main() {
+    // The output and the UI overlay have the surface size; the scene may be rendered smaller.
+    // Bilinear upscaling of the scene (1:1 at full scale: texCoord hits texel centers), overlay fetched 1:1.
     vec3 mainColor = max(texture(mainTexture, texCoord).rgb, vec3(0.0));
-    vec4 overlayColor = texture(overlayTexture, texCoord);
+    vec4 overlayColor = texelFetch(overlayTexture, ivec2(gl_FragCoord.xy), 0);
     vec3 bloomRaw = max(texture(bloomTexture, texCoord).rgb, vec3(0.0));
 
     // Bloom pyramid accumulates 5 mip levels additively; normalize and soft-threshold

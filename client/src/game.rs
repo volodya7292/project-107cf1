@@ -1,6 +1,8 @@
 mod ui;
 
 use crate::default_resource_mapping::DefaultResourceMapping;
+use crate::dev_config::DevConfig;
+use crate::frame_timings_log::FrameTimingsLog;
 use crate::rendering::material_pipelines;
 use crate::rendering::material_pipelines::MaterialPipelines;
 use crate::rendering::overworld_renderer::OverworldRenderer;
@@ -41,7 +43,7 @@ use engine::module::ui::UIRenderer;
 use engine::module::ui::reactive::UIReactor;
 use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
-use engine::utils::basis::encode_rgba_to_basis;
+use engine::utils::basis::{Mipmaps, encode_rgba_to_basis};
 use engine::utils::srgb::srgb_to_linear_rgba8;
 use engine::vkw::utils::GLSLBool;
 use engine::winit::event::MouseButton;
@@ -50,6 +52,7 @@ use engine::winit::keyboard::KeyCode;
 use engine::winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
 use engine::{EngineContext, winit};
 use entity_data::EntityId;
+use std::borrow::Cow;
 use std::cell::RefMut;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
@@ -135,6 +138,8 @@ pub struct MainApp {
     frametime_samples_ms: VecDeque<f64>,
     graph_max_ms: f32,
     last_debug_text_update: Instant,
+    dev_config: DevConfig,
+    frame_timings_log: Option<FrameTimingsLog>,
 }
 
 /// Sprints while walking and flying.
@@ -232,6 +237,11 @@ impl MainApp {
     const FATAL_PLAYER_VELOCITY: f32 = 28.0;
 
     pub fn init(ctx: &EngineContext) {
+        let dev_config = DevConfig::load();
+        if dev_config.fullscreen {
+            Self::set_fullscreen(&ctx.window(), true);
+        }
+
         ctx.register_module(Scene::new());
 
         let root_entity = *ctx
@@ -264,6 +274,7 @@ impl MainApp {
                 textures_mipmaps: true,
                 texture_quality: main_renderer::TextureQuality::STANDARD,
                 textures_max_anisotropy: crate::rendering::constants::DEFAULT_MAX_ANISOTROPY,
+                render_scale: dev_config.render_scale.unwrap_or(1.0),
             },
             crate::rendering::constants::MAX_TEXTURE_COUNT,
             |_adapter| 0,
@@ -297,11 +308,22 @@ impl MainApp {
                 .par_iter()
                 .map(|(ty, source)| match source {
                     TextureSource::Resource(_) => None,
-                    TextureSource::Generated { size, rgba } if ty.is_srgb() => {
+                    TextureSource::Generated { size, rgba, cutout } => {
+                        let mipmaps = if *cutout {
+                            Mipmaps::PreserveAlphaCoverage {
+                                threshold: main_renderer::CUTOUT_ALPHA_THRESHOLD,
+                            }
+                        } else {
+                            Mipmaps::Filtered
+                        };
                         // Generated images are sRGB, the atlases hold linear values
-                        Some(encode_rgba_to_basis(*size, &srgb_to_linear_rgba8(rgba), false))
+                        let rgba = if ty.is_srgb() {
+                            Cow::Owned(srgb_to_linear_rgba8(rgba))
+                        } else {
+                            Cow::Borrowed(rgba.as_slice())
+                        };
+                        Some(encode_rgba_to_basis(*size, &rgba, false, mipmaps))
                     }
-                    TextureSource::Generated { size, rgba } => Some(encode_rgba_to_basis(*size, rgba, false)),
                 })
                 .collect();
 
@@ -369,6 +391,8 @@ impl MainApp {
             frametime_samples_ms: VecDeque::with_capacity(300),
             graph_max_ms: 25.0,
             last_debug_text_update: Instant::now() - Duration::from_secs(1),
+            frame_timings_log: dev_config.log_frame_timings.then(FrameTimingsLog::new),
+            dev_config,
         };
         ctx.register_module(game);
 
@@ -491,6 +515,21 @@ impl MainApp {
 
     pub fn ui_scale(&self) -> f32 {
         self.settings.ui_scale
+    }
+
+    pub fn render_scale(ctx: &EngineContext) -> f32 {
+        ctx.module::<MainRenderer>().settings().render_scale
+    }
+
+    pub fn set_render_scale(scale: f32, ctx: &EngineContext) {
+        let mut renderer = ctx.module_mut::<MainRenderer>();
+        let mut settings = *renderer.settings();
+        settings.render_scale = scale;
+        renderer.set_settings(settings);
+    }
+
+    pub fn set_fullscreen(window: &Window, fullscreen: bool) {
+        window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
     }
 
     pub fn set_ui_scale(&mut self, scale: f32, ctx: &EngineContext) {
@@ -822,7 +861,8 @@ impl MainApp {
                     self.select_hotbar_slot(next_slot);
                 }
             }
-            WSIEvent::MouseMotion { delta } => {
+            // Raw mouse motion also arrives while another app is in front (macOS)
+            WSIEvent::MouseMotion { delta } if main_window.has_focus() => {
                 self.cursor_rel += glm::convert::<_, Vec2>(*delta);
             }
             _ => {}
@@ -1372,7 +1412,16 @@ impl EngineModule for MainApp {
             });
         }
 
+        // Wait for the UI root states, otherwise the menu state set by loading is lost.
+        let ui_ready = self.ui_reactor().root_state(&ui_root_states::MENU_VISIBLE).is_some();
+        if ui_ready && let Some(world_name) = self.dev_config.autoload_world.take() {
+            ctx.dispatch_callback(move |ctx, _| ui::actions::load_overworld(ctx, &world_name));
+        }
+
         let frametime_stats = self.record_frametime(delta_time);
+        if let Some(log) = &mut self.frame_timings_log {
+            log.add(delta_time, &ctx.module::<MainRenderer>().last_timings());
+        }
         let now = Instant::now();
         let should_update_debug_text =
             now.duration_since(self.last_debug_text_update) >= Duration::from_millis(100);
@@ -1570,13 +1619,18 @@ impl EngineModule for MainApp {
                         }
                     }
                     KeyCode::F11 => {
-                        if main_window.fullscreen().is_some() {
-                            main_window.set_fullscreen(None);
-                        } else {
-                            main_window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                        }
+                        Self::set_fullscreen(main_window, main_window.fullscreen().is_none());
                     }
                     _ => {}
+                }
+            }
+            WSIEvent::Resized(_) => {
+                // The engine sends a resize after every fullscreen transition
+                let fullscreen = main_window.fullscreen().is_some();
+                if let Some(state) = self.ui_reactor.borrow().root_state(&ui_root_states::FULLSCREEN) {
+                    if *state.value() != fullscreen {
+                        state.update(fullscreen);
+                    }
                 }
             }
             _ => {}

@@ -2,6 +2,7 @@ use crate::ecs::component::MeshRenderConfigC;
 use crate::ecs::component::internal::HierarchyCacheC;
 use crate::ecs::component::render_config::RenderLayer;
 use crate::ecs::component::uniform_data::BASIC_UNIFORM_BLOCK_MAX_SIZE;
+use crate::module::main_renderer::camera::Frustum;
 use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, PipelineConfig, PipelineKindId};
 use crate::module::main_renderer::resource_manager::{CmdListParams, ResourceManagementScope};
 use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, MaterialPipelineParams};
@@ -13,27 +14,29 @@ use crate::module::main_renderer::vertex_mesh::VertexMeshCmdList;
 use crate::module::main_renderer::{CameraInfo, FrameInfo, camera, compose_descriptor_sets};
 use common::glm::Vec4;
 use common::rayon::prelude::*;
+use common::types::HashMap;
 use common::{glm, rayon};
+use entity_data::EntityId;
 use shader_ids::shader_variant;
 use std::iter;
 use std::sync::Arc;
 use vk_wrapper::image::ImageParams;
 use vk_wrapper::{
-    AccessFlags, Attachment, AttachmentRef, BindingRes, ClearValue, CmdList, Device, Format, Framebuffer,
-    ImageLayout, ImageMod, ImageUsageFlags, LoadStore, PipelineStageFlags, QueueType, RenderPass, Subpass,
+    AccessFlags, Attachment, AttachmentRef, ClearValue, CmdList, Device, Format, Framebuffer, ImageLayout,
+    ImageMod, ImageUsageFlags, LoadStore, PipelineStageFlags, QueueType, RenderPass, Subpass,
     SubpassDependency,
 };
 
-const TRANSLUCENCY_N_DEPTH_LAYERS: u32 = shader_ids::OIT_N_CLOSEST_LAYERS;
-
 pub struct GBufferStage {
-    device: Arc<Device>,
     color_pipe: PipelineKindId,
     color_with_blending_pipe: PipelineKindId,
     overlay_pipe: PipelineKindId,
     render_pass: Arc<RenderPass>,
     overlay_render_pass: Arc<RenderPass>,
     frame_infos_indices: Vec<usize>,
+    /// Entities in the order of the previous frame: the occlusion result read while recording
+    /// comes from the previous frame and is indexed by this order.
+    prev_ordered_entities: Vec<EntityId>,
 }
 
 impl GBufferStage {
@@ -46,7 +49,6 @@ impl GBufferStage {
     pub const OVERLAY_ALBEDO_ATTACHMENT_ID: u32 = 0;
     pub const RES_FRAMEBUFFER: &'static str = "g-framebuffer";
     pub const RES_OVERLAY_FRAMEBUFFER: &'static str = "g-overlay_framebuffer";
-    pub const RES_TRANSLUCENCY_COLORS_IMAGE: &'static str = "translucency_colors_image";
     pub const RES_OVERLAY_DEPTH_IMAGE: &'static str = "g-overlay-depth";
 
     pub fn new(device: &Arc<Device>) -> Self {
@@ -207,13 +209,13 @@ impl GBufferStage {
             .unwrap();
 
         Self {
-            device: Arc::clone(device),
             color_pipe: u32::MAX,
             color_with_blending_pipe: u32::MAX,
             overlay_pipe: u32::MAX,
             render_pass,
             overlay_render_pass,
             frame_infos_indices: vec![],
+            prev_ordered_entities: vec![],
         }
     }
 
@@ -230,9 +232,34 @@ impl GBufferStage {
         let draw_count_step = object_count / solid_objects_cls.len() + 1;
         let ordered_entities = ctx.ordered_entities;
 
+        // Occlusion culling uses the previous frame's result, so the depth pass and this pass go in
+        // one submit. Entities can be added or removed between frames, so look them up by id when
+        // the order changed. Entities without a previous result count as visible.
         let visibility_host_buffer = resources
             .get_host_buffer::<VisibilityType>(DepthStage::RES_VISIBILITY_HOST_BUFFER)
             .lock_arc();
+        let same_order = self.prev_ordered_entities.as_slice() == ordered_entities;
+        let prev_indices: HashMap<EntityId, usize> = if same_order {
+            HashMap::default()
+        } else {
+            self.prev_ordered_entities
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, i))
+                .collect()
+        };
+        let was_visible = |entity_index: usize, id: &EntityId| {
+            let prev_index = if same_order {
+                Some(entity_index)
+            } else {
+                prev_indices.get(id).copied()
+            };
+            prev_index.is_none_or(|i| visibility_host_buffer[i] != 0)
+        };
+
+        let proj_mat = ctx.active_camera.projection();
+        let view_mat = camera::create_view_matrix(&ctx.relative_camera_pos, ctx.active_camera.rotation());
+        let frustum = Frustum::new(&(proj_mat * view_mat));
 
         solid_objects_cls
             .par_iter_mut()
@@ -256,17 +283,27 @@ impl GBufferStage {
                     }
 
                     let renderable_id = ordered_entities[entity_index];
-                    let Some(render_config) = ctx.storage.get::<MeshRenderConfigC>(&renderable_id) else {
+                    let entry = ctx.storage.entry(&renderable_id).unwrap();
+                    let (Some(h_cache), Some(render_config), Some(vertex_mesh)) = (
+                        entry.get::<HierarchyCacheC>(),
+                        entry.get::<MeshRenderConfigC>(),
+                        ctx.curr_vertex_meshes.get(&renderable_id),
+                    ) else {
                         continue;
                     };
-                    if render_config.render_layer != RenderLayer::Main {
+                    if render_config.render_layer != RenderLayer::Main
+                        || !h_cache.active
+                        || vertex_mesh.is_empty()
+                        || !was_visible(entity_index, &renderable_id)
+                    {
                         continue;
                     }
-                    let Some(vertex_mesh) = ctx.curr_vertex_meshes.get(&renderable_id) else {
-                        continue;
-                    };
-                    if visibility_host_buffer[entity_index] == 0 || vertex_mesh.is_empty() {
-                        continue;
+                    if let Some(sphere) = vertex_mesh.sphere() {
+                        let center = sphere.center() + h_cache.position_f32();
+                        let radius = sphere.radius() * h_cache.scale.max();
+                        if !frustum.is_sphere_visible(&center, radius) {
+                            continue;
+                        }
                     }
 
                     let Some(mat_pipeline) = mat_pipelines.get(render_config.mat_pipeline as usize) else {
@@ -374,7 +411,7 @@ impl RenderStage for GBufferStage {
         2
     }
 
-    fn record_dependencies(&self) -> Vec<RenderStageId> {
+    fn execution_dependencies(&self) -> Vec<RenderStageId> {
         vec![RenderStageId::of::<DepthStage>()]
     }
 
@@ -435,6 +472,8 @@ impl RenderStage for GBufferStage {
     ) {
         self.frame_infos_indices = frame_infos_indices.to_vec();
         let overlay = &mut infos[frame_infos_indices[1]];
+        // Overlay shaders work in the coordinates of the overlay framebuffer
+        overlay.frame_size = overlay.surface_size;
 
         let overlay_cam_dir = ctx.overlay_camera.direction();
         let overlay_proj = ctx.overlay_camera.projection();
@@ -484,7 +523,7 @@ impl RenderStage for GBufferStage {
                 ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                     | ImageUsageFlags::INPUT_ATTACHMENT
                     | ImageUsageFlags::SAMPLED,
-                ctx.render_size,
+                ctx.surface_size,
             ),
         );
 
@@ -537,17 +576,18 @@ impl RenderStage for GBufferStage {
             },
         );
 
+        // The UI overlay renders at full surface resolution, independent of the scene render scale
         let overlay_framebuffer = resources.request(
             Self::RES_OVERLAY_FRAMEBUFFER,
             (
-                ctx.render_size,
+                ctx.surface_size,
                 Arc::clone(&self.overlay_render_pass),
                 Arc::clone(&overlay_depth_image),
             ),
-            |(render_size, render_pass, overlay_depth_image), _| {
+            |(surface_size, render_pass, overlay_depth_image), _| {
                 render_pass
                     .create_framebuffer(
-                        *render_size,
+                        *surface_size,
                         &[
                             (
                                 0,
@@ -562,27 +602,10 @@ impl RenderStage for GBufferStage {
             },
         );
 
-        let translucency_colors_image = resources.request_image(
-            Self::RES_TRANSLUCENCY_COLORS_IMAGE,
-            ImageParams::d2_array(
-                Format::RGBA8_UNORM,
-                ImageUsageFlags::STORAGE | ImageUsageFlags::TRANSFER_DST,
-                (ctx.render_size.0, ctx.render_size.1, TRANSLUCENCY_N_DEPTH_LAYERS),
-            ),
-        );
+        // Created, bound and initially cleared by the depth stage
+        let translucency_colors_image = resources.get_image(DepthStage::RES_TRANSLUCENCY_COLORS_IMAGE);
 
         // ------------------------------------------------------------------------------------------
-
-        unsafe {
-            self.device.update_descriptor_set(
-                ctx.g_per_frame_in,
-                &[ctx.g_per_frame_pool.create_binding(
-                    shader_ids::BINDING_TRANSPARENCY_COLORS,
-                    0,
-                    BindingRes::Image(Arc::clone(&translucency_colors_image), None, ImageLayout::GENERAL),
-                )],
-            );
-        }
 
         self.record_g_cmd_lists(
             &mut solid_objects_cmd_lists.lock(),
@@ -592,31 +615,21 @@ impl RenderStage for GBufferStage {
             ctx,
         );
         self.record_overlay_cmd_list(&mut overlay_cmd_list.lock(), &overlay_framebuffer, ctx);
+        // This frame's cull pass writes the visibility in this order
+        self.prev_ordered_entities.clear();
+        self.prev_ordered_entities.extend_from_slice(ctx.ordered_entities);
 
         // ------------------------------------------------------------------------------------------
 
         cl.begin(true).unwrap();
 
+        // Wait for the reset by the previous frame's merge pass (or the depth stage's initial clear)
         cl.barrier_image(
-            PipelineStageFlags::TOP_OF_PIPE,
-            PipelineStageFlags::TRANSFER,
-            &[translucency_colors_image
-                .barrier()
-                .dst_access_mask(AccessFlags::TRANSFER_WRITE)
-                .old_layout(ImageLayout::UNDEFINED)
-                .new_layout(ImageLayout::GENERAL)],
-        );
-        cl.clear_image(
-            &translucency_colors_image,
-            ImageLayout::GENERAL,
-            ClearValue::ColorF32([0.0; 4]),
-        );
-        cl.barrier_image(
-            PipelineStageFlags::TRANSFER,
+            PipelineStageFlags::PIXEL_SHADER,
             PipelineStageFlags::PIXEL_SHADER,
             &[translucency_colors_image
                 .barrier()
-                .src_access_mask(AccessFlags::TRANSFER_WRITE)
+                .src_access_mask(AccessFlags::SHADER_WRITE)
                 .dst_access_mask(AccessFlags::SHADER_WRITE)
                 .layout(ImageLayout::GENERAL)],
         );

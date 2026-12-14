@@ -6,6 +6,8 @@ use std::{
 
 fn main() {
     println!("cargo:rerun-if-changed=src/rendering/shaders");
+    // Included by the shaders above
+    println!("cargo:rerun-if-changed=engine/shaders");
     println!("cargo:rerun-if-changed=res/");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -20,9 +22,14 @@ fn main() {
         Path::new("res/shaders"),
         &out_dir.join("shaders_cache"),
         &shader_variant::ALL.iter().cloned().collect(),
+        &[Path::new("engine/shaders")],
     );
 
-    common::compile_shaders("src/rendering/shaders/post_process", "res/shaders/post_process");
+    common::compile_shaders(
+        "src/rendering/shaders/post_process",
+        "res/shaders/post_process",
+        &[Path::new("src/rendering/shaders"), Path::new("engine/shaders")],
+    );
 
     common::encode_resources("res", &target_dir.join("resources"));
 }

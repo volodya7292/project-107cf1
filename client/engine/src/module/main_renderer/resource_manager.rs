@@ -51,6 +51,7 @@ impl ResourceManager {
         ResourceManagementScope {
             manager: self,
             used_names: Mutex::new(HashSet::with_capacity(128)),
+            created_names: Default::default(),
         }
     }
 }
@@ -58,6 +59,8 @@ impl ResourceManager {
 pub struct ResourceManagementScope<'a> {
     manager: &'a ResourceManager,
     used_names: Mutex<HashSet<String>>,
+    /// Names whose resource was (re)created by a `request` in this scope.
+    created_names: Mutex<HashSet<String>>,
 }
 
 impl ResourceManagementScope<'_> {
@@ -66,6 +69,11 @@ impl ResourceManagementScope<'_> {
         if !name_is_new {
             panic!("Resource name \"{}\" is already used", name);
         }
+    }
+
+    /// Whether a `request` in this scope has just (re)created the resource, so its contents are undefined.
+    pub fn was_created(&self, name: &str) -> bool {
+        self.created_names.lock().contains(name)
     }
 
     pub fn get<Res: 'static>(&self, name: &str) -> Arc<Res> {
@@ -122,6 +130,7 @@ impl ResourceManagementScope<'_> {
 
         match (params.entry(name.to_owned()), data.entry(name.to_owned())) {
             (hash_map::Entry::Vacant(params), hash_map::Entry::Vacant(res)) => {
+                self.created_names.lock().insert(name.to_owned());
                 let val = on_create(&key_params, name);
                 params.insert(Box::new(key_params));
                 res.insert(Box::new(Arc::clone(&val)));
@@ -132,6 +141,7 @@ impl ResourceManagementScope<'_> {
                 let curr_res = curr_res.get_mut().downcast_mut::<Arc<Res>>().unwrap();
 
                 if curr_params != &key_params {
+                    self.created_names.lock().insert(name.to_owned());
                     *curr_res = on_create(&key_params, name);
                     *curr_params = key_params;
                 }

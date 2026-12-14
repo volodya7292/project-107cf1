@@ -2,16 +2,26 @@
 //! `cluster.frag` (without waves, wind, shadows and post-processing). Shows changes to worldgen
 //! and meshing without starting the game:
 //!
-//! `PREVIEW=out.png PREVIEW_CAMERA="x,y,z,yaw,pitch" cargo test -p project-107cf1 --release -- --ignored render_scene_preview`
+//! `cargo test -p project-107cf1 --release -- --ignored render_scene_preview`
+//!
+//! Settings come from the `preview` section of `dev_config.yaml` in the app data directory:
+//!
+//! ```yaml
+//! preview:
+//!   output: out.png          # default scene_preview.png
+//!   camera: { position: [x, y, z], yaw: 0, pitch: -20 }
+//!   # find_biome: <biome>    # instead of camera: look across a river bank in that biome
+//!   # bank_height: 25        # min bank height above sea for find_biome
+//!   # seed: 1
+//!   # radius: 7              # clusters loaded around the camera
+//! ```
 //!
 //! Positions are worldgen block coordinates; yaw and pitch are in degrees (yaw 0 looks along -Z,
-//! 90 along +X; negative pitch looks down). `PREVIEW_FIND=<biome>` instead puts the camera above
-//! a river bank in that biome, at least `PREVIEW_BANK` blocks above the sea (default 25).
-//! `PREVIEW_SEED` picks the world (default 1), `PREVIEW_RADIUS` the clusters loaded around the
-//! camera (default 7).
+//! 90 along +X; negative pitch looks down).
 
 use crate::client::overworld::raw_cluster_ext::cluster_vertices;
 use crate::default_resource_mapping::DefaultResourceMapping;
+use crate::dev_config::DevConfig;
 use crate::resource_mapping::{ResourceMapping, TextureSource};
 use base::main_registry::MainRegistry;
 use base::overworld::accessor::ClusterNeighbourhoodAccessor;
@@ -95,7 +105,7 @@ impl Textures {
             .iter()
             .enumerate()
             .filter_map(|(id, (_, source))| match source {
-                TextureSource::Generated { size, rgba } => {
+                TextureSource::Generated { size, rgba, .. } => {
                     let pixels = rgba
                         .chunks_exact(4)
                         .map(|p| {
@@ -356,35 +366,26 @@ fn find_river(world: &WorldGen, biome: &str, bank_height: i64) -> ([f32; 3], f32
 #[test]
 #[ignore]
 fn render_scene_preview() {
-    let path = std::env::var("PREVIEW").unwrap_or_else(|_| "scene_preview.png".into());
-    let seed = std::env::var("PREVIEW_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
-    let radius: i64 = std::env::var("PREVIEW_RADIUS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
+    let config = DevConfig::try_load().unwrap().preview;
+    let path = &config.output;
 
     let main_reg = MainRegistry::init();
     let registry = main_reg.registry().clone();
-    let world = WorldGen::new(&registry, presets::overworld(&registry), seed);
+    let world = WorldGen::new(&registry, presets::overworld(&registry), config.seed);
+    let radius = config.radius;
 
-    let (pos, yaw, pitch) = if let Ok(biome) = std::env::var("PREVIEW_FIND") {
-        let bank = std::env::var("PREVIEW_BANK")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(25);
-        find_river(&world, &biome, bank)
-    } else {
-        let v: Vec<f32> = std::env::var("PREVIEW_CAMERA")
-            .expect("set PREVIEW_CAMERA=\"x,y,z,yaw,pitch\" or PREVIEW_FIND=<biome>")
-            .split(',')
-            .map(|s| s.trim().parse().unwrap())
-            .collect();
-        ([v[0], v[1], v[2]], v[3], v[4])
+    let (pos, yaw, pitch) = match (&config.find_biome, &config.camera) {
+        (Some(biome), _) => find_river(&world, biome, config.bank_height),
+        (None, Some(cam)) => (cam.position, cam.yaw, cam.pitch),
+        (None, None) => panic!(
+            "set preview.camera or preview.find_biome in {}",
+            DevConfig::path().display()
+        ),
     };
-    println!("camera: {},{},{},{yaw},{pitch}", pos[0], pos[1], pos[2]);
+    println!(
+        "camera: {{ position: [{}, {}, {}], yaw: {yaw}, pitch: {pitch} }}",
+        pos[0], pos[1], pos[2]
+    );
     let (width, height) = (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE);
     let camera = Camera::new(pos, yaw, pitch, 70.0, height);
 
@@ -503,7 +504,7 @@ fn render_scene_preview() {
         }
     }
     common::image::save_buffer(
-        &path,
+        path,
         &rgb,
         WIDTH as u32,
         HEIGHT as u32,

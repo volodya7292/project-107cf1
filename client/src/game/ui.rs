@@ -1,4 +1,4 @@
-mod actions;
+pub(super) mod actions;
 pub mod common;
 mod debug_overlay;
 mod elements;
@@ -20,6 +20,8 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
         FrametimeTextStats::default,
     );
     ctx.request_state(&*ui_root_states::MENU_VISIBLE, || true);
+    let fullscreen = ctx.ctx().window().fullscreen().is_some();
+    ctx.request_state(&*ui_root_states::FULLSCREEN, move || fullscreen);
     ctx.request_state(&*ui_root_states::CURR_MENU_TAB, || "");
     ctx.request_state(&*ui_root_states::WORLD_NAME_LIST, Vec::<String>::new);
     ctx.request_state(&*ui_root_states::ACTIVE_MODAL_VIEWS, Vec::<ModalFn>::new);

@@ -17,7 +17,7 @@ layout(binding = 6, scalar) uniform FrameInfoBlock {
     FrameInfo info;
 };
 
-layout(binding = 7, std430) readonly buffer TranslucentDepthsArray {
+layout(binding = 7, std430) buffer TranslucentDepthsArray {
     uint depthsArray[];
 };
 layout(binding = 8, rgba8) uniform image2DArray translucencyColorsArray;
@@ -79,17 +79,21 @@ void main() {
     vec3 transpPremul = vec3(0.0);
     float transpAlpha = 0.0;
 
-    // Collect translucency front-to-back in premultiplied form
+    // Collect translucency front-to-back in premultiplied form. Each used layer is reset here
+    // for the next frame, which replaces clearing both arrays every frame.
     for (uint i = 0; i < OIT_N_CLOSEST_LAYERS; i++) {
-        if (depthsArray[coordIdx + i * depthSliceSize] == FARTHEST_DEPTH_UINT) {
+        uint depthIdx = coordIdx + i * depthSliceSize;
+        if (depthsArray[depthIdx] == FARTHEST_DEPTH_UINT) {
             // The following layers do not contain any colors, stop the loop
             break;
-        } else {
-            vec4 nextColor = imageLoad(translucencyColorsArray, ivec3(coord, i));
-            float remain = 1.0 - transpAlpha;
-            transpPremul += nextColor.rgb * (nextColor.a * remain);
-            transpAlpha += nextColor.a * remain;
         }
+        vec4 nextColor = imageLoad(translucencyColorsArray, ivec3(coord, i));
+        float remain = 1.0 - transpAlpha;
+        transpPremul += nextColor.rgb * (nextColor.a * remain);
+        transpAlpha += nextColor.a * remain;
+
+        depthsArray[depthIdx] = FARTHEST_DEPTH_UINT;
+        imageStore(translucencyColorsArray, ivec3(coord, i), vec4(0));
     }
 
     vec4 solidColor = texture(gAlbedo, inUV);

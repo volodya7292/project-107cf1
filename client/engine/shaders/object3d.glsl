@@ -127,9 +127,12 @@ void writeOutputAlbedo(vec4 albedo) {
         }
     }
 
-    // Insert albedo at corresponding index
+    // Store only into occupied layers: g_buffer_merge.frag reads and resets exactly those,
+    // so the colors array never needs a full clear. Empty layers are never read anyway.
     // Note: this causes false positive error from vulkan synchronizaton validation
-    imageStore(translucencyColorsArray, ivec3(coord, start), albedo);
+    if (depthsArray[coordIdx + start * sliceSize] != FARTHEST_DEPTH_UINT) {
+        imageStore(translucencyColorsArray, ivec3(coord, start), albedo);
+    }
     outAlbedo = vec4(0);
 }
 #else
