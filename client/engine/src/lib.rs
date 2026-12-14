@@ -18,6 +18,7 @@ use lazy_static::lazy_static;
 pub use platform::{EngineMonitorExt, Platform, PlatformImpl};
 use std::cell::{Cell, Ref, RefCell};
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 pub use vk_wrapper as vkw;
@@ -50,7 +51,7 @@ impl Display for EngineStatistics {
 
 pub struct Engine {
     initialized: bool,
-    do_stop: AtomicBool,
+    do_stop: Arc<AtomicBool>,
     last_frame_end_time: Instant,
     delta_time: f64,
     event_loop: Option<EventLoop<()>>,
@@ -144,6 +145,8 @@ impl Engine {
             callbacks: RefCell::new(vec![]),
         };
 
+        Platform::install_quit_handler(&engine.do_stop);
+
         engine
     }
 
@@ -155,6 +158,17 @@ impl Engine {
             callbacks: &self.callbacks,
             ui_scale: &self.ui_scale,
         }
+    }
+
+    fn shutdown(&mut self) {
+        if self.initialized {
+            self.initialized = false;
+            self.module_manager.borrow().on_stop(&self.context());
+        }
+        self.callbacks.borrow_mut().clear();
+        // Destroy all modules (including Vulkan Swapchain & Surface) before dropping `main_window`.
+        self.module_manager.borrow_mut().clear();
+        self.main_window = None;
     }
 
     pub fn run(mut self) {
@@ -307,5 +321,22 @@ impl ApplicationHandler for Engine {
                 .borrow()
                 .on_wsi_event(&main_window, &event, &self.context());
         }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.do_stop.load(MO_SEQCST) {
+            event_loop.exit();
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.shutdown();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+        ENGINE_INITIALIZED.store(false, MO_RELAXED);
     }
 }

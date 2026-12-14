@@ -20,6 +20,7 @@ pub trait EngineModule: AsAny {
     /// Main loop
     fn on_update(&mut self, _dt: f64, _: &EngineContext) {}
     fn on_wsi_event(&mut self, _: &Window, _: &WSIEvent, _: &EngineContext) {}
+    fn on_stop(&mut self, _: &EngineContext) {}
 }
 
 #[derive(Default)]
@@ -83,5 +84,27 @@ impl ModuleManager {
         for (_, module) in self.modules() {
             module.borrow_mut().on_wsi_event(window, event, ctx);
         }
+    }
+
+    #[inline]
+    pub(crate) fn on_stop(&self, ctx: &EngineContext) {
+        for (_, module) in self.modules() {
+            module.borrow_mut().on_stop(ctx);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        // Drop modules in reverse registration order so higher-level modules release
+        // GPU/scene resources before `MainRenderer` and `Scene` are dropped.
+        while let Some((_, module)) = self.modules.pop() {
+            drop(module);
+        }
+        self.last_module_update_times.clear();
+    }
+}
+
+impl Drop for ModuleManager {
+    fn drop(&mut self) {
+        self.clear();
     }
 }

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -7,6 +10,8 @@ pub struct Platform;
 
 pub trait PlatformImpl {
     fn get_monitor_dpi(monitor: &winit::monitor::MonitorHandle) -> Option<u32>;
+
+    fn install_quit_handler(_do_stop: &Arc<AtomicBool>) {}
 }
 
 pub trait EngineMonitorExt {

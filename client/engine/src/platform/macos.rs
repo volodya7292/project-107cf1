@@ -1,10 +1,38 @@
 use crate::platform::{Platform, PlatformImpl};
+use common::MO_SEQCST;
+use common::parking_lot::Mutex;
+use core_foundation::runloop::{CFRunLoopGetMain, CFRunLoopWakeUp};
 use core_graphics::display::{CGDisplay, CGDisplayMode, kDisplayModeNativeFlag};
-use std::ptr;
+use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+use objc2::{class, msg_send, sel};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::{mem, ptr};
 use winit::monitor::MonitorHandle;
 use winit::platform::macos::MonitorHandleExtMacOS;
 
 const MM_PER_INCH: f64 = 25.4;
+/// `NSApplicationTerminateReply::NSTerminateCancel`
+const NS_TERMINATE_CANCEL: usize = 0;
+
+static QUIT_FLAG: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Intercepts Cmd+Q / Menu Quit / Dock Quit (`-[NSApplication terminate:]`) so AppKit does not
+/// call C `exit(0)` behind Rust's back (which skips stack unwinding, leaves background threads
+/// running, and crashes Vulkan Validation Layers in `atexit`).
+unsafe extern "C-unwind" fn application_should_terminate(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _sender: *mut AnyObject,
+) -> usize {
+    if let Some(do_stop) = QUIT_FLAG.lock().as_ref() {
+        do_stop.store(true, MO_SEQCST);
+    }
+    unsafe {
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
+    NS_TERMINATE_CANCEL
+}
 
 impl PlatformImpl for Platform {
     fn get_monitor_dpi(monitor: &MonitorHandle) -> Option<u32> {
@@ -29,5 +57,43 @@ impl PlatformImpl for Platform {
         }
 
         Some(dpi)
+    }
+
+    fn install_quit_handler(do_stop: &Arc<AtomicBool>) {
+        *QUIT_FLAG.lock() = Some(Arc::clone(do_stop));
+
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let delegate: *mut AnyObject = msg_send![app, delegate];
+            if delegate.is_null() {
+                return;
+            }
+            let delegate_cls: *mut AnyClass = msg_send![delegate, class];
+            if delegate_cls.is_null() {
+                return;
+            }
+
+            let imp: Imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+                Imp,
+            >(application_should_terminate);
+            objc2::ffi::class_replaceMethod(
+                delegate_cls,
+                sel!(applicationShouldTerminate:),
+                imp,
+                c"Q@:@".as_ptr(),
+            );
+
+            // Re-bind the delegate so NSApplication refreshes any cached delegate selector flags.
+            // Retain temporarily because `-[NSApplication delegate]` is unretained (`assign`/`weak`).
+            let _: *mut AnyObject = msg_send![delegate, retain];
+            let null_delegate: *mut AnyObject = ptr::null_mut();
+            let () = msg_send![app, setDelegate: null_delegate];
+            let () = msg_send![app, setDelegate: delegate];
+            let () = msg_send![delegate, release];
+        }
     }
 }
