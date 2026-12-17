@@ -4,7 +4,7 @@ use crate::rendering::textured_block_model::{QuadMaterial, TexturedBlockModel};
 use base::overworld::block_model::BlockModel;
 use common::resource_file::ResourceRef;
 use engine::module::main_renderer::TextureAtlasType;
-use engine::module::main_renderer::material::MatComponent;
+use engine::module::main_renderer::MatComponent;
 use std::sync::Arc;
 
 /// Where the pixels of a texture come from.

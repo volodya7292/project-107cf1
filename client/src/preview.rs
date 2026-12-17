@@ -33,7 +33,7 @@ use base::overworld::{ClusterState, LoadedClusters, OverworldCluster, TrackingCl
 use common::glm::{I64Vec3, Vec3};
 use common::rayon::prelude::*;
 use common::resource_file::{BufferedResourceReader, ResourceFile};
-use engine::module::main_renderer::material::MatComponent;
+use engine::module::main_renderer::MatComponent;
 use std::collections::HashMap;
 
 const SIZE: i64 = RawCluster::SIZE as i64;

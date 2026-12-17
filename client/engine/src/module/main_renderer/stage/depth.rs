@@ -1,23 +1,15 @@
-use crate::ecs::component::MeshRenderConfigC;
-use crate::ecs::component::internal::HierarchyCacheC;
-use crate::ecs::component::render_config::RenderLayer;
-use crate::module::main_renderer::camera::Frustum;
+use crate::module::main_renderer::draw_list::SplitPass;
+use crate::module::main_renderer::gpu_types::{FrameInfo, calc_group_count_1d, calc_group_count_2d};
 use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, PipelineConfig, PipelineKindId};
 use crate::module::main_renderer::resource_manager::{
     CmdListParams, DeviceBufferParams, HostBufferParams, ResourceManagementScope,
 };
-use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, MaterialPipelineParams};
-use crate::module::main_renderer::stage::{FrameContext, RenderStage, StageContext, StageRunResult};
-use crate::module::main_renderer::vertex_mesh::VertexMeshCmdList;
-use crate::module::main_renderer::{
-    FrameInfo, calc_group_count_1d, calc_group_count_2d, camera, compose_descriptor_sets,
-};
+use crate::module::main_renderer::resources::MaterialPipelineParams;
+use crate::module::main_renderer::stage::{FrameView, RenderStage, StageRegistry};
 use crate::module::scene::N_MAX_OBJECTS;
-use common::glm::{Mat4, Vec2, Vec3, Vec4};
-use common::parking_lot::Mutex;
-use common::rayon::prelude::*;
+use common::glm::{Vec2, Vec4};
+use common::rayon;
 use common::utils::prev_power_of_two;
-use common::{glm, rayon};
 use shader_ids::shader_variant;
 use std::mem;
 use std::sync::Arc;
@@ -26,8 +18,8 @@ use vk_wrapper::image::ImageParams;
 use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::{
     AccessFlags, Attachment, AttachmentRef, BindingRes, BufferUsageFlags, ClearValue, CmdList, Device,
-    Format, Framebuffer, ImageLayout, ImageMod, ImageUsageFlags, LoadStore, Pipeline, PipelineStageFlags,
-    QueueType, RenderPass, Sampler, SamplerFilter, SamplerMipmap, Subpass, SubpassDependency,
+    Format, ImageLayout, ImageMod, ImageUsageFlags, LoadStore, Pipeline, PipelineStageFlags, QueueType,
+    RenderPass, Sampler, SamplerFilter, SamplerMipmap, Subpass, SubpassDependency,
 };
 
 const TRANSLUCENCY_N_DEPTH_LAYERS: u32 = shader_ids::OIT_N_CLOSEST_LAYERS;
@@ -42,14 +34,8 @@ pub struct DepthStage {
     depth_sampler: Arc<Sampler>,
     cull_pipeline: Arc<Pipeline>,
 
-    shadow_map_render_pass: Arc<RenderPass>,
-
     depth_write_pipe: PipelineKindId,
     translucency_depths_pipe: PipelineKindId,
-    shadow_map_pipe: PipelineKindId,
-    frame_infos_indices: Vec<usize>,
-    last_light_proj: Mat4,
-    last_light_view: Mat4,
 }
 
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -74,16 +60,12 @@ struct CullConstants {
 }
 
 impl DepthStage {
-    pub const MAIN_LIGHT_DIR: Vec3 = Vec3::new(0.0, -1.0, 0.0);
     pub const RES_DEPTH_IMAGE: &'static str = "depth_image";
     pub const RES_VISIBILITY_HOST_BUFFER: &'static str = "visibility_host_buffer";
     pub const RES_TRANSLUCENCY_DEPTHS_IMAGE: &'static str = "translucency_depths_image";
     pub const RES_TRANSLUCENCY_COLORS_IMAGE: &'static str = "translucency_colors_image";
-    pub const RES_MAIN_SHADOW_MAP: &'static str = "main_shadow_map";
-    pub const RES_LIGHT_VIEW: &'static str = "depth-main_light_view";
-    pub const RES_LIGHT_PROJ: &'static str = "depth-main_light_proj";
 
-    pub fn new(device: &Arc<Device>) -> Self {
+    pub fn new(device: &Arc<Device>, registry: &mut StageRegistry) -> Self {
         let depth_render_pass = device
             .create_render_pass(
                 &[Attachment {
@@ -130,22 +112,6 @@ impl DepthStage {
             )
             .unwrap();
 
-        let shadow_map_render_pass = device
-            .create_render_pass(
-                &[Attachment {
-                    format: Format::D32_FLOAT,
-                    init_layout: ImageLayout::UNDEFINED,
-                    final_layout: ImageLayout::SHADER_READ,
-                    load_store: LoadStore::InitClearFinalStore,
-                }],
-                &[Subpass::new().with_depth(AttachmentRef {
-                    index: 0,
-                    layout: ImageLayout::DEPTH_STENCIL_ATTACHMENT,
-                })],
-                &[],
-            )
-            .unwrap();
-
         // Depth pyramid pipeline
         // -----------------------------------------------------------------------------------------------------------------
         let depth_pyramid_compute = device
@@ -182,325 +148,15 @@ impl DepthStage {
             depth_pyramid_pipeline,
             depth_sampler,
             cull_pipeline,
-            shadow_map_render_pass,
-            depth_write_pipe: u32::MAX,
-            translucency_depths_pipe: u32::MAX,
-            shadow_map_pipe: u32::MAX,
-            frame_infos_indices: vec![],
-            last_light_proj: Default::default(),
-            last_light_view: Default::default(),
+            depth_write_pipe: registry.pipeline_kind(),
+            translucency_depths_pipe: registry.pipeline_kind(),
         }
-    }
-
-    fn record_depth_cmd_lists(
-        &mut self,
-        depth_cls: &mut [CmdList],
-        depth_translucency_cls: &mut [CmdList],
-        framebuffer: &Framebuffer,
-        ctx: &StageContext,
-    ) -> Vec<CullObject> {
-        let mat_pipelines = ctx.material_pipelines;
-        let object_count = ctx.ordered_entities.len();
-        let draw_count_step = object_count / depth_cls.len() + 1;
-        let cull_objects = Mutex::new(Vec::<CullObject>::with_capacity(object_count));
-
-        let proj_mat = ctx.active_camera.projection();
-        let view_mat = camera::create_view_matrix(&ctx.relative_camera_pos, ctx.active_camera.rotation());
-        let frustum = Frustum::new(&(proj_mat * view_mat));
-
-        depth_cls
-            .par_iter_mut()
-            .zip(depth_translucency_cls)
-            .enumerate()
-            .for_each(|(i, (cl_sol, cl_trans))| {
-                let mut curr_cull_objects = Vec::with_capacity(draw_count_step);
-
-                cl_sol
-                    .begin_secondary_graphics(false, &self.depth_render_pass, 0, Some(framebuffer))
-                    .unwrap();
-                cl_trans
-                    .begin_secondary_graphics(false, &self.depth_render_pass, 1, Some(framebuffer))
-                    .unwrap();
-
-                for j in 0..draw_count_step {
-                    let entity_index = i * draw_count_step + j;
-                    if entity_index >= object_count {
-                        break;
-                    }
-
-                    let renderable_id = ctx.ordered_entities[entity_index];
-                    let entry = ctx.storage.entry(&renderable_id).unwrap();
-
-                    let (Some(h_cache), Some(render_config), Some(vertex_mesh)) = (
-                        entry.get::<HierarchyCacheC>(),
-                        entry.get::<MeshRenderConfigC>(),
-                        ctx.curr_vertex_meshes.get(&renderable_id),
-                    ) else {
-                        continue;
-                    };
-
-                    if render_config.render_layer != RenderLayer::Main
-                        || !h_cache.active
-                        || vertex_mesh.is_empty()
-                    {
-                        continue;
-                    }
-
-                    if let Some(sphere) = vertex_mesh.sphere() {
-                        let center = sphere.center() + h_cache.position_f32();
-                        let radius = sphere.radius() * h_cache.scale.max();
-                        let max_dist = ctx.fog_end + radius;
-
-                        if (ctx.fog_end > 0.0
-                            && (center - ctx.relative_camera_pos).norm_squared() >= max_dist * max_dist)
-                            || !frustum.is_sphere_visible(&center, radius)
-                        {
-                            continue;
-                        }
-
-                        curr_cull_objects.push(CullObject {
-                            sphere: Vec4::new(center.x, center.y, center.z, radius),
-                            id: entity_index as u32,
-                        });
-                    } else {
-                        curr_cull_objects.push(CullObject {
-                            sphere: Default::default(),
-                            id: entity_index as u32,
-                        });
-                    }
-
-                    let Some(mat_pipeline) = mat_pipelines.get(render_config.mat_pipeline as usize) else {
-                        continue;
-                    };
-                    let renderable = &ctx.renderables[&renderable_id];
-
-                    let (cl, pipeline_id) = if render_config.translucent {
-                        (&mut *cl_trans, self.translucency_depths_pipe)
-                    } else {
-                        (&mut *cl_sol, self.depth_write_pipe)
-                    };
-                    let pipeline = mat_pipeline.get_pipeline(pipeline_id).unwrap();
-                    let signature = pipeline.signature();
-                    cl.bind_pipeline(pipeline);
-
-                    let descriptors = compose_descriptor_sets(
-                        ctx.g_per_frame_in,
-                        mat_pipeline.per_frame_desc,
-                        renderable.descriptor_sets[GENERAL_OBJECT_DESCRIPTOR_IDX],
-                    );
-
-                    cl.bind_graphics_inputs(
-                        signature,
-                        0,
-                        &descriptors,
-                        &[
-                            self.frame_infos_indices[0] as u32 * ctx.per_frame_ub.element_size() as u32,
-                            renderable.uniform_buf_index as u32
-                                * ctx.uniform_buffer_basic.element_size() as u32,
-                        ],
-                    );
-
-                    cl.bind_and_draw_vertex_mesh(vertex_mesh);
-                }
-
-                cl_sol.end().unwrap();
-                cl_trans.end().unwrap();
-
-                cull_objects.lock().extend(curr_cull_objects);
-            });
-
-        cull_objects.into_inner()
-    }
-
-    fn record_main_shadow_map_cmd_lists(
-        &self,
-        cls: &mut [CmdList],
-        framebuffer: &Framebuffer,
-        ctx: &StageContext,
-        proj_view: &Mat4,
-    ) {
-        let mat_pipelines = ctx.material_pipelines;
-        let object_count = ctx.ordered_entities.len();
-        let draw_count_step = object_count / cls.len() + 1;
-        let frustum = Frustum::new(proj_view);
-
-        cls.par_iter_mut().enumerate().for_each(|(i, cl)| {
-            cl.begin_secondary_graphics(false, framebuffer.render_pass(), 0, Some(framebuffer))
-                .unwrap();
-
-            for j in 0..draw_count_step {
-                let entity_index = i * draw_count_step + j;
-                if entity_index >= object_count {
-                    break;
-                }
-
-                let renderable_id = ctx.ordered_entities[entity_index];
-                let entry = ctx.storage.entry(&renderable_id).unwrap();
-
-                let (Some(h_cache), Some(render_config), Some(vertex_mesh)) = (
-                    entry.get::<HierarchyCacheC>(),
-                    entry.get::<MeshRenderConfigC>(),
-                    ctx.curr_vertex_meshes.get(&renderable_id),
-                ) else {
-                    continue;
-                };
-
-                if render_config.render_layer != RenderLayer::Main
-                    || !h_cache.active
-                    || render_config.translucent
-                    || vertex_mesh.is_empty()
-                {
-                    continue;
-                }
-
-                if let Some(sphere) = vertex_mesh.sphere() {
-                    let center = sphere.center() + h_cache.position_f32();
-                    let radius = sphere.radius() * h_cache.scale.max();
-
-                    if !frustum.is_sphere_visible(&center, radius) {
-                        continue;
-                    }
-                }
-
-                let Some(mat_pipeline) = mat_pipelines.get(render_config.mat_pipeline as usize) else {
-                    continue;
-                };
-                let renderable = &ctx.renderables[&renderable_id];
-
-                let pipeline = mat_pipeline.get_pipeline(self.shadow_map_pipe).unwrap();
-                let signature = pipeline.signature();
-                cl.bind_pipeline(pipeline);
-
-                let descriptors = compose_descriptor_sets(
-                    ctx.g_per_frame_in,
-                    mat_pipeline.per_frame_desc,
-                    renderable.descriptor_sets[GENERAL_OBJECT_DESCRIPTOR_IDX],
-                );
-
-                cl.bind_graphics_inputs(
-                    signature,
-                    0,
-                    &descriptors,
-                    &[
-                        self.frame_infos_indices[1] as u32 * ctx.per_frame_ub.element_size() as u32,
-                        renderable.uniform_buf_index as u32 * ctx.uniform_buffer_basic.element_size() as u32,
-                    ],
-                );
-
-                cl.bind_and_draw_vertex_mesh(vertex_mesh);
-            }
-
-            cl.end().unwrap();
-        });
-    }
-
-    fn gen_shadow_maps(&mut self, cl: &mut CmdList, resources: &ResourceManagementScope, ctx: &StageContext) {
-        let available_threads = rayon::current_num_threads();
-        let cmd_lists = resources.request_cmd_lists(
-            "depth-main_shadow_map_cl",
-            CmdListParams::secondary(QueueType::Graphics).with_count(available_threads),
-        );
-
-        // TODO: may be extract this to renderer settings
-        let shadow_map_size = (1024, 1024);
-
-        let main_shadow_map = resources.request_image(
-            Self::RES_MAIN_SHADOW_MAP,
-            ImageParams::d2(
-                Format::D32_FLOAT,
-                ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | ImageUsageFlags::SAMPLED,
-                shadow_map_size,
-            ),
-        );
-
-        let main_shadow_framebuffer = resources.request(
-            "depth-main_shadow_fb",
-            (main_shadow_map,),
-            |(main_shadow_map,), _| {
-                self.shadow_map_render_pass
-                    .create_framebuffer(
-                        shadow_map_size,
-                        &[(0, ImageMod::OverrideImage(Arc::clone(main_shadow_map)))],
-                    )
-                    .unwrap()
-            },
-        );
-
-        self.record_main_shadow_map_cmd_lists(
-            &mut cmd_lists.lock(),
-            &main_shadow_framebuffer,
-            ctx,
-            &(self.last_light_proj * self.last_light_view),
-        );
-
-        // Render solid objects for each cascade
-        cl.begin_label("shadow_map");
-        cl.begin_render_pass(
-            &self.shadow_map_render_pass,
-            &main_shadow_framebuffer,
-            &[ClearValue::Depth(0.0)],
-            true,
-        );
-        cl.execute_secondary(cmd_lists.lock().iter());
-        cl.end_render_pass();
-        cl.end_label();
-
-        resources.create(Self::RES_LIGHT_PROJ, Arc::new(self.last_light_proj));
-        resources.create(Self::RES_LIGHT_VIEW, Arc::new(self.last_light_view));
     }
 }
 
 impl RenderStage for DepthStage {
     fn name(&self) -> &'static str {
         "depth_pass"
-    }
-
-    fn num_pipeline_kinds(&self) -> u32 {
-        2
-    }
-
-    fn num_per_frame_infos(&self) -> u32 {
-        // 1 + 1 // main depth map + main shadow depth map
-        1
-    }
-
-    fn setup(&mut self, pipeline_kinds: &[PipelineKindId]) {
-        self.depth_write_pipe = pipeline_kinds[0];
-        self.translucency_depths_pipe = pipeline_kinds[1];
-        // self.shadow_map_pipe = pipeline_kinds[2];
-    }
-
-    fn update_frame_infos(
-        &mut self,
-        _infos: &mut [FrameInfo],
-        frame_infos_indices: &[usize],
-        ctx: &FrameContext,
-    ) {
-        self.frame_infos_indices = frame_infos_indices.to_vec();
-
-        let light_proj = glm::ortho_rh_zo(-256.0, 256.0, -256.0, 256.0, 512.0, 0.0);
-        let light_view = glm::look_at_rh(
-            &(ctx.relative_camera_pos + glm::vec3(0.0, 256.0, 0.0).component_mul(&(-ctx.main_light_dir))),
-            &ctx.relative_camera_pos,
-            &Vec3::new(0.0002324, 0.99922454, 0.0006574),
-        );
-        // let light_proj_view = light_proj * light_view;
-
-        // let shadow_info = &mut infos[frame_infos_indices[1]];
-        // shadow_info.camera = CameraInfo {
-        //     pos: Default::default(), // TODO
-        //     dir: Default::default(), // TODO
-        //     proj: light_proj,
-        //     view: light_view,
-        //     view_inverse: Default::default(), // TODO
-        //     proj_view: light_proj_view,
-        //     z_near: 0.0,
-        //     fovy: 0.0,
-        // };
-        // shadow_info.frame_size = glm::vec2(1024, 1024);
-
-        self.last_light_proj = light_proj;
-        self.last_light_view = light_view;
     }
 
     fn register_pipeline_kind(&self, params: MaterialPipelineParams, pipeline_set: &mut MaterialPipelineSet) {
@@ -533,27 +189,9 @@ impl RenderStage for DepthStage {
                 spec_consts: &[],
             },
         );
-        // pipeline_set.prepare_pipeline(
-        //     self.shadow_map_pipe,
-        //     &PipelineConfig {
-        //         render_pass: &self.shadow_map_render_pass,
-        //         signature: &depth_signature,
-        //         subpass_index: 0,
-        //         cull: params.cull,
-        //         blend_attachments: &[],
-        //         depth_test: true,
-        //         depth_write: true,
-        //         spec_consts: &[],
-        //     },
-        // );
     }
 
-    fn run(
-        &mut self,
-        cl: &mut CmdList,
-        resources: &ResourceManagementScope,
-        ctx: &StageContext,
-    ) -> StageRunResult {
+    fn run(&mut self, cl: &mut CmdList, resources: &ResourceManagementScope, ctx: &FrameView) {
         let available_threads = rayon::current_num_threads();
 
         let depth_cmd_lists = resources.request_cmd_lists(
@@ -689,24 +327,24 @@ impl RenderStage for DepthStage {
 
         unsafe {
             self.device.update_descriptor_set(
-                ctx.g_per_frame_in,
+                ctx.per_frame_set,
                 &[
-                    ctx.g_per_frame_pool.create_binding(
+                    ctx.per_frame_pool.create_binding(
                         shader_ids::BINDING_TRANSPARENCY_DEPTHS,
                         0,
                         BindingRes::Buffer(translucency_depths_image.handle()),
                     ),
-                    ctx.g_per_frame_pool.create_binding(
+                    ctx.per_frame_pool.create_binding(
                         shader_ids::BINDING_TRANSPARENCY_COLORS,
                         0,
                         BindingRes::Image(Arc::clone(&translucency_colors_image), None, ImageLayout::GENERAL),
                     ),
-                    ctx.g_per_frame_pool.create_binding(
+                    ctx.per_frame_pool.create_binding(
                         shader_ids::BINDING_SOLID_DEPTHS,
                         0,
                         BindingRes::Image(Arc::clone(&depth_image), None, ImageLayout::DEPTH_STENCIL_READ),
                     ),
-                    ctx.g_per_frame_pool.create_binding(
+                    ctx.per_frame_pool.create_binding(
                         shader_ids::BINDING_SCENE_DEPTH,
                         0,
                         BindingRes::Image(
@@ -778,19 +416,34 @@ impl RenderStage for DepthStage {
             )
         };
 
-        let cull_objects = self.record_depth_cmd_lists(
+        SplitPass {
+            render_pass: &self.depth_render_pass,
+            framebuffer: &framebuffer,
+            solid_pipe: self.depth_write_pipe,
+            translucent_pipe: self.translucency_depths_pipe,
+        }
+        .record(
             &mut depth_cmd_lists.lock(),
             &mut translucency_depths_cmd_lists.lock(),
-            &framebuffer,
+            &ctx.draw_list.main,
+            |_| true,
             ctx,
         );
+
+        let cull_objects: Vec<_> = ctx
+            .draw_list
+            .main
+            .iter()
+            .map(|item| CullObject {
+                sphere: item.sphere,
+                id: item.entity_index,
+            })
+            .collect();
         let n_frustum_visible_objects = cull_objects.len();
 
         cull_host_buffer.lock().write(0, &cull_objects);
 
         // ----------------------------------------------------------------------------------
-
-        cl.begin(true).unwrap();
 
         if resources.was_created(Self::RES_TRANSLUCENCY_DEPTHS_IMAGE) {
             // Fill closest depths with the farthest value (z is reversed). Afterwards the
@@ -859,10 +512,6 @@ impl RenderStage for DepthStage {
         cl.execute_secondary(translucency_depths_cmd_lists.lock().iter());
         cl.end_render_pass();
         cl.end_label();
-
-        // Render main shadow map
-        // ----------------------------------------------------------------------------------------
-        // self.gen_shadow_maps(cl, resources, ctx);
 
         // Build depth pyramid
         // ----------------------------------------------------------------------------------------
@@ -984,9 +633,5 @@ impl RenderStage for DepthStage {
             0,
             object_count as u64,
         );
-
-        cl.end().unwrap();
-
-        StageRunResult::new()
     }
 }

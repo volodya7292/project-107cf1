@@ -62,7 +62,6 @@ pub struct Engine {
     last_fullscreen: bool,
     ui_scale: Cell<f32>,
     last_ui_scale: f32,
-    curr_mode_refresh_rate: u32,
     curr_statistics: EngineStatistics,
     module_manager: RefCell<ModuleManager>,
     callbacks: RefCell<Vec<Box<dyn FnOnce(&EngineContext, f64)>>>,
@@ -139,7 +138,6 @@ impl Engine {
             last_fullscreen: false,
             ui_scale: Cell::new(1.0),
             last_ui_scale: 1.0,
-            curr_mode_refresh_rate: 60,
             curr_statistics: Default::default(),
             module_manager: Default::default(),
             callbacks: RefCell::new(vec![]),
@@ -225,9 +223,6 @@ impl ApplicationHandler for Engine {
         // we don't use StartCause::Init here as it stalls the process if initialization panics
         if cause == winit::event::StartCause::Poll && self.initialized == false {
             let main_window = (self.create_window_fn)(event_loop);
-
-            let curr_monitor = main_window.current_monitor().unwrap();
-            let _curr_mode_refresh_rate = curr_monitor.refresh_rate_millihertz().unwrap() / 1000;
 
             self.main_window = Some(RefCell::new(main_window));
             self.refresh_sizing_info(false);

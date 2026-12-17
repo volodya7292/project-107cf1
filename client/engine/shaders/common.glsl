@@ -51,11 +51,6 @@ struct Camera {
     float fovy;
 };
 
-struct LightInfo {
-    mat4 proj_view;
-    vec4 dir;
-};
-
 struct FrameInfo {
     Camera camera;
     vec4 main_light_dir;

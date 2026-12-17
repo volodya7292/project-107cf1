@@ -60,14 +60,12 @@ basis-universal = "0.3"
 winit = { version = "0.30", features = ["serde"] }
 rusttype = "0.9"
 unicode-normalization = "0.1"
-bitvec = "1.1"
 gltf = { version = "1.4", features = ["utils"], default-features = false }
 ash = "0.37"
 raw-window-handle = "0.6"
 spirv-cross2 = { version = "0.7", features = [
     "glsl",
 ], default-features = false }
-generational-arena = "0.2"
 by_address = "1.2"
 bytemuck = { version = "1", features = ["derive"] }
 bindgen = "0.73"

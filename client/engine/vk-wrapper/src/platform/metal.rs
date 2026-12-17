@@ -10,7 +10,6 @@ pub type CAMetalLayer = *mut AnyObject;
 pub enum Layer {
     Existing(CAMetalLayer),
     Allocated(CAMetalLayer),
-    None,
 }
 
 pub unsafe fn metal_layer_from_handle(handle: AppKitWindowHandle) -> Layer {

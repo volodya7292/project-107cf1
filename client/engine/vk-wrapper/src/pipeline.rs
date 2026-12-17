@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
-use crate::{Device, Format, PipelineSignature, RenderPass};
+use crate::{Device, PipelineSignature, RenderPass};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PipelineStageFlags(pub(crate) vk::PipelineStageFlags);
@@ -210,7 +210,6 @@ impl Default for AttachmentColorBlend {
 pub enum PipelineOutputInfo {
     None,
     RenderPass { pass: Arc<RenderPass>, subpass: u32 },
-    DynamicRender(Vec<Format>),
 }
 
 impl PipelineOutputInfo {
@@ -218,7 +217,6 @@ impl PipelineOutputInfo {
         match self {
             PipelineOutputInfo::None => 0,
             PipelineOutputInfo::RenderPass { pass, subpass } => pass.subpasses[*subpass as usize].color.len(),
-            PipelineOutputInfo::DynamicRender(formats) => formats.len(),
         }
     }
 }

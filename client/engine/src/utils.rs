@@ -5,7 +5,6 @@ pub mod wsi;
 
 use crate::module::main_renderer::vertex_mesh::{AttributesImpl, VertexNormalImpl, VertexPositionImpl};
 use common::glm::{self, Vec3};
-use std::mem;
 
 /// Calculate interpolated normals using neighbour triangles.
 pub fn calc_smooth_mesh_normals<T>(vertices: &mut [T], indices: &[u32])

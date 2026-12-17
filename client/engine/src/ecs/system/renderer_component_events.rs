@@ -1,11 +1,10 @@
 use crate::ecs::component::MeshRenderConfigC;
 use crate::ecs::component::render_config::GPUResource;
 use crate::ecs::component::uniform_data::BASIC_UNIFORM_BLOCK_MAX_SIZE;
+use crate::module::main_renderer::frame_ring::{DeferredRelease, ReleaseQueue};
 use crate::module::main_renderer::material_pipeline::MaterialPipelineSet;
-use crate::module::main_renderer::resources::{
-    GENERAL_OBJECT_DESCRIPTOR_IDX, Renderable, RetiredRenderables,
-};
-use crate::module::main_renderer::{BufferUpdate, BufferUpdate1, ImageUpdate};
+use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, Renderable};
+use crate::module::main_renderer::upload::{BufferUpdate, BufferWrite, ImageWrite};
 use crate::module::scene::change_manager::{ChangeType, ComponentChange};
 use common::types::HashMap;
 use entity_data::{EntityId, SystemAccess, SystemHandler};
@@ -28,7 +27,7 @@ pub(crate) struct RenderConfigComponentEvents<'a> {
     pub uniform_buffer_basic: &'a DeviceBuffer,
     pub uniform_buffer_offsets: &'a mut IndexPool,
     /// Old descriptor sets and resources may still be used by a frame in flight.
-    pub retired: &'a mut RetiredRenderables,
+    pub retired: &'a ReleaseQueue,
     pub run_time: f64,
 }
 
@@ -74,7 +73,7 @@ impl RenderConfigComponentEvents<'_> {
                     let buffer_handle = res.acquire_buffer(device).unwrap();
 
                     if let Some(data) = res.new_source_data.lock().take() {
-                        buffer_updates.push(BufferUpdate::WithOffset(BufferUpdate1 {
+                        buffer_updates.push(BufferUpdate::Write(BufferWrite {
                             buffer: buffer_handle,
                             dst_offset: 0,
                             data: data.into(),
@@ -90,10 +89,9 @@ impl RenderConfigComponentEvents<'_> {
                     let image = res.acquire_image(device).unwrap();
 
                     if let Some(data) = res.new_source_data.lock().take() {
-                        buffer_updates.push(BufferUpdate::Image(ImageUpdate {
-                            image: Arc::clone(&image),
-                            data,
-                        }));
+                        // A new source replaces the whole image
+                        buffer_updates.push(BufferUpdate::InitImage(Arc::clone(&image)));
+                        buffer_updates.push(BufferUpdate::Image(ImageWrite::full(Arc::clone(&image), data)));
                     };
                     new_binding_updates.push(object_desc_pool.create_binding(
                         *binding_id,
@@ -117,21 +115,19 @@ impl RenderConfigComponentEvents<'_> {
 
     /// Defers freeing until the frames that may use the renderable have finished.
     /// A set is never rewritten in place: under MoltenVK that would corrupt pending frames.
-    fn renderer_comp_removed(
-        renderable: &mut Renderable,
-        retired: &mut RetiredRenderables,
-        keep_uniform: bool,
-    ) {
-        retired.desc_sets.push((
-            renderable.mat_pipeline,
-            renderable.descriptor_sets[GENERAL_OBJECT_DESCRIPTOR_IDX],
-        ));
-        retired
-            .resources
-            .extend(mem::take(&mut renderable.bound_resources));
+    fn renderer_comp_removed(renderable: &mut Renderable, retired: &ReleaseQueue, keep_uniform: bool) {
+        retired.push(DeferredRelease::DescriptorSet {
+            mat_pipeline: renderable.mat_pipeline,
+            set: renderable.descriptor_sets[GENERAL_OBJECT_DESCRIPTOR_IDX],
+        });
+        retired.extend(
+            mem::take(&mut renderable.bound_resources)
+                .into_iter()
+                .map(DeferredRelease::Resource),
+        );
 
         if !keep_uniform {
-            retired.uniform_indices.push(renderable.uniform_buf_index);
+            retired.push(DeferredRelease::UniformIndex(renderable.uniform_buf_index));
         }
     }
 }

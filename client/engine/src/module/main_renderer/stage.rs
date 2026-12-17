@@ -1,128 +1,114 @@
-use crate::module::main_renderer::FrameInfo;
 use crate::module::main_renderer::camera::{OrthoCamera, PerspectiveCamera};
+use crate::module::main_renderer::draw_list::DrawList;
+use crate::module::main_renderer::gpu_types::FrameInfo;
 use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, PipelineKindId};
 use crate::module::main_renderer::resource_manager::ResourceManagementScope;
-use crate::module::main_renderer::resources::{MaterialPipelineParams, Renderable};
-use crate::module::main_renderer::vertex_mesh::RawVertexMesh;
+use crate::module::main_renderer::resources::MaterialPipelineParams;
 use common::glm::Vec3;
-use common::types::HashMap;
-use entity_data::{EntityId, EntityStorage};
-use std::any::{Any, TypeId};
+use entity_data::EntityId;
 use std::sync::Arc;
-use vk_wrapper::{
-    CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, QueueType, Semaphore, SignalSemaphore, Swapchain,
-    SwapchainImage, WaitSemaphore,
-};
+use vk_wrapper::{CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, Swapchain, SwapchainImage};
 
 pub mod compose;
 pub mod depth;
 pub mod g_buffer;
 pub mod post_process;
-pub mod present_queue_transition;
 
-pub(crate) struct StageContext<'a> {
-    pub storage: &'a EntityStorage,
-    pub material_pipelines: &'a [MaterialPipelineSet],
+/// Everything the stages read while a frame is prepared and recorded.
+pub(crate) struct FrameView<'a> {
     pub ordered_entities: &'a [EntityId],
+    pub draw_list: &'a DrawList<'a>,
     pub active_camera: &'a PerspectiveCamera,
+    pub overlay_camera: &'a OrthoCamera,
     pub relative_camera_pos: Vec3,
-    pub main_light_dir: Vec3,
-    pub fog_end: f32,
-    pub curr_vertex_meshes: &'a HashMap<EntityId, Arc<RawVertexMesh>>,
-    pub renderables: &'a HashMap<EntityId, Renderable>,
-    pub g_per_frame_pool: &'a DescriptorPool,
-    /// The current slot's set.
-    pub g_per_frame_in: DescriptorSet,
+    pub per_frame_pool: &'a DescriptorPool,
+    /// The current slot's per-frame set.
+    pub per_frame_set: DescriptorSet,
     /// Slot of the frame being recorded, for state the CPU keeps per frame in flight.
     pub frame_slot: usize,
     pub per_frame_ub: &'a DeviceBuffer,
-    pub uniform_buffer_basic: &'a DeviceBuffer,
     /// Size of the scene images.
     pub render_size: (u32, u32),
     /// Size of the swapchain images; the UI overlay and the final output use it.
     pub surface_size: (u32, u32),
     pub swapchain: &'a Arc<Swapchain>,
-    pub render_sw_image: &'a SwapchainImage,
+    pub sw_image: &'a SwapchainImage,
 }
 
-pub(crate) struct FrameContext<'a> {
-    pub active_camera: &'a PerspectiveCamera,
-    pub overlay_camera: &'a OrthoCamera,
-    pub relative_camera_pos: Vec3,
-    pub main_light_dir: Vec3,
+impl FrameView<'_> {
+    /// Dynamic offset of a frame info in `per_frame_ub`.
+    pub fn frame_info_offset(&self, slot: FrameInfoSlot) -> u32 {
+        (slot.0 * self.per_frame_ub.element_size() as usize) as u32
+    }
 }
 
-pub struct StageRunResult {
-    /// The stage waits for these semaphores before execution.
-    pub(crate) wait_semaphores: Vec<WaitSemaphore>,
-    pub(crate) signal_semaphores: Vec<SignalSemaphore>,
+/// Index of a [FrameInfo] in the per-frame uniform buffer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrameInfoSlot(usize);
+
+impl FrameInfoSlot {
+    /// The main camera's frame info; shaders that bind the buffer without an offset read it.
+    pub const MAIN: Self = Self(0);
 }
 
-impl StageRunResult {
-    fn new() -> Self {
+/// Hands out pipeline kinds and frame infos to the stages while they are created.
+pub(crate) struct StageRegistry {
+    n_pipeline_kinds: u32,
+    n_frame_infos: usize,
+}
+
+impl StageRegistry {
+    pub fn new() -> Self {
         Self {
-            wait_semaphores: vec![],
-            signal_semaphores: vec![],
+            n_pipeline_kinds: 0,
+            n_frame_infos: 1,
         }
     }
 
-    pub fn with_wait_semaphores(mut self, semaphores: Vec<WaitSemaphore>) -> Self {
-        self.wait_semaphores = semaphores;
-        self
+    pub fn pipeline_kind(&mut self) -> PipelineKindId {
+        self.n_pipeline_kinds += 1;
+        PipelineKindId::new(self.n_pipeline_kinds - 1)
     }
 
-    pub fn with_signal_semaphores(mut self, semaphores: Vec<SignalSemaphore>) -> Self {
-        self.signal_semaphores = semaphores;
-        self
+    /// A frame info besides [FrameInfoSlot::MAIN]; the owning stage fills it in
+    /// [RenderStage::update_frame_infos].
+    pub fn frame_info(&mut self) -> FrameInfoSlot {
+        self.n_frame_infos += 1;
+        FrameInfoSlot(self.n_frame_infos - 1)
+    }
+
+    pub fn n_frame_infos(&self) -> usize {
+        self.n_frame_infos
     }
 }
 
-pub type RenderStageId = TypeId;
+impl std::ops::Index<FrameInfoSlot> for [FrameInfo] {
+    type Output = FrameInfo;
 
-pub(crate) trait RenderStage: Any + Send + Sync + 'static {
+    fn index(&self, slot: FrameInfoSlot) -> &FrameInfo {
+        &self[slot.0]
+    }
+}
+
+impl std::ops::IndexMut<FrameInfoSlot> for [FrameInfo] {
+    fn index_mut(&mut self, slot: FrameInfoSlot) -> &mut FrameInfo {
+        &mut self[slot.0]
+    }
+}
+
+pub(crate) trait RenderStage: Send + Sync + 'static {
     fn name(&self) -> &'static str;
-    fn queue_type(&self) -> QueueType {
-        QueueType::Graphics
-    }
-    fn num_pipeline_kinds(&self) -> u32 {
-        0
-    }
-    fn num_per_frame_infos(&self) -> u32 {
-        0
-    }
 
-    /// Recorded `CmdList` of this gpu_executor is run on GPU
-    /// only after the returned dependencies have been completed.
-    fn execution_dependencies(&self) -> Vec<RenderStageId> {
-        vec![]
-    }
-    /// [RenderStage::run] will be called
-    /// only after the returned dependencies have been submitted and completed.
-    fn record_dependencies(&self) -> Vec<RenderStageId> {
-        vec![]
-    }
-
-    fn setup(&mut self, _pipeline_kinds: &[PipelineKindId]) {}
     fn register_pipeline_kind(
         &self,
         _params: MaterialPipelineParams,
         _material_pipeline_set: &mut MaterialPipelineSet,
     ) {
     }
-    /// Updates requested ([Self::num_per_frame_infos]) frame infos.
-    fn update_frame_infos(
-        &mut self,
-        _infos: &mut [FrameInfo],
-        _frame_infos_indices: &[usize],
-        _ctx: &FrameContext,
-    ) {
-    }
+    /// Fills the frame infos this stage got from the [StageRegistry]. They start as a copy of the main one.
+    fn update_frame_infos(&self, _infos: &mut [FrameInfo], _view: &FrameView) {}
 
-    /// Records a `CmdList` for this gpu_executor.
-    fn run(
-        &mut self,
-        cmd_list: &mut CmdList,
-        resources: &ResourceManagementScope,
-        ctx: &StageContext,
-    ) -> StageRunResult;
+    /// Records the stage's commands into `cl`, which the stage manager begins and ends.
+    /// The stage runs on the GPU after the previous stage has finished.
+    fn run(&mut self, cl: &mut CmdList, resources: &ResourceManagementScope, view: &FrameView);
 }

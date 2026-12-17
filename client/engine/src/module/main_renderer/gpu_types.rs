@@ -1,0 +1,224 @@
+use crate::module::main_renderer::constants::{
+    COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, TEXTURE_ID_NONE,
+};
+use crate::module::ui::color::Color;
+use common::glm::{Mat4, U32Vec4, UVec2, Vec2, Vec4};
+use lazy_static::lazy_static;
+use vk_wrapper::{
+    BindingLoc, BindingType, DescriptorSet, ShaderBinding, ShaderBindingDescription, ShaderStageFlags,
+};
+
+/// A material channel: a texture in the atlas or a constant color.
+#[derive(Copy, Clone)]
+pub enum MatComponent {
+    Texture(u16),
+    Color(Color),
+}
+
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(crate) struct CameraInfo {
+    pub(crate) pos: Vec4,
+    pub(crate) dir: Vec4,
+    pub(crate) proj: Mat4,
+    pub(crate) view: Mat4,
+    pub(crate) view_inverse: Mat4,
+    pub(crate) proj_view: Mat4,
+    pub(crate) z_near: f32,
+    pub(crate) fovy: f32,
+}
+
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(crate) struct FrameInfo {
+    pub(crate) camera: CameraInfo,
+    pub(crate) main_light_dir: Vec4,
+    pub(crate) atlas_info: U32Vec4,
+    pub(crate) frame_size: UVec2,
+    pub(crate) surface_size: UVec2,
+    pub(crate) scale_factor: f32,
+    pub(crate) time: f32,
+    pub(crate) fog_distance: Vec2,
+}
+
+/// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the
+/// world-space anti-tiling projection. For pixel art and sprites.
+pub const MATERIAL_FLAG_UV_MAPPED: u32 = 1;
+/// Fragments whose diffuse alpha is below `CUTOUT_ALPHA_THRESHOLD` are discarded (foliage, plants).
+pub const MATERIAL_FLAG_CUTOUT: u32 = 2;
+/// Shades upward faces as a waving liquid surface; goes with vertices marked as waving.
+pub const MATERIAL_FLAG_WAVES: u32 = 4;
+
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct MaterialInfo {
+    pub(crate) diffuse_tex_id: u32,
+    pub(crate) specular_tex_id: u32,
+    pub(crate) normal_tex_id: u32,
+    /// `MATERIAL_FLAG_*` bits; mirrors `Material::flags` in `common.glsl`.
+    pub(crate) flags: u32,
+    pub(crate) diffuse: Vec4,
+    pub(crate) specular: Vec4,
+    pub(crate) emission: Vec4,
+}
+
+impl MaterialInfo {
+    pub fn new(
+        diffuse: MatComponent,
+        specular: MatComponent,
+        normal_tex_id: u16,
+        emission: Vec4,
+    ) -> MaterialInfo {
+        let mut info = MaterialInfo {
+            diffuse_tex_id: u32::MAX,
+            specular_tex_id: u32::MAX,
+            normal_tex_id: if normal_tex_id == TEXTURE_ID_NONE {
+                u32::MAX
+            } else {
+                normal_tex_id as u32
+            },
+            flags: 0,
+            diffuse: Default::default(),
+            specular: Default::default(),
+            emission,
+        };
+
+        match diffuse {
+            MatComponent::Texture(id) => info.diffuse_tex_id = id as u32,
+            MatComponent::Color(col) => info.diffuse = col.into_raw_linear(),
+        }
+        match specular {
+            MatComponent::Texture(id) => info.specular_tex_id = id as u32,
+            MatComponent::Color(col) => info.specular = col.into_raw_linear(),
+        }
+
+        info
+    }
+
+    pub fn with_flags(mut self, flags: u32) -> Self {
+        self.flags = flags;
+        self
+    }
+}
+
+lazy_static! {
+    pub(crate) static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 10] = [
+        // Per frame info
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_FRAME_INFO),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::VERTEX | ShaderStageFlags::PIXEL,
+                binding_type: BindingType::UNIFORM_BUFFER_DYNAMIC,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Material buffer
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_MATERIAL_BUFFER),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::STORAGE_BUFFER,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Albedo atlas
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_ALBEDO_ATLAS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::SAMPLED_IMAGE,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Specular atlas
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_SPECULAR_ATLAS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::SAMPLED_IMAGE,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Normal atlas
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_NORMAL_ATLAS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::SAMPLED_IMAGE,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Translucency depths (only used in translucency passes)
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_TRANSPARENCY_DEPTHS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::STORAGE_BUFFER,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Translucency colors (only used in translucency passes)
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_TRANSPARENCY_COLORS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::STORAGE_IMAGE,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Solid depths attachment (only used in translucency depths pass)
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_SOLID_DEPTHS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::INPUT_ATTACHMENT,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Scene depth texture (sampled by overlay shaders)
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_SCENE_DEPTH),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::SAMPLED_IMAGE,
+                count: 1,
+            }.auto_describe(),
+        ),
+        // Per object info
+        (
+            BindingLoc::new(shader_ids::SET_PER_OBJECT, shader_ids::BINDING_OBJECT_INFO),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::VERTEX,
+                binding_type: BindingType::UNIFORM_BUFFER_DYNAMIC,
+                count: 1,
+            }.auto_describe(),
+        ),
+    ];
+}
+
+fn calc_group_count(thread_count: u32, group_size: u32) -> u32 {
+    (thread_count + group_size - 1) / group_size
+}
+
+pub(crate) fn calc_group_count_1d(thread_count: u32) -> u32 {
+    calc_group_count(thread_count, COMPUTE_LOCAL_THREADS_1D)
+}
+
+pub(crate) fn calc_group_count_2d(thread_count: (u32, u32)) -> (u32, u32) {
+    (
+        calc_group_count(thread_count.0, COMPUTE_LOCAL_THREADS_2D),
+        calc_group_count(thread_count.1, COMPUTE_LOCAL_THREADS_2D),
+    )
+}
+
+pub(crate) fn compose_descriptor_sets(
+    per_frame_general: DescriptorSet,
+    per_frame_custom: DescriptorSet,
+    per_object_general: DescriptorSet,
+) -> [DescriptorSet; 3] {
+    let mut v = [DescriptorSet::default(); 3];
+    v[shader_ids::SET_GENERAL_PER_FRAME as usize] = per_frame_general;
+    v[shader_ids::SET_CUSTOM_PER_FRAME as usize] = per_frame_custom;
+    v[shader_ids::SET_PER_OBJECT as usize] = per_object_general;
+    v
+}

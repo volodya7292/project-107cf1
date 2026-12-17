@@ -15,15 +15,15 @@ use crate::{
 };
 use crate::{DEPTH_FORMAT, Sampler};
 use crate::{Fence, PipelineSignature};
-use crate::{LoadStore, RenderPass, Shader};
+use crate::{RenderPass, Shader};
 use crate::{QueryPool, Subpass};
 use ash::vk;
 use ash::vk::Handle;
 use common::parking_lot::Mutex;
 use common::types::HashMap;
 use std::collections::hash_map;
-use std::ffi::{CString, c_void};
-use std::ptr::{self, addr_of};
+use std::ffi::CString;
+use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, atomic};
 use std::{ffi::CStr, marker::PhantomData, mem, slice};
@@ -962,41 +962,16 @@ impl Device {
         let native_attachments: Vec<vk::AttachmentDescription> = attachments
             .iter()
             .map(|info| {
-                let mut native_info = vk::AttachmentDescription::builder()
+                vk::AttachmentDescription::builder()
                     .format(info.format.0)
                     .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(info.load_store.to_native_load())
+                    .store_op(info.load_store.to_native_store())
                     .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                     .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                     .initial_layout(info.init_layout.0)
                     .final_layout(info.final_layout.0)
-                    .build();
-                match info.load_store {
-                    LoadStore::None => {
-                        native_info.load_op = vk::AttachmentLoadOp::DONT_CARE;
-                        native_info.store_op = vk::AttachmentStoreOp::DONT_CARE;
-                    }
-                    LoadStore::InitLoad => {
-                        native_info.load_op = vk::AttachmentLoadOp::LOAD;
-                        native_info.store_op = vk::AttachmentStoreOp::DONT_CARE;
-                    }
-                    LoadStore::InitClear => {
-                        native_info.load_op = vk::AttachmentLoadOp::CLEAR;
-                        native_info.store_op = vk::AttachmentStoreOp::DONT_CARE;
-                    }
-                    LoadStore::FinalStore => {
-                        native_info.load_op = vk::AttachmentLoadOp::DONT_CARE;
-                        native_info.store_op = vk::AttachmentStoreOp::STORE;
-                    }
-                    LoadStore::InitClearFinalStore => {
-                        native_info.load_op = vk::AttachmentLoadOp::CLEAR;
-                        native_info.store_op = vk::AttachmentStoreOp::STORE;
-                    }
-                    LoadStore::InitLoadFinalStore => {
-                        native_info.load_op = vk::AttachmentLoadOp::LOAD;
-                        native_info.store_op = vk::AttachmentStoreOp::STORE;
-                    }
-                }
-                native_info
+                    .build()
             })
             .collect();
 
@@ -1438,7 +1413,7 @@ impl Device {
             (vk::RenderPass::null(), 0)
         };
 
-        let mut create_info = vk::GraphicsPipelineCreateInfo::builder()
+        let create_info = vk::GraphicsPipelineCreateInfo::builder()
             .stages(&stages)
             .vertex_input_state(&vertex_info)
             .input_assembly_state(&input_assembly_info)
@@ -1451,18 +1426,6 @@ impl Device {
             .layout(signature.pipeline_layout)
             .render_pass(native_render_pass)
             .subpass(subpass);
-
-        // Account for dynamic rendering (without renderpass)
-        let dyn_renderer;
-        let dyn_output_native_formats;
-        if let PipelineOutputInfo::DynamicRender(formats) = &output {
-            dyn_output_native_formats = formats.iter().map(|v| v.0).collect::<Vec<_>>();
-            dyn_renderer = vk::PipelineRenderingCreateInfoKHR::builder()
-                .color_attachment_formats(&dyn_output_native_formats)
-                .depth_attachment_format(DEPTH_FORMAT.0)
-                .build();
-            create_info.p_next = addr_of!(dyn_renderer) as *const c_void;
-        }
 
         let pipeline_cache = self.pipeline_cache.lock();
         let native_pipeline = unsafe {

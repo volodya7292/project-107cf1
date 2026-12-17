@@ -4,8 +4,8 @@ pub mod reactive;
 use crate::EngineContext;
 use crate::ecs::component::internal::HierarchyCacheC;
 use crate::ecs::component::ui::{
-    ClipRect, Constraint, ContentFlow, CrossAlign, FlowAlign, Overflow, Padding, Position, RectUniformData,
-    Sizing, UIEventHandlerC, UILayoutC, UILayoutCacheC,
+    ClipRect, Constraint, ContentFlow, CrossAlign, FlowAlign, Padding, Position, RectUniformData, Sizing,
+    UIEventHandlerC, UILayoutC, UILayoutCacheC,
 };
 use crate::ecs::component::{MeshRenderConfigC, SceneEventHandler, TransformC, UniformDataC, VertexMeshC};
 use crate::event::WSIEvent;
@@ -150,7 +150,6 @@ struct ChildFlowSizingInfo {
     max_flow_size: f32,
     relatively_positioned: bool,
     sizing: Sizing,
-    overflow: Overflow,
 }
 
 /// Calculates final size for each child in a flow. Outputs pairs of [EntityId] and corresponding size.
@@ -507,7 +506,6 @@ impl UIRenderer {
                     max_flow_size,
                     relatively_positioned: child_layout.position != Position::Auto,
                     sizing: child_layout.sizing[flow_axis],
-                    overflow: child_layout.overflow[flow_axis],
                 });
             }
 

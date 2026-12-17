@@ -261,6 +261,7 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 )
             };
             let init_render_scale = MainApp::render_scale(ctx.ctx());
+            let init_vsync = MainApp::vsync(ctx.ctx());
             let fullscreen = *ctx.subscribe(&ctx.root_state(&ui_root_states::FULLSCREEN));
 
             remember_state!(ctx, fov_degrees, init_fov);
@@ -269,6 +270,7 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
             remember_state!(ctx, render_distance, init_render_dist);
             remember_state!(ctx, ui_scale, init_ui_scale);
             remember_state!(ctx, render_scale, init_render_scale);
+            remember_state!(ctx, vsync, init_vsync);
 
             stepper_setting(
                 make_static_id!(),
@@ -362,6 +364,15 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     MainApp::render_scale(ctx)
                 },
             );
+
+            height_spacer(make_static_id!(), ctx, 10.0);
+
+            let vsync_state = vsync.state();
+            let on_vsync_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
+                MainApp::set_vsync(!MainApp::vsync(ctx), ctx);
+                vsync_state.update(MainApp::vsync(ctx));
+            });
+            setting_toggle_row(make_static_id!(), ctx, "VSync", *vsync, on_vsync_toggle);
 
             height_spacer(make_static_id!(), ctx, 10.0);
 

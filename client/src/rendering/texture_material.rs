@@ -1,6 +1,6 @@
 use base::procedural_texture::Orientation;
 use common::glm::Vec4;
-use engine::module::main_renderer::material::MatComponent;
+use engine::module::main_renderer::MatComponent;
 use engine::module::main_renderer::{
     MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MaterialInfo, TEXTURE_ID_NONE,
 };

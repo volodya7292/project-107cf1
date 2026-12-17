@@ -105,10 +105,8 @@ impl Instance {
             #[cfg(target_os = "macos")]
             RawWindowHandle::AppKit(handle) => {
                 let layer = unsafe { metal::metal_layer_from_handle(handle) };
-                let layer = match layer {
-                    metal::Layer::Allocated(layer) | metal::Layer::Existing(layer) => layer as *mut _,
-                    _ => return Err(vk::Result::ERROR_INITIALIZATION_FAILED),
-                };
+                let (metal::Layer::Allocated(layer) | metal::Layer::Existing(layer)) = layer;
+                let layer = layer as *mut _;
 
                 let surface_desc = vk::MetalSurfaceCreateInfoEXT::builder().layer(layer);
                 let surface_fn = ash::extensions::ext::MetalSurface::new(&self.entry.ash_entry, &self.native);
@@ -224,7 +222,7 @@ impl Instance {
             // Check extensions
             // ------------------------------------------------------------------------------------
             let available_extensions = self.enumerate_device_extension_names(p_device).unwrap();
-            let required_extensions = ["VK_KHR_swapchain", "VK_KHR_dynamic_rendering"];
+            let required_extensions = ["VK_KHR_swapchain"];
             let mut preferred_extensions = vec!["VK_KHR_portability_subset"];
 
             if cfg!(debug_assertions) {
@@ -242,10 +240,7 @@ impl Instance {
 
             // Check features
             // ------------------------------------------------------------------------------------
-            let mut available_dyn_render_features = vk::PhysicalDeviceDynamicRenderingFeaturesKHR::default();
-
             let mut available_vulkan12_features = vk::PhysicalDeviceVulkan12Features::default();
-            available_vulkan12_features.p_next = addr_of_mut!(available_dyn_render_features) as *mut c_void;
 
             let mut available_features2 = vk::PhysicalDeviceFeatures2 {
                 p_next: addr_of_mut!(available_vulkan12_features) as *mut c_void,
@@ -259,7 +254,6 @@ impl Instance {
 
             let mut enabled_features = vk::PhysicalDeviceFeatures::default();
             let mut enabled_vulkan12_features = vk::PhysicalDeviceVulkan12Features::default();
-            let mut enabled_dyn_render_features = vk::PhysicalDeviceDynamicRenderingFeaturesKHR::default();
 
             macro_rules! require_features {
                 ($available: ident, $to_set: ident, $($name: ident),+) => {
@@ -295,12 +289,6 @@ impl Instance {
                 descriptor_binding_partially_bound,
                 runtime_descriptor_array
             );
-            require_features!(
-                available_dyn_render_features,
-                enabled_dyn_render_features,
-                dynamic_rendering
-            );
-
             // Check formats
             // ------------------------------------------------------------------------------------
 

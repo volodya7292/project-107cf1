@@ -3,7 +3,7 @@ use crate::ecs::component::render_config::RenderLayer;
 use crate::ecs::component::simple_text::{FontStyle, StyledString, TextHAlign, TextStyle};
 use crate::ecs::component::{MeshRenderConfigC, SimpleTextC, TransformC, UniformDataC, VertexMeshC};
 use crate::module::EngineModule;
-use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt};
+use crate::module::main_renderer::upload::{BufferUpdate, BufferWrite, ImageWrite};
 use crate::module::main_renderer::vertex_mesh::{VAttributes, VertexMeshCreate};
 use crate::module::main_renderer::{MainRenderer, MaterialPipelineId};
 use crate::module::scene::Scene;
@@ -12,18 +12,15 @@ use crate::module::scene::change_manager::{ChangeType, ComponentChangesHandle};
 use crate::{EngineContext, attributes_impl};
 use common::glm;
 use common::glm::{Vec2, Vec4};
-use common::lrc::{Lrc, LrcExt, LrcExtSized};
 use common::rayon::prelude::*;
 use common::scene::relation::Relation;
 use common::types::HashMap;
 use common::types::HashSet;
-use common::unsafe_slice::UnsafeSlice;
 use entity_data::{Archetype, EntityId};
 use fixedbitset::FixedBitSet;
 use rusttype::{Font, GlyphId};
 use std::collections::hash_map;
 use std::mem;
-use std::rc::Rc;
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 use vk_wrapper::buffer::BufferHandleImpl;
@@ -32,9 +29,8 @@ use vk_wrapper::pipeline::CullMode;
 use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::shader::VInputRate;
 use vk_wrapper::{
-    AccessFlags, BindingRes, BufferUsageFlags, CmdList, Device, DeviceBuffer, Format, HostBuffer, Image,
-    ImageLayout, ImageUsageFlags, PipelineStageFlags, PrimitiveTopology, QueueType, Sampler, SamplerFilter,
-    SamplerMipmap,
+    BindingRes, BufferUsageFlags, Device, DeviceBuffer, Format, Image, ImageLayout, ImageUsageFlags,
+    PrimitiveTopology, Sampler, SamplerFilter, SamplerMipmap,
 };
 
 use super::main_renderer::constants::{
@@ -466,15 +462,10 @@ fn layout_glyphs(
 pub struct TextRenderer {
     device: Arc<Device>,
     registered_mat_pipelines: Vec<MaterialPipelineId>,
-    staging_job: Lrc<GPUJob>,
 
     glyph_sampler: Arc<Sampler>,
     glyph_array: Arc<Image>,
-    glyph_array_initialized: bool,
-    uniform_initialized: bool,
     uniform_buffer: DeviceBuffer,
-    staging_buffer: HostBuffer<u8>,
-    staging_uniform_buffer: HostBuffer<FrameUniformData>,
 
     allocator: GlyphAllocator,
     glyph_size_cache: HashMap<GlyphUID, Vec2>,
@@ -494,7 +485,7 @@ struct GlyphInstance {
 }
 attributes_impl!(GlyphInstance, glyph_index, glyph_size, color, offset, scale);
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 struct FrameUniformData {
     px_range: f32,
@@ -557,13 +548,6 @@ impl TextRenderer {
             )
             .unwrap();
         let size3d = glyph_array.size();
-        let staging_buffer = device
-            .create_host_buffer_named(
-                BufferUsageFlags::TRANSFER_SRC,
-                (size3d.0 * size3d.1 * size3d.2 * 4) as u64,
-                "glyph_array-staging",
-            )
-            .unwrap();
 
         let uniform_buffer = device
             .create_device_buffer_named(
@@ -573,13 +557,15 @@ impl TextRenderer {
                 "text_renderer_uniform",
             )
             .unwrap();
-        let staging_uniform_buffer = device
-            .create_host_buffer_named::<FrameUniformData>(
-                BufferUsageFlags::TRANSFER_SRC,
-                1,
-                "text_renderer_uniform-staging",
-            )
-            .unwrap();
+        renderer.queue_upload(BufferUpdate::InitImage(Arc::clone(&glyph_array)));
+        renderer.queue_upload(BufferUpdate::Write(BufferWrite {
+            buffer: uniform_buffer.handle(),
+            dst_offset: 0,
+            data: bytemuck::bytes_of(&FrameUniformData {
+                px_range: MSDF_PX_RANGE as f32,
+            })
+            .into(),
+        }));
 
         let glyph_sampler = device
             .create_sampler(
@@ -590,8 +576,6 @@ impl TextRenderer {
                 1.0,
             )
             .unwrap();
-
-        let staging_job = Lrc::wrap(device.create_job("text-staging", QueueType::Graphics).unwrap());
 
         let fallback_font =
             FontSet::from_bytes(include_bytes!("../../fallback-font.ttf").to_vec(), None).unwrap();
@@ -618,9 +602,9 @@ impl TextRenderer {
         };
 
         {
-            renderer.register_update_handler(Box::new(move |ctx| {
+            renderer.register_update_handler(Box::new(move |ctx, updates| {
                 let mut text_renderer = ctx.module_mut::<Self>();
-                Self::on_render_update(&mut text_renderer, ctx)
+                Self::on_render_update(&mut text_renderer, ctx, updates)
             }));
         }
 
@@ -628,10 +612,7 @@ impl TextRenderer {
             device,
             registered_mat_pipelines: vec![],
             glyph_array,
-            glyph_array_initialized: false,
-            uniform_initialized: false,
             uniform_buffer,
-            staging_buffer,
             allocator: GlyphAllocator {
                 fonts,
                 atlas_overflow_glyph,
@@ -642,9 +623,7 @@ impl TextRenderer {
             },
             glyph_size_cache: HashMap::with_capacity(512),
             allocated_sequences: Default::default(),
-            staging_uniform_buffer,
             glyph_sampler,
-            staging_job,
             simple_text_changes,
         }
     }
@@ -690,70 +669,42 @@ impl TextRenderer {
         (self.allocator.fonts.len() - 1) as u16
     }
 
-    pub fn load_glyphs(&mut self, cl: &mut CmdList) {
-        let staging_slice = UnsafeSlice::new(self.staging_buffer.as_mut_slice());
+    /// Rasterizes the glyphs waiting to be loaded and pushes their uploads.
+    fn load_glyphs(&mut self, updates: &mut Vec<BufferUpdate>) {
+        let glyphs: Vec<(u32, Vec<u8>)> = self
+            .allocator
+            .chars_to_load
+            .par_iter()
+            .map(|g| {
+                let font_set = &self.allocator.fonts[g.font_id() as usize];
+                let font = font_set.best_for_style(g.style());
+                let glyph = font.glyph(g.glyph_id());
 
-        self.allocator.chars_to_load.par_iter().for_each(|g| {
-            let font_set = &self.allocator.fonts[g.font_id() as usize];
-            let font = font_set.best_for_style(g.style());
-            let glyph = font.glyph(g.glyph_id());
+                let location = &self.allocator.char_locations[g];
+                assert!(
+                    (location.index as u32) < self.glyph_array.size().2,
+                    "Glyph atlas index {} out of bounds (capacity {})",
+                    location.index,
+                    self.glyph_array.size().2
+                );
 
-            let location = &self.allocator.char_locations[g];
-            assert!(
-                (location.index as u32) < self.glyph_array.size().2,
-                "Glyph atlas index {} out of bounds (capacity {})",
-                location.index,
-                self.glyph_array.size().2
-            );
-            let byte_offset = location.index as usize * GLYPH_BYTE_SIZE;
+                let mut data = vec![0; GLYPH_BYTE_SIZE];
+                let _ = msdfgen::generate_msdf(glyph, GLYPH_SIZE, MSDF_PX_RANGE, &mut data);
+                (location.index as u32, data)
+            })
+            .collect();
+        self.allocator.chars_to_load.clear();
 
-            let output = unsafe { staging_slice.slice_mut(byte_offset..(byte_offset + GLYPH_BYTE_SIZE)) };
-            let _ = msdfgen::generate_msdf(glyph, GLYPH_SIZE, MSDF_PX_RANGE, output);
-        });
-
-        cl.barrier_image(
-            PipelineStageFlags::TOP_OF_PIPE,
-            PipelineStageFlags::TRANSFER,
-            &[self
-                .glyph_array
-                .barrier()
-                .old_layout(if self.glyph_array_initialized {
-                    ImageLayout::SHADER_READ
-                } else {
-                    ImageLayout::UNDEFINED
-                })
-                .new_layout(ImageLayout::TRANSFER_DST)
-                .dst_access_mask(AccessFlags::TRANSFER_WRITE)],
-        );
-
-        for g in self.allocator.chars_to_load.drain() {
-            let location = &self.allocator.char_locations[&g];
-            let byte_offset = location.index as usize * GLYPH_BYTE_SIZE;
-
-            cl.copy_host_buffer_to_image_2d_array(
-                &self.staging_buffer,
-                byte_offset as u64,
-                &self.glyph_array,
-                ImageLayout::TRANSFER_DST,
-                (0, 0, location.index as u32),
-                0,
-                (GLYPH_SIZE, GLYPH_SIZE),
-            );
-        }
-
-        cl.barrier_image(
-            PipelineStageFlags::TRANSFER,
-            PipelineStageFlags::PIXEL_SHADER,
-            &[self
-                .glyph_array
-                .barrier()
-                .old_layout(ImageLayout::TRANSFER_DST)
-                .new_layout(ImageLayout::SHADER_READ)
-                .src_access_mask(AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(AccessFlags::SHADER_READ)],
-        );
-
-        self.glyph_array_initialized = true;
+        updates.extend(glyphs.into_iter().map(|(index, data)| {
+            BufferUpdate::Image(ImageWrite {
+                image: Arc::clone(&self.glyph_array),
+                mip_level: 0,
+                array_layer: index,
+                offset: (0, 0),
+                size: (GLYPH_SIZE, GLYPH_SIZE),
+                data,
+            })
+        }));
     }
 
     pub fn get_min_line_height(&self, style: &TextStyle) -> f32 {
@@ -845,7 +796,7 @@ impl TextRenderer {
         Some(min_elem_idx)
     }
 
-    fn on_render_update(&mut self, ctx: &EngineContext) -> Option<Lrc<GPUJob>> {
+    fn on_render_update(&mut self, ctx: &EngineContext, updates: &mut Vec<BufferUpdate>) {
         let mut scene = ctx.module_mut::<Scene>();
 
         let unit_scale = rusttype::Scale::uniform(1.0);
@@ -943,38 +894,9 @@ impl TextRenderer {
             }
         }
 
-        let need_uniform = !self.uniform_initialized;
-        let need_glyphs = !self.glyph_array_initialized || !self.allocator.chars_to_load.is_empty();
-        if !need_uniform && !need_glyphs {
-            return None;
+        if !self.allocator.chars_to_load.is_empty() {
+            self.load_glyphs(updates);
         }
-
-        let mut staging_job = self.staging_job.borrow_mut_owned();
-        let cl = staging_job.get_cmd_list_for_recording();
-        cl.begin(true).unwrap();
-
-        if need_uniform {
-            let uniform_data = FrameUniformData {
-                px_range: MSDF_PX_RANGE as f32,
-            };
-            self.staging_uniform_buffer.write(0, &[uniform_data]);
-            cl.copy_buffer(
-                &self.staging_uniform_buffer,
-                0,
-                &self.uniform_buffer,
-                0,
-                self.staging_uniform_buffer.element_size(),
-            );
-            self.uniform_initialized = true;
-        }
-
-        if need_glyphs {
-            self.load_glyphs(cl);
-        }
-
-        cl.end().unwrap();
-
-        Some(Rc::clone(&self.staging_job))
     }
 }
 

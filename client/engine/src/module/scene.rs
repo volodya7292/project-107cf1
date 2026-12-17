@@ -1,4 +1,5 @@
 pub mod change_manager;
+pub mod objects;
 
 use crate::EngineContext;
 use crate::ecs::component::SceneEventHandler;

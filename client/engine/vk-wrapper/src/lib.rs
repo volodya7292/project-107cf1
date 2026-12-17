@@ -9,7 +9,6 @@ pub mod cmd_list;
 pub mod descriptor_pool;
 pub mod device;
 pub mod entry;
-pub mod executor;
 pub mod format;
 pub mod framebuffer;
 pub mod image;

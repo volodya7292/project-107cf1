@@ -1,11 +1,12 @@
-use crate::module::main_renderer::{FrameInfo, UniformsBlock};
+use crate::module::main_renderer::UniformsBlock;
 use crate::module::main_renderer::constants::{BLOOM_BLURRED_MAX_MIPS, BLOOM_BLURRED_MAX_SIZE};
+use crate::module::main_renderer::gpu_types::FrameInfo;
 use crate::module::main_renderer::resource_manager::ResourceManagementScope;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
-use crate::module::main_renderer::stage::{RenderStage, RenderStageId, StageContext, StageRunResult};
+use crate::module::main_renderer::stage::{FrameView, RenderStage};
 use common::glm;
-use common::glm::{Mat4, Vec2, Vec4};
+use common::glm::Vec2;
 use common::parking_lot::Mutex;
 use std::mem;
 use std::sync::Arc;
@@ -51,8 +52,6 @@ pub struct PostProcessStage {
 
     tonemap_render_pass: Arc<RenderPass>,
     tonemap_pipeline: Arc<Pipeline>,
-
-    shadow_map_sampler: Arc<Sampler>,
 }
 
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -65,14 +64,6 @@ struct DownscalePushConstants {
 #[repr(C)]
 struct UpscalePushConstants {
     filter_radius: f32,
-}
-
-#[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C)]
-struct MainShadowInfo {
-    light_view: Mat4,
-    light_proj_view: Mat4,
-    light_dir: Vec4,
 }
 
 impl PostProcessStage {
@@ -380,16 +371,6 @@ impl PostProcessStage {
             )
             .unwrap();
 
-        let shadow_map_sampler = device
-            .create_sampler(
-                SamplerFilter::NEAREST,
-                SamplerFilter::NEAREST,
-                SamplerMipmap::NEAREST,
-                SamplerClamp::CLAMP_TO_EDGE,
-                1.0,
-            )
-            .unwrap();
-
         Self {
             device: Arc::clone(device),
             quad_shader,
@@ -406,7 +387,6 @@ impl PostProcessStage {
             post_processes: vec![],
             tonemap_render_pass,
             tonemap_pipeline,
-            shadow_map_sampler,
         }
     }
 
@@ -450,7 +430,7 @@ impl PostProcessStage {
         &self,
         cl: &mut CmdList,
         resources: &ResourceManagementScope,
-        ctx: &StageContext,
+        ctx: &FrameView,
     ) -> Arc<Image> {
         let merge_framebuffer = resources.request(
             Self::RES_MERGE_FRAMEBUFFER,
@@ -492,19 +472,6 @@ impl PostProcessStage {
             .get_image(GBufferStage::DEPTH_ATTACHMENT_ID)
             .unwrap();
 
-        // let main_shadow_map = resources.get_image(DepthStage::RES_MAIN_SHADOW_MAP);
-        // let main_light_proj: Arc<Mat4> = resources.get(DepthStage::RES_LIGHT_PROJ);
-        // let main_light_view: Arc<Mat4> = resources.get(DepthStage::RES_LIGHT_VIEW);
-
-        // let main_shadow_info = MainShadowInfo {
-        //     light_view: *main_light_view,
-        //     light_proj_view: *main_light_proj * *main_light_view,
-        //     light_dir: DepthStage::MAIN_LIGHT_DIR.push(0.0),
-        // };
-
-        // let main_shadow_info_ub =
-        //     resources.request_uniform_buffer("post-main_shadow_ub", main_shadow_info, cl);
-
         unsafe {
             self.device.update_descriptor_set(
                 merge_descriptor.get(0),
@@ -542,7 +509,10 @@ impl PostProcessStage {
                     merge_descriptor.create_binding(
                         6,
                         0,
-                        BindingRes::BufferRange(ctx.per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
+                        BindingRes::BufferRange(
+                            ctx.per_frame_ub.handle(),
+                            0..mem::size_of::<FrameInfo>() as u64,
+                        ),
                     ),
                     merge_descriptor.create_binding(
                         7,
@@ -554,16 +524,6 @@ impl PostProcessStage {
                         0,
                         BindingRes::Image(Arc::clone(&translucency_colors_image), None, ImageLayout::GENERAL),
                     ),
-                    // merge_descriptor.create_binding(
-                    //     9,
-                    //     0,
-                    //     BindingRes::Image(
-                    //         Arc::clone(&main_shadow_map),
-                    //         Some(Arc::clone(&self.shadow_map_sampler)),
-                    //         ImageLayout::SHADER_READ,
-                    //     ),
-                    // ),
-                    // merge_descriptor.create_binding(10, 0, BindingRes::Buffer(main_shadow_info_ub.handle())),
                 ],
             )
         }
@@ -588,7 +548,7 @@ impl PostProcessStage {
         &self,
         cl: &mut CmdList,
         resources: &ResourceManagementScope,
-        ctx: &StageContext,
+        ctx: &FrameView,
         input_position: &Arc<Image>,
         input_image: Arc<Image>,
         input_depth: &Arc<Image>,
@@ -652,7 +612,10 @@ impl PostProcessStage {
                     resources_desc.create_binding(
                         3,
                         0,
-                        BindingRes::BufferRange(ctx.per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
+                        BindingRes::BufferRange(
+                            ctx.per_frame_ub.handle(),
+                            0..mem::size_of::<FrameInfo>() as u64,
+                        ),
                     ),
                 ];
                 if let Some(custom_info_ub) = custom_info_ub {
@@ -686,7 +649,7 @@ impl PostProcessStage {
         &self,
         cl: &mut CmdList,
         resources: &ResourceManagementScope,
-        ctx: &StageContext,
+        ctx: &FrameView,
         main_source_image: &Arc<Image>,
         g_overlay_albedo: &Arc<Image>,
     ) -> Arc<Image> {
@@ -749,7 +712,7 @@ impl PostProcessStage {
         &self,
         cl: &mut CmdList,
         resources: &ResourceManagementScope,
-        ctx: &StageContext,
+        ctx: &FrameView,
         combined_source_image: &Arc<Image>,
     ) -> Arc<ImageView> {
         // Algorithm overview (example with four mipmaps)
@@ -921,7 +884,7 @@ impl PostProcessStage {
         &self,
         cl: &mut CmdList,
         resources: &ResourceManagementScope,
-        ctx: &StageContext,
+        ctx: &FrameView,
         g_overlay_albedo: &Arc<Image>,
         main_source_image: &Arc<Image>,
         bloom: &Arc<ImageView>,
@@ -990,18 +953,7 @@ impl RenderStage for PostProcessStage {
         "post"
     }
 
-    fn execution_dependencies(&self) -> Vec<RenderStageId> {
-        vec![RenderStageId::of::<GBufferStage>()]
-    }
-
-    fn run(
-        &mut self,
-        cl: &mut CmdList,
-        resources: &ResourceManagementScope,
-        ctx: &StageContext,
-    ) -> StageRunResult {
-        cl.begin(true).unwrap();
-
+    fn run(&mut self, cl: &mut CmdList, resources: &ResourceManagementScope, ctx: &FrameView) {
         let g_framebuffer: Arc<Framebuffer> = resources.get(GBufferStage::RES_FRAMEBUFFER);
         let g_position = g_framebuffer
             .get_image(GBufferStage::POSITION_ATTACHMENT_ID)
@@ -1025,9 +977,5 @@ impl RenderStage for PostProcessStage {
         let bloom = self.bloom_stage(cl, resources, ctx, &combined_source_image);
 
         self.tonemap_stage(cl, resources, ctx, g_overlay_albedo, &main_source_image, &bloom);
-
-        cl.end().unwrap();
-
-        StageRunResult::new()
     }
 }

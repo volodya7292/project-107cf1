@@ -20,14 +20,23 @@ pub struct PipelineConfig<'a> {
 pub struct MaterialPipelineSet {
     pub(crate) device: Arc<vkw::Device>,
     pub(crate) main_signature: Arc<vkw::PipelineSignature>,
-    pub(crate) pipelines: HashMap<u32, Arc<vkw::Pipeline>>,
+    pub(crate) pipelines: HashMap<PipelineKindId, Arc<vkw::Pipeline>>,
     pub(crate) topology: PrimitiveTopology,
     pub(crate) per_object_desc_pool: vkw::DescriptorPool,
     pub(crate) per_frame_desc_pool: vkw::DescriptorPool,
     pub(crate) per_frame_desc: vkw::DescriptorSet,
 }
 
-pub type PipelineKindId = u32;
+/// A kind of pipeline that every material pipeline set has, e.g. the depth pass pipeline.
+/// Handed out by [crate::module::main_renderer::stage::StageRegistry].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineKindId(u32);
+
+impl PipelineKindId {
+    pub(crate) fn new(id: u32) -> Self {
+        Self(id)
+    }
+}
 
 impl MaterialPipelineSet {
     pub fn prepare_pipeline(&mut self, id: PipelineKindId, params: &PipelineConfig) {

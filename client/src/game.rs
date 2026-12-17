@@ -6,7 +6,7 @@ use crate::dev_config::DevConfig;
 use crate::frame_timings_log::FrameTimingsLog;
 use crate::game::controls::{Action, Binding, BindingCapture, CAPTURE_CANCEL_KEY, CaptureResult, Controls};
 use crate::rendering::block_outline::BlockOutline;
-use crate::rendering::material_pipelines;
+use crate::rendering::{self, material_pipelines};
 use crate::rendering::material_pipelines::MaterialPipelines;
 use crate::rendering::overworld_renderer::OverworldRenderer;
 use crate::rendering::ui::register_ui_elements;
@@ -334,15 +334,17 @@ impl MainApp {
             main_renderer::Settings {
                 fps_limit: main_renderer::FPSLimit::VSync,
                 prefer_triple_buffering: true,
-                textures_mipmaps: true,
-                texture_quality: main_renderer::TextureQuality::STANDARD,
-                textures_max_anisotropy: crate::rendering::constants::DEFAULT_MAX_ANISOTROPY,
                 render_scale: dev_config.render_scale.unwrap_or(1.0),
                 frames_in_flight: dev_config
                     .frames_in_flight
                     .unwrap_or(main_renderer::MAX_FRAMES_IN_FLIGHT as u32),
             },
-            crate::rendering::constants::MAX_TEXTURE_COUNT,
+            main_renderer::TextureSettings {
+                mipmaps: true,
+                quality: main_renderer::TextureQuality::STANDARD,
+                max_anisotropy: rendering::constants::DEFAULT_MAX_ANISOTROPY,
+            },
+            rendering::constants::MAX_TEXTURE_COUNT,
             |adapters| {
                 select_adapter(
                     adapters,
@@ -597,6 +599,21 @@ impl MainApp {
 
     pub fn render_scale(ctx: &EngineContext) -> f32 {
         ctx.module::<MainRenderer>().settings().render_scale
+    }
+
+    pub fn vsync(ctx: &EngineContext) -> bool {
+        ctx.module::<MainRenderer>().settings().fps_limit == main_renderer::FPSLimit::VSync
+    }
+
+    pub fn set_vsync(enabled: bool, ctx: &EngineContext) {
+        let mut renderer = ctx.module_mut::<MainRenderer>();
+        let mut settings = *renderer.settings();
+        settings.fps_limit = if enabled {
+            main_renderer::FPSLimit::VSync
+        } else {
+            main_renderer::FPSLimit::Unlimited
+        };
+        renderer.set_settings(settings);
     }
 
     pub fn set_render_scale(scale: f32, ctx: &EngineContext) {

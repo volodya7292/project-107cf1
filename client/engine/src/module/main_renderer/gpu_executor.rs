@@ -71,32 +71,20 @@ impl<'a> GPUJobExecInfo<'a> {
         self.wait_semaphores.extend(wait_semaphores.iter().cloned());
         self
     }
-
-    pub fn with_signal_semaphores(mut self, signal_semaphores: &[SignalSemaphore]) -> Self {
-        self.signal_semaphores.extend(signal_semaphores.iter().cloned());
-        self
-    }
 }
 
 pub trait GPUJobDeviceExt {
     fn create_job(self: &Arc<Self>, name: &str, queue_type: QueueType) -> Result<GPUJob, DeviceError>;
-    unsafe fn run_jobs(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError>;
-    unsafe fn run_jobs_sync(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError>;
+    fn run_jobs(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError>;
 }
 
 impl GPUJobDeviceExt for Device {
     fn create_job(self: &Arc<Self>, name: &str, queue_type: QueueType) -> Result<GPUJob, DeviceError> {
-        let queue = self.get_queue(queue_type);
-        Ok(GPUJob {
-            queue_type,
-            completion_semaphore: Arc::new(self.create_timeline_semaphore()?),
-            completion_value: 0,
-            cmd_list: queue.create_primary_cmd_list(name)?,
-        })
+        GPUJob::new(name, self, queue_type)
     }
 
-    /// Runs jobs asynchronously.
-    unsafe fn run_jobs(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError> {
+    /// Runs jobs asynchronously. Each job's previous submission is waited for before its cmd list is reused.
+    fn run_jobs(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError> {
         assert!(jobs.iter().all_same_by_key(|v| v.job.queue_type));
 
         if jobs.is_empty() {
@@ -139,16 +127,5 @@ impl GPUJobDeviceExt for Device {
 
         let queue = self.get_queue(jobs[0].job.queue_type);
         queue.submit_infos(&work_infos, None)
-    }
-
-    /// Runs jobs and wait for completion.
-    unsafe fn run_jobs_sync(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError> {
-        unsafe {
-            self.run_jobs(jobs)?;
-            for job in jobs {
-                job.job.wait()?;
-            }
-            Ok(())
-        }
     }
 }

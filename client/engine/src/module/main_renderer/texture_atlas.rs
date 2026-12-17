@@ -1,9 +1,7 @@
-use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt, GPUJobExecInfo};
+use crate::module::main_renderer::upload::{BufferUpdate, ImageWrite};
 use std::sync::Arc;
 use vk_wrapper as vkw;
-use vk_wrapper::QueueType;
 use vk_wrapper::image::ImageParams;
-use vkw::buffer::BufferHandleImpl;
 
 #[derive(Debug)]
 pub enum Error {
@@ -19,17 +17,14 @@ impl std::fmt::Display for Error {
 }
 
 pub struct TextureAtlas {
-    device: Arc<vkw::Device>,
-    gpu_job: GPUJob,
     image: Arc<vkw::Image>,
-    _width: u32,
     width_in_tiles: u32,
     tile_width: u32,
 }
 
 impl TextureAtlas {
-    /// Creates a new texture atlas with resolution (size x size) and
-    /// max texture resolution (max_texture_size x max_texture_size)
+    /// Creates an atlas with at least `tile_count` tiles of `tile_width` (rounded up to a power of two).
+    /// Its contents are undefined until [Self::init_update] has been uploaded.
     pub fn new(
         device: &Arc<vkw::Device>,
         format: vkw::Format,
@@ -56,33 +51,8 @@ impl TextureAtlas {
             "tex-atlas",
         )?;
 
-        let mut gpu_job = device.create_job("tex-atlas", QueueType::Graphics)?;
-
-        // Change image initial layout
-        {
-            let cl = gpu_job.get_cmd_list_for_recording();
-            cl.begin(true)?;
-            cl.barrier_image(
-                vkw::PipelineStageFlags::TOP_OF_PIPE,
-                vkw::PipelineStageFlags::BOTTOM_OF_PIPE,
-                &[image
-                    .barrier()
-                    .old_layout(vkw::ImageLayout::UNDEFINED)
-                    .new_layout(vkw::ImageLayout::SHADER_READ)],
-            );
-            cl.end()?;
-        }
-
-        unsafe {
-            device.run_jobs(&mut [GPUJobExecInfo::new(&mut gpu_job)])?;
-        }
-        gpu_job.wait()?;
-
         Ok(TextureAtlas {
-            device: Arc::clone(device),
-            gpu_job,
             image,
-            _width: width,
             width_in_tiles,
             tile_width: max_tile_width,
         })
@@ -92,19 +62,17 @@ impl TextureAtlas {
         Arc::clone(&self.image)
     }
 
-    pub fn width_in_tiles(&self) -> u32 {
-        self.width_in_tiles
-    }
-
     pub fn tile_width(&self) -> u32 {
         self.tile_width
     }
 
-    pub fn max_texture_count(&self) -> u32 {
-        self.width_in_tiles * self.width_in_tiles
+    /// Moves the new atlas image into the layout that [Self::set_texture] expects.
+    pub(crate) fn init_update(&self) -> BufferUpdate {
+        BufferUpdate::InitImage(Arc::clone(&self.image))
     }
 
-    pub fn set_texture(&mut self, index: u32, mip_maps: &[Vec<u8>]) -> Result<(), Error> {
+    /// Returns the uploads that write `mip_maps` (level 0 first) into tile `index`.
+    pub(crate) fn set_texture(&self, index: u32, mip_maps: Vec<Vec<u8>>) -> Result<Vec<BufferUpdate>, Error> {
         let max_index = self.width_in_tiles * self.width_in_tiles - 1;
         if index > max_index {
             return Err(Error::IndexOutOfBounds(format!(
@@ -113,82 +81,27 @@ impl TextureAtlas {
             )));
         }
 
-        // Create staging buffer
-        let buffer_size =
-            (self.tile_width * self.tile_width * vkw::FORMAT_SIZES[&self.image.format()] as u32 * 2) as u64;
-        let mut buffer = self
-            .device
-            .create_host_buffer::<u8>(vkw::BufferUsageFlags::TRANSFER_SRC, buffer_size)
-            .unwrap();
-
-        // Copy mip_maps
-        let mut offset = 0;
-        for (level, mip_map) in mip_maps.iter().enumerate() {
-            let mip_size = calc_texture_size(self.tile_width, level as u32);
-            let texture_byte_size = mip_size * mip_size * vkw::FORMAT_SIZES[&self.image.format()] as u32;
-
-            buffer.write(offset, &mip_map[..(texture_byte_size as usize)]);
-            offset += texture_byte_size as u64;
-        }
-
-        {
-            let cl = self.gpu_job.get_cmd_list_for_recording();
-            cl.begin(true).unwrap();
-            cl.barrier_image(
-                vkw::PipelineStageFlags::TOP_OF_PIPE,
-                vkw::PipelineStageFlags::TRANSFER,
-                &[self
-                    .image
-                    .barrier()
-                    .dst_access_mask(vkw::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(vkw::ImageLayout::SHADER_READ)
-                    .new_layout(vkw::ImageLayout::TRANSFER_DST)],
-            );
-
-            let mut offset = 0;
-            for level in 0..mip_maps.len().min(self.image.mip_levels() as usize) {
-                let mip_size = calc_texture_size(self.tile_width, level as u32);
-                let texture_offset =
-                    calc_texture_offset(self.width_in_tiles, self.tile_width, index, level as u32);
-                let texture_byte_size = mip_size * mip_size * vkw::FORMAT_SIZES[&self.image.format()] as u32;
-
-                cl.copy_host_buffer_to_image_2d(
-                    buffer.handle(),
-                    offset,
-                    &self.image,
-                    vkw::ImageLayout::TRANSFER_DST,
-                    (texture_offset.0, texture_offset.1),
-                    level as u32,
-                    (mip_size, mip_size),
-                );
-                offset += texture_byte_size as u64;
-            }
-
-            cl.barrier_image(
-                vkw::PipelineStageFlags::TRANSFER,
-                vkw::PipelineStageFlags::BOTTOM_OF_PIPE,
-                &[self
-                    .image
-                    .barrier()
-                    .src_access_mask(vkw::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(vkw::ImageLayout::TRANSFER_DST)
-                    .new_layout(vkw::ImageLayout::SHADER_READ)],
-            );
-
-            cl.end().unwrap()
-        }
-
-        unsafe {
-            self.device
-                .run_jobs_sync(&mut [GPUJobExecInfo::new(&mut self.gpu_job)])
-                .unwrap();
-        }
-        Ok(())
+        let texel_size = vkw::FORMAT_SIZES[&self.image.format()] as usize;
+        let updates = mip_maps
+            .into_iter()
+            .take(self.image.mip_levels() as usize)
+            .enumerate()
+            .map(|(level, mut data)| {
+                let level = level as u32;
+                let mip_size = calc_texture_size(self.tile_width, level);
+                data.truncate(mip_size as usize * mip_size as usize * texel_size);
+                BufferUpdate::Image(ImageWrite {
+                    image: Arc::clone(&self.image),
+                    mip_level: level,
+                    array_layer: 0,
+                    offset: calc_texture_offset(self.width_in_tiles, self.tile_width, index, level),
+                    size: (mip_size, mip_size),
+                    data,
+                })
+            })
+            .collect();
+        Ok(updates)
     }
-
-    /*pub fn get_cell(&self, pos: (u32, u32)) -> &Cell {
-        &self.cells[(pos.1 * self.size_in_cells + pos.0) as usize]
-    }*/
 }
 
 fn calc_texture_offset(width_in_tiles: u32, tile_width: u32, index: u32, level: u32) -> (u32, u32) {

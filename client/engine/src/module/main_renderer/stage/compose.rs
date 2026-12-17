@@ -1,12 +1,11 @@
 use crate::module::main_renderer::resource_manager::ResourceManagementScope;
 use crate::module::main_renderer::stage::post_process::PostProcessStage;
-use crate::module::main_renderer::stage::{RenderStage, RenderStageId, StageContext, StageRunResult};
+use crate::module::main_renderer::stage::{FrameView, RenderStage};
 use std::sync::Arc;
 use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::{
-    AccessFlags, Attachment, AttachmentRef, BindingRes, CmdList, Device, Framebuffer, ImageLayout, ImageMod,
-    LoadStore, PipelineSignature, PipelineStageFlags, PrimitiveTopology, QueueType, Sampler, SamplerFilter,
-    SamplerMipmap, SignalSemaphore, Subpass, WaitSemaphore,
+    Attachment, AttachmentRef, BindingRes, CmdList, Device, Framebuffer, ImageLayout, ImageMod, LoadStore,
+    PipelineSignature, PrimitiveTopology, Sampler, SamplerFilter, SamplerMipmap, Subpass,
 };
 
 pub struct ComposeStage {
@@ -57,19 +56,10 @@ impl RenderStage for ComposeStage {
         "compose"
     }
 
-    fn execution_dependencies(&self) -> Vec<RenderStageId> {
-        vec![RenderStageId::of::<PostProcessStage>()]
-    }
-
-    fn run(
-        &mut self,
-        cl: &mut CmdList,
-        resources: &ResourceManagementScope,
-        ctx: &StageContext,
-    ) -> StageRunResult {
+    fn run(&mut self, cl: &mut CmdList, resources: &ResourceManagementScope, ctx: &FrameView) {
         let render_pass = resources.request(
             "compose-render_pass",
-            (ctx.render_sw_image.get().format(),),
+            (ctx.sw_image.get().format(),),
             |(format,), _| {
                 self.device
                     .create_render_pass(
@@ -154,16 +144,11 @@ impl RenderStage for ComposeStage {
 
         // -----------------------------------------------------------------------------
 
-        let graphics_queue = self.device.get_queue(QueueType::Graphics);
-        let present_queue = self.device.get_queue(QueueType::Present);
-
-        cl.begin(true).unwrap();
-
         // Compose final swapchain image
         cl.begin_label("compose");
         cl.begin_render_pass(
             &render_pass,
-            &sw_framebuffers[ctx.render_sw_image.index() as usize],
+            &sw_framebuffers[ctx.sw_image.index() as usize],
             &[],
             false,
         );
@@ -172,35 +157,5 @@ impl RenderStage for ComposeStage {
         cl.draw(3, 0);
         cl.end_render_pass();
         cl.end_label();
-
-        let needs_queue_transfer = graphics_queue.family_index() != present_queue.family_index();
-        if needs_queue_transfer {
-            cl.barrier_image(
-                PipelineStageFlags::ALL_GRAPHICS,
-                PipelineStageFlags::BOTTOM_OF_PIPE,
-                &[ctx
-                    .render_sw_image
-                    .get()
-                    .barrier()
-                    .src_access_mask(AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .old_layout(ImageLayout::PRESENT)
-                    .new_layout(ImageLayout::PRESENT)
-                    .src_queue(graphics_queue)
-                    .dst_queue(present_queue)],
-            );
-        }
-
-        cl.end().unwrap();
-
-        let signal_semaphores = if !needs_queue_transfer {
-            vec![SignalSemaphore {
-                semaphore: Arc::clone(ctx.render_sw_image.completion_semaphore()),
-                signal_value: 0,
-            }]
-        } else {
-            vec![]
-        };
-
-        StageRunResult::new().with_signal_semaphores(signal_semaphores)
     }
 }

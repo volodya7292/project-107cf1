@@ -1,5 +1,5 @@
-use crate::module::main_renderer::UniformsBlock;
 use crate::module::main_renderer::constants::MAX_FRAMES_IN_FLIGHT;
+use crate::module::main_renderer::frame_ring::{DeferredRelease, FrameToken, ReleaseQueue};
 use common::parking_lot::Mutex;
 use common::types::{HashMap, HashSet};
 use std::any::Any;
@@ -53,8 +53,6 @@ pub struct ResourceManager {
     device: Arc<Device>,
     shared: Mutex<ResourceMap>,
     per_slot: [Mutex<ResourceMap>; MAX_FRAMES_IN_FLIGHT],
-    /// Replaced or unused shared values; the last frame that may use them ran in this slot.
-    retired: [Mutex<Vec<Entry>>; MAX_FRAMES_IN_FLIGHT],
 }
 
 impl ResourceManager {
@@ -63,18 +61,19 @@ impl ResourceManager {
             device: Arc::clone(device),
             shared: Default::default(),
             per_slot: Default::default(),
-            retired: Default::default(),
         }
     }
 
-    /// The caller must ensure that the previous frame in `slot` has finished on the GPU.
-    pub fn scope(&mut self, slot: usize) -> ResourceManagementScope<'_> {
-        // Everything retired here was last usable by the previous frame in this slot
-        self.retired[slot].get_mut().clear();
-
+    /// Replaced or unused shared values go to `retired`, the release queue of `frame`.
+    pub fn scope<'a>(
+        &'a mut self,
+        frame: &FrameToken,
+        retired: &'a ReleaseQueue,
+    ) -> ResourceManagementScope<'a> {
         ResourceManagementScope {
             manager: self,
-            slot,
+            slot: frame.slot(),
+            retired,
             used_names: Mutex::new(HashSet::with_capacity(128)),
             created_names: Default::default(),
         }
@@ -84,6 +83,7 @@ impl ResourceManager {
 pub struct ResourceManagementScope<'a> {
     manager: &'a ResourceManager,
     slot: usize,
+    retired: &'a ReleaseQueue,
     used_names: Mutex<HashSet<String>>,
     /// Names whose resource was (re)created by a `request` in this scope.
     created_names: Mutex<HashSet<String>>,
@@ -109,9 +109,9 @@ impl ResourceManagementScope<'_> {
         }
     }
 
-    /// Keeps `values` alive until the next scope of this slot, when no in-flight frame can use them.
+    /// Keeps `values` alive until no in-flight frame can use them.
     fn retire(&self, values: impl IntoIterator<Item = Entry>) {
-        self.manager.retired[self.slot].lock().extend(values);
+        self.retired.extend(values.into_iter().map(DeferredRelease::Any));
     }
 
     fn try_get_in<Res: 'static>(&self, location: Location, name: &str) -> Option<Arc<Res>> {
@@ -132,26 +132,6 @@ impl ResourceManagementScope<'_> {
 
     pub fn get_image(&self, name: &str) -> Arc<Image> {
         self.get(name)
-    }
-
-    /// Creates a resource.
-    /// Panics if the resource with `name` has already been requested.
-    pub fn create<Res: Send + Sync + 'static>(&self, name: &str, value: Arc<Res>) -> Arc<Res> {
-        self.add_used_name(name);
-
-        let mut map = self.map(Location::Shared).lock();
-
-        match map.resources.entry(name.to_owned()) {
-            hash_map::Entry::Vacant(res) => {
-                res.insert(Box::new(Arc::clone(&value)));
-            }
-            hash_map::Entry::Occupied(mut curr_res) => {
-                assert!(curr_res.get().is::<Arc<Res>>());
-                let old = mem::replace(curr_res.get_mut(), Box::new(Arc::clone(&value)));
-                self.retire([old]);
-            }
-        }
-        value
     }
 
     /// Requests a resource. If `key_params` has been changed, `on_create` is called.
@@ -326,15 +306,6 @@ impl ResourceManagementScope<'_> {
         device_buffer
     }
 
-    pub fn request_uniform_buffer<T: UniformsBlock>(
-        &self,
-        name: &str,
-        data: T,
-        copy_cl: &mut CmdList,
-    ) -> Arc<DeviceBuffer> {
-        self.request_uniform_buffer_raw(name, data.as_raw(), copy_cl)
-    }
-
     pub fn request_image(&self, name: &str, params: ImageParams) -> Arc<Image> {
         self.request(name, params, |params, name| {
             self.manager.device.create_image(params, name).unwrap()
@@ -375,14 +346,12 @@ impl Drop for ResourceManagementScope<'_> {
             res_params,
             resources,
         } = &mut *shared;
-        let mut retired = self.manager.retired[self.slot].lock();
         for map in [res_params, resources] {
-            retired.extend(
+            self.retired.extend(
                 map.extract_if(|name, _| !used_names.contains(name))
-                    .map(|(_, v)| v),
+                    .map(|(_, v)| DeferredRelease::Any(v)),
             );
         }
-        drop(retired);
         drop(shared);
 
         // Unused per-slot values were last used by the previous frame in this slot, which has finished

@@ -10,7 +10,7 @@ use base::registry::Registry;
 use common::glm::Vec4;
 use common::resource_file::BufferedResourceReader;
 use engine::module::main_renderer::TextureAtlasType;
-use engine::module::main_renderer::material::MatComponent;
+use engine::module::main_renderer::MatComponent;
 use engine::module::ui::color::Color;
 use std::sync::Arc;
 

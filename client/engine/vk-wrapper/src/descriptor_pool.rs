@@ -22,13 +22,6 @@ pub struct Binding {
     pub res: BindingRes,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct BindingMapping {
-    descriptor_set_id: u32,
-    binding_id: u32,
-    array_index: u32,
-}
-
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct DescriptorSet {
     pub(crate) native: vk::DescriptorSet,

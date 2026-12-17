@@ -1,11 +1,9 @@
 use crate::ecs::component::UniformDataC;
 use crate::ecs::component::internal::HierarchyCacheC;
 use crate::ecs::component::uniform_data::{MODEL_MATRIX_OFFSET, MODEL_MATRIX_SIZE};
-use common::glm::Mat4;
 use common::types::HashSet;
 use entity_data::{EntityId, SystemAccess, SystemHandler};
 use std::time::Instant;
-use std::{mem, slice};
 
 // Updates global transform uniform buffers
 pub(crate) struct HierarchyCacheEvents {

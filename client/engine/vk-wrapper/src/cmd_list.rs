@@ -1,6 +1,6 @@
 use crate::buffer::BufferHandleImpl;
 use crate::render_pass::vk_clear_value;
-use crate::{AccessFlags, DescriptorSet, LoadStore};
+use crate::{AccessFlags, DescriptorSet};
 use crate::{
     BufferBarrier, ClearValue, Framebuffer, HostBuffer, Image, ImageBarrier, ImageLayout, Pipeline,
     PipelineSignature, PipelineStageFlags, QueryPool, RenderPass,
@@ -191,70 +191,6 @@ impl CmdList {
     pub fn end_label(&mut self) {
         if let Some(debug_utils) = &self.device_wrapper.adapter.instance.debug_utils_ext {
             unsafe { debug_utils.cmd_end_debug_utils_label(self.native) };
-        }
-    }
-
-    pub fn begin_rendering(
-        &mut self,
-        attachments: &[(Arc<Image>, LoadStore)],
-        depth_attachment: Option<(Arc<Image>, LoadStore)>,
-        clear_values: &[ClearValue],
-        depth_clear_value: ClearValue,
-    ) {
-        let render_size = attachments
-            .get(0)
-            .or(depth_attachment.as_ref())
-            .map(|v| v.0.size_2d())
-            .unwrap();
-
-        let color_attachments_infos: Vec<_> = attachments
-            .iter()
-            .zip(clear_values)
-            .map(|((image, load_store), clear_value)| {
-                vk::RenderingAttachmentInfoKHR::builder()
-                    .image_view(image.view().native)
-                    .image_layout(ImageLayout::COLOR_ATTACHMENT.0)
-                    .load_op(load_store.to_native_load())
-                    .store_op(load_store.to_native_store())
-                    .clear_value(vk_clear_value(clear_value))
-                    .build()
-            })
-            .collect();
-
-        let depth_attachment_info = if let Some((image, load_store)) = depth_attachment {
-            vk::RenderingAttachmentInfoKHR::builder()
-                .image_view(image.view().native)
-                .image_layout(ImageLayout::DEPTH_STENCIL_ATTACHMENT.0)
-                .load_op(load_store.to_native_load())
-                .store_op(load_store.to_native_store())
-                .clear_value(vk_clear_value(&depth_clear_value))
-                .build()
-        } else {
-            Default::default()
-        };
-
-        let rendering_info = vk::RenderingInfoKHR::builder()
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: render_size.0,
-                    height: render_size.1,
-                },
-            })
-            .layer_count(1)
-            .color_attachments(&color_attachments_infos)
-            .depth_attachment(&depth_attachment_info);
-
-        unsafe {
-            self.device_wrapper
-                .native
-                .cmd_begin_rendering(self.native, &rendering_info);
-        }
-    }
-
-    pub fn end_rendering(&mut self) {
-        unsafe {
-            self.device_wrapper.native.cmd_end_rendering(self.native);
         }
     }
 
@@ -621,14 +557,16 @@ impl CmdList {
         };
     }
 
+    /// Copies tightly packed texels into a region of one mip level of one array layer.
     #[allow(clippy::too_many_arguments)]
-    pub fn copy_host_buffer_to_image_2d(
+    pub fn copy_buffer_to_image(
         &mut self,
         src_buffer: BufferHandle,
         src_offset: u64,
         dst_image: &Arc<Image>,
         dst_image_layout: ImageLayout,
         dst_offset: (u32, u32),
+        dst_array_layer: u32,
         dst_mip_level: u32,
         size: (u32, u32),
     ) {
@@ -643,7 +581,7 @@ impl CmdList {
             image_subresource: vk::ImageSubresourceLayers {
                 aspect_mask: dst_image.wrapper.aspect,
                 mip_level: dst_mip_level,
-                base_array_layer: 0,
+                base_array_layer: dst_array_layer,
                 layer_count: 1,
             },
             image_offset: vk::Offset3D {
@@ -662,54 +600,6 @@ impl CmdList {
             self.device_wrapper.native.cmd_copy_buffer_to_image(
                 self.native,
                 src_buffer.0,
-                dst_image.wrapper.native,
-                dst_image_layout.0,
-                &[region],
-            )
-        };
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_host_buffer_to_image_2d_array(
-        &mut self,
-        src_buffer: &HostBuffer<u8>,
-        src_offset: u64,
-        dst_image: &Arc<Image>,
-        dst_image_layout: ImageLayout,
-        dst_offset: (u32, u32, u32),
-        dst_mip_level: u32,
-        size: (u32, u32),
-    ) {
-        if size.0 == 0 || size.1 == 0 {
-            return;
-        }
-
-        let region = vk::BufferImageCopy {
-            buffer_offset: src_offset,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: dst_image.wrapper.aspect,
-                mip_level: dst_mip_level,
-                base_array_layer: dst_offset.2,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D {
-                x: dst_offset.0 as i32,
-                y: dst_offset.1 as i32,
-                z: 0,
-            },
-            image_extent: vk::Extent3D {
-                width: size.0,
-                height: size.1,
-                depth: 1,
-            },
-        };
-
-        unsafe {
-            self.device_wrapper.native.cmd_copy_buffer_to_image(
-                self.native,
-                src_buffer.buffer.native,
                 dst_image.wrapper.native,
                 dst_image_layout.0,
                 &[region],
@@ -776,72 +666,6 @@ impl CmdList {
         };
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn blit_image_2d(
-        &mut self,
-        src_image: &Arc<Image>,
-        src_image_layout: ImageLayout,
-        src_offset: (u32, u32),
-        src_size: (u32, u32),
-        src_mip_level: u32,
-        dst_image: &Arc<Image>,
-        dst_image_layout: ImageLayout,
-        dst_offset: (u32, u32),
-        dst_size: (u32, u32),
-        dst_mip_level: u32,
-    ) {
-        let region = vk::ImageBlit {
-            src_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: src_image.wrapper.aspect,
-                mip_level: src_mip_level,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            src_offsets: [
-                vk::Offset3D {
-                    x: src_offset.0 as i32,
-                    y: src_offset.1 as i32,
-                    z: 0,
-                },
-                vk::Offset3D {
-                    x: (src_offset.0 + src_size.0) as i32,
-                    y: (src_offset.1 + src_size.1) as i32,
-                    z: 1,
-                },
-            ],
-            dst_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: dst_image.wrapper.aspect,
-                mip_level: dst_mip_level,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            dst_offsets: [
-                vk::Offset3D {
-                    x: dst_offset.0 as i32,
-                    y: dst_offset.1 as i32,
-                    z: 0,
-                },
-                vk::Offset3D {
-                    x: (dst_offset.0 + dst_size.0) as i32,
-                    y: (dst_offset.1 + dst_size.1) as i32,
-                    z: 1,
-                },
-            ],
-        };
-
-        unsafe {
-            self.device_wrapper.native.cmd_blit_image(
-                self.native,
-                src_image.wrapper.native,
-                src_image_layout.0,
-                dst_image.wrapper.native,
-                dst_image_layout.0,
-                &[region],
-                vk::Filter::NEAREST,
-            )
-        };
-    }
-
     pub fn copy_query_pool_results_to_host<T: Copy>(
         &mut self,
         query_pool: &Arc<QueryPool>,
@@ -873,17 +697,6 @@ impl CmdList {
                 vk::WHOLE_SIZE,
                 value,
             );
-        }
-    }
-
-    pub fn fill_buffer2(&mut self, buffer: &impl BufferHandleImpl, offset: u64, size: u64, value: u32) {
-        if size == 0 {
-            return;
-        }
-        unsafe {
-            self.device_wrapper
-                .native
-                .cmd_fill_buffer(self.native, buffer.handle().0, offset, size, value);
         }
     }
 

@@ -1,30 +1,37 @@
 use crate::ecs::component::render_config::GPUResource;
-use crate::module::main_renderer::constants::MAX_FRAMES_IN_FLIGHT;
+use crate::ecs::component::uniform_data::BASIC_UNIFORM_BLOCK_MAX_SIZE;
+use crate::module::main_renderer::constants::{MAX_FRAMES_IN_FLIGHT, N_MAX_MATERIALS};
+use crate::module::main_renderer::gpu_types::{ADDITIONAL_PIPELINE_BINDINGS, FrameInfo, MaterialInfo};
 use crate::module::main_renderer::material_pipeline::MaterialPipelineSet;
+use crate::module::main_renderer::settings::TextureSettings;
 use crate::module::main_renderer::texture_atlas::TextureAtlas;
-use crate::module::main_renderer::vertex_mesh::RawVertexMesh;
+use crate::module::main_renderer::textures::{self, N_TEXTURE_ATLASES, TextureAtlasType};
+use crate::module::scene::N_MAX_OBJECTS;
 use common::shader_compiler::ShaderVariantConfig;
 use common::types::HashMap;
 use entity_data::EntityId;
 use index_pool::IndexPool;
 use smallvec::SmallVec;
+use std::mem;
 use std::sync::Arc;
+use vk_wrapper::buffer::BufferHandleImpl;
 use vk_wrapper::pipeline::CullMode;
+use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::{
-    AttachmentColorBlend, DescriptorPool, DescriptorSet, DeviceBuffer, PipelineSignature, PrimitiveTopology,
-    Sampler,
+    AttachmentColorBlend, BindingRes, BufferUsageFlags, DescriptorPool, DescriptorSet, Device, DeviceBuffer,
+    ImageLayout, PipelineSignature, Sampler, SamplerFilter, SamplerMipmap,
 };
 
 pub(crate) const N_CUSTOM_DESCRIPTORS: usize = 1;
 pub(crate) const GENERAL_OBJECT_DESCRIPTOR_IDX: usize = 0;
 
 pub struct RendererResources {
-    pub texture_atlases: [TextureAtlas; 4],
+    pub texture_atlases: [TextureAtlas; N_TEXTURE_ATLASES],
     pub _tex_atlas_sampler: Arc<Sampler>,
 
-    pub g_per_frame_pool: DescriptorPool,
+    pub per_frame_pool: DescriptorPool,
     /// One per frame slot: stages rewrite it while recording.
-    pub g_per_frame_in: [DescriptorSet; MAX_FRAMES_IN_FLIGHT],
+    pub per_frame_sets: [DescriptorSet; MAX_FRAMES_IN_FLIGHT],
 
     pub per_frame_ub: DeviceBuffer,
     pub material_buffer: DeviceBuffer,
@@ -33,9 +40,130 @@ pub struct RendererResources {
     pub uniform_buffer_offsets: IndexPool,
 
     pub renderables: HashMap<EntityId, Renderable>,
-    /// Meshes ready to be used on GPU (their staging buffers have been uploaded to GPU)
-    pub curr_vertex_meshes: HashMap<EntityId, Arc<RawVertexMesh>>,
     pub material_pipelines: Vec<MaterialPipelineSet>,
+}
+
+impl RendererResources {
+    pub(crate) fn new(
+        device: &Arc<Device>,
+        texture_settings: &TextureSettings,
+        max_texture_count: u32,
+    ) -> Self {
+        let per_frame_ub = device
+            .create_device_buffer(
+                BufferUsageFlags::TRANSFER_DST | BufferUsageFlags::UNIFORM,
+                device.align_for_uniform_dynamic_offset(mem::size_of::<FrameInfo>() as u64),
+                64,
+            )
+            .unwrap();
+        let uniform_buffer_basic = device
+            .create_device_buffer(
+                BufferUsageFlags::UNIFORM | BufferUsageFlags::TRANSFER_DST,
+                BASIC_UNIFORM_BLOCK_MAX_SIZE as u64,
+                N_MAX_OBJECTS as u64,
+            )
+            .unwrap();
+        // TODO: allow different alignments
+        assert_eq!(
+            uniform_buffer_basic.element_size(),
+            BASIC_UNIFORM_BLOCK_MAX_SIZE as u64
+        );
+        let material_buffer = device
+            .create_device_buffer(
+                BufferUsageFlags::TRANSFER_DST | BufferUsageFlags::STORAGE,
+                mem::size_of::<MaterialInfo>() as u64,
+                N_MAX_MATERIALS as u64,
+            )
+            .unwrap();
+
+        let g_signature = device
+            .create_pipeline_signature(&[], &*ADDITIONAL_PIPELINE_BINDINGS)
+            .unwrap();
+        let mut per_frame_pool = g_signature
+            .create_pool(
+                shader_ids::SET_GENERAL_PER_FRAME,
+                MAX_FRAMES_IN_FLIGHT as u32,
+                "per-frame",
+            )
+            .unwrap();
+        let per_frame_sets: [DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            std::array::from_fn(|_| per_frame_pool.alloc().unwrap());
+
+        let texture_atlases = textures::create_texture_atlases(device, texture_settings, max_texture_count);
+        let tex_atlas_sampler = device
+            .create_sampler(
+                SamplerFilter::NEAREST,
+                SamplerFilter::LINEAR,
+                SamplerMipmap::LINEAR,
+                SamplerClamp::REPEAT,
+                texture_settings.max_anisotropy,
+            )
+            .unwrap();
+
+        // Update pipeline inputs
+        for set in per_frame_sets {
+            unsafe {
+                device.update_descriptor_set(
+                    set,
+                    &[
+                        per_frame_pool.create_binding(
+                            shader_ids::BINDING_FRAME_INFO,
+                            0,
+                            BindingRes::BufferRange(
+                                per_frame_ub.handle(),
+                                0..mem::size_of::<FrameInfo>() as u64,
+                            ),
+                        ),
+                        per_frame_pool.create_binding(
+                            shader_ids::BINDING_MATERIAL_BUFFER,
+                            0,
+                            BindingRes::Buffer(material_buffer.handle()),
+                        ),
+                        per_frame_pool.create_binding(
+                            shader_ids::BINDING_ALBEDO_ATLAS,
+                            0,
+                            BindingRes::Image(
+                                texture_atlases[TextureAtlasType::ALBEDO as usize].image(),
+                                Some(Arc::clone(&tex_atlas_sampler)),
+                                ImageLayout::SHADER_READ,
+                            ),
+                        ),
+                        per_frame_pool.create_binding(
+                            shader_ids::BINDING_SPECULAR_ATLAS,
+                            0,
+                            BindingRes::Image(
+                                texture_atlases[TextureAtlasType::SPECULAR as usize].image(),
+                                Some(Arc::clone(&tex_atlas_sampler)),
+                                ImageLayout::SHADER_READ,
+                            ),
+                        ),
+                        per_frame_pool.create_binding(
+                            shader_ids::BINDING_NORMAL_ATLAS,
+                            0,
+                            BindingRes::Image(
+                                texture_atlases[TextureAtlasType::NORMAL as usize].image(),
+                                Some(Arc::clone(&tex_atlas_sampler)),
+                                ImageLayout::SHADER_READ,
+                            ),
+                        ),
+                    ],
+                );
+            }
+        }
+
+        RendererResources {
+            texture_atlases,
+            _tex_atlas_sampler: tex_atlas_sampler,
+            per_frame_pool,
+            per_frame_sets,
+            per_frame_ub,
+            material_buffer,
+            uniform_buffer_basic,
+            uniform_buffer_offsets: IndexPool::new(),
+            renderables: HashMap::with_capacity(N_MAX_OBJECTS),
+            material_pipelines: vec![],
+        }
+    }
 }
 
 pub struct Renderable {
@@ -46,46 +174,7 @@ pub struct Renderable {
     pub descriptor_sets: [DescriptorSet; N_CUSTOM_DESCRIPTORS],
 }
 
-/// GPU objects that are no longer used by new frames but may still be read by a frame in flight.
-/// They are released when the frame slot comes around again.
-#[derive(Default)]
-pub(crate) struct RetiredResources {
-    pub meshes: Vec<Arc<RawVertexMesh>>,
-    pub renderables: RetiredRenderables,
-}
-
-#[derive(Default)]
-pub(crate) struct RetiredRenderables {
-    /// `(material pipeline, per-object set)`
-    pub desc_sets: Vec<(u32, DescriptorSet)>,
-    pub uniform_indices: Vec<usize>,
-    pub resources: Vec<GPUResource>,
-}
-
-impl RetiredResources {
-    /// Releases everything. The GPU must have finished all frames that could use these objects.
-    pub fn free(
-        &mut self,
-        material_pipelines: &mut [MaterialPipelineSet],
-        uniform_buffer_offsets: &mut IndexPool,
-    ) {
-        self.meshes.clear();
-
-        let r = &mut self.renderables;
-        for (mat_pipeline, set) in r.desc_sets.drain(..) {
-            material_pipelines[mat_pipeline as usize]
-                .per_object_desc_pool
-                .free(set);
-        }
-        for idx in r.uniform_indices.drain(..) {
-            let _ = uniform_buffer_offsets.return_id(idx);
-        }
-        r.resources.clear();
-    }
-}
-
 pub struct MaterialPipelineParams<'a> {
-    pub topology: PrimitiveTopology,
     pub cull: CullMode,
     pub blend: AttachmentColorBlend,
     pub signatures: &'a HashMap<ShaderVariantConfig, Arc<PipelineSignature>>,
