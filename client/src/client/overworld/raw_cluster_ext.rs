@@ -26,7 +26,9 @@ pub struct ClusterMeshes {
 
 impl ClusterMeshes {
     pub fn is_empty(&self) -> bool {
-        self.opaque.vertex_count() == 0 && self.cutout.vertex_count() == 0 && self.translucent.vertex_count() == 0
+        self.opaque.vertex_count() == 0
+            && self.cutout.vertex_count() == 0
+            && self.translucent.vertex_count() == 0
     }
 }
 
@@ -123,7 +125,11 @@ struct AmbientCells {
 impl AmbientCells {
     const CENTER: usize = 13;
 
-    fn new(accessor: &ClusterNeighbourhoodAccessor, res_map: &ResourceMapping, pos: &RelativeBlockPos) -> Self {
+    fn new(
+        accessor: &ClusterNeighbourhoodAccessor,
+        res_map: &ResourceMapping,
+        pos: &RelativeBlockPos,
+    ) -> Self {
         let registry = accessor.registry();
         let mut cells = [0.0; 27];
         let mut hiding = 0;
@@ -133,7 +139,10 @@ impl AmbientCells {
                 continue;
             };
             let block = registry.get_block(state.block_id()).unwrap();
-            let foliage = res_map.textured_model_for_block(state.block_id()).scatter().is_some();
+            let foliage = res_map
+                .textured_model_for_block(state.block_id())
+                .scatter()
+                .is_some();
             let fills = !block.occluder().is_empty() || foliage;
             *cell = fills as u8 as f32;
             if foliage || block.occluder().is_full() {
@@ -180,7 +189,13 @@ impl AmbientCells {
         for corner in 0..8 {
             let d = I32Vec3::new(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
             let weight = (0..3)
-                .map(|axis| if d[axis] == 1 { frac[axis] } else { 1.0 - frac[axis] })
+                .map(|axis| {
+                    if d[axis] == 1 {
+                        frac[axis]
+                    } else {
+                        1.0 - frac[axis]
+                    }
+                })
                 .product::<f32>();
             let cell = |axis: usize| (base[axis] as i32 + d[axis] + 1) as usize;
             filled += weight * self.cells[cell(0) + cell(1) * 3 + cell(2) * 9];
@@ -384,19 +399,50 @@ fn calc_liquid_height_cached(
     pos: &RelativeBlockPos,
 ) -> f32 {
     let registry = accessor.registry();
+    if pos.0.y < 0 {
+        // Corners below the cluster are only asked for by its bottom layer
+        return calc_liquid_height(pos, accessor, registry);
+    }
     let entry = &mut cache[pos.0.x as usize][pos.0.y as usize][pos.0.z as usize];
     // Use a cache to reduce the number of calculations by a factor of ~4
     *entry.get_or_insert_with(|| calc_liquid_height(pos, accessor, registry))
+}
+
+/// Whether the top corner at `pos` (same layout as [calc_liquid_height]) belongs to a free liquid
+/// surface, that is, one of the four blocks around it holds liquid with no liquid above.
+fn liquid_corner_on_surface(pos: &RelativeBlockPos, accessor: &ClusterNeighbourhoodAccessor) -> bool {
+    (-1..=0_i32).any(|i| {
+        (-1..=0_i32).any(|j| {
+            let rel_pos = pos.offset(&glm::vec3(i, 0, j));
+            let has_liquid = |p: &RelativeBlockPos| {
+                accessor
+                    .get_block(p)
+                    .is_some_and(|b| b.liquid_state().level() > 0)
+            };
+            has_liquid(&rel_pos) && !has_liquid(&rel_pos.offset(Facing::PositiveY.direction()))
+        })
+    })
+}
+
+/// Which corners of a liquid block move with the surface waves. All faces that meet at a point
+/// must agree, otherwise the waves open gaps between them.
+#[derive(Default)]
+struct LiquidCornerWaving {
+    /// Corners at the liquid height of the block.
+    top: [bool; 4],
+    /// Corners at the bottom of the block. These move only where they lie on the surface of the
+    /// liquid below, as at the foot of a step in flowing liquid.
+    bottom: [bool; 4],
 }
 
 fn construct_liquid_quad(
     posf: &Vec3,
     material_id: u16,
     liquid_heights: &[f32; 4],
+    waving: &LiquidCornerWaving,
     facing: Facing,
     light_level: LightLevel,
     sky_light_level: LightLevel,
-    is_surface: bool,
     vertices: &mut Vec<PackedVertex>,
 ) {
     const P000: Vec3 = Vec3::new(0.0, 0.0, 0.0);
@@ -466,6 +512,13 @@ fn construct_liquid_quad(
     };
 
     vertices.extend(quad_vertices.into_iter().zip(QUAD_UV_2D).map(|(pos, uv)| {
+        // Corners are at 0 or 1 in XZ, indexed like `liquid_heights`
+        let corner = (pos.x as usize) * 2 + pos.z as usize;
+        let waving = if pos.y > 0.0 {
+            waving.top[corner]
+        } else {
+            waving.bottom[corner]
+        };
         Vertex {
             position: posf + pos,
             normal,
@@ -474,8 +527,7 @@ fn construct_liquid_quad(
             lighting,
             sky_lighting,
             material_id,
-            // Only the upper edge of a surface cell moves; the bottom stays attached
-            waving: is_surface && pos.y > 0.0,
+            waving,
             swaying: false,
         }
         .pack()
@@ -615,15 +667,21 @@ fn gen_block_vertices(
     let contains_liquid = state.liquid_state().level() > 0;
     let mut liquid_material_id = u16::MAX;
     let mut liquid_heights = [0_f32; 4];
+    let mut liquid_waving = LiquidCornerWaving::default();
 
     // Calculate liquid heights if it is present
     if contains_liquid {
         liquid_material_id = res_map.material_for_liquid(state.liquid_state().liquid_id());
         for x in 0..2 {
             for z in 0..2 {
+                let corner = (x * 2 + z) as usize;
                 let rel = pos.offset(&glm::vec3(x, 0, z));
-                let height = calc_liquid_height_cached(accessor, liquid_cache, &rel);
-                liquid_heights[(x * 2 + z) as usize] = height;
+                liquid_heights[corner] = calc_liquid_height_cached(accessor, liquid_cache, &rel);
+                liquid_waving.top[corner] = liquid_corner_on_surface(&rel, accessor);
+
+                let below = rel.offset(Facing::NegativeY.direction());
+                liquid_waving.bottom[corner] = liquid_corner_on_surface(&below, accessor)
+                    && calc_liquid_height_cached(accessor, liquid_cache, &below) >= 1.0;
             }
         }
     } else if block.is_model_invisible() {
@@ -698,12 +756,6 @@ fn gen_block_vertices(
         }
     }
 
-    // Liquid with air above it has a free surface that waves
-    let liquid_is_surface = contains_liquid
-        && accessor
-            .get_block(&pos.offset(Facing::PositiveY.direction()))
-            .is_none_or(|above| above.liquid_state().level() == 0);
-
     // Generate side faces
     for i in 0..6 {
         let facing = Facing::from_u8(i as u8);
@@ -726,10 +778,10 @@ fn gen_block_vertices(
                     &posf,
                     liquid_material_id,
                     &liquid_heights,
+                    &liquid_waving,
                     facing,
                     state.regular_light_state(),
                     state.sky_light_state(),
-                    liquid_is_surface,
                     vertices_translucent,
                 );
             }
