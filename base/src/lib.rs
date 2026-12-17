@@ -13,6 +13,7 @@ use crate::overworld::accessor::{
     OverworldAccessor, ReadOnlyOverworldAccessor, ReadOnlyOverworldAccessorImpl,
 };
 use crate::overworld::block::Block;
+use crate::overworld::cluster_part_set::{ClusterPartSet, part_idx_to_dir};
 use crate::overworld::facing::Facing;
 use crate::overworld::light_state::LightLevel;
 use crate::overworld::liquid_state::LiquidState;
@@ -38,6 +39,11 @@ pub fn on_liquid_tick(
     access: &mut ReadOnlyOverworldAccessor,
     mut result: OverworldActionsBuilder,
 ) -> bool {
+    let block = registry.get_block(block_data.block_id()).unwrap();
+    if !block.can_pass_liquid() {
+        return false;
+    }
+    // Liquids move one step every 10 ticks
     if tick % 10 != 0 {
         return true;
     }
@@ -50,12 +56,6 @@ pub fn on_liquid_tick(
     } else {
         LiquidState::new(curr_liquid.liquid_id(), 0)
     };
-
-    let block = registry.get_block(block_data.block_id()).unwrap();
-
-    if !block.can_pass_liquid() {
-        return false;
-    }
 
     // Check top
     {
@@ -298,10 +298,21 @@ pub fn process_active_blocks(
 ) -> Vec<OverworldActionsStorage> {
     let total_after_actions = Mutex::new(Vec::with_capacity(loaded_clusters.read().len()));
 
-    loaded_clusters.read().par_iter().for_each(|(cl_pos, o_cluster)| {
+    let o_clusters = loaded_clusters.read();
+
+    o_clusters.par_iter().for_each(|(cl_pos, o_cluster)| {
         if !o_cluster.has_active_blocks.load(MO_RELAXED) {
             return;
         }
+
+        // Cells next to a cluster that is not loaded wait until it is: their ticks read it. Clusters
+        // beyond the loaded region never load, so cells there stay active without any work.
+        let neighbour_loaded: [bool; ClusterPartSet::NUM] = std::array::from_fn(|idx| {
+            o_clusters
+                .get(&cl_pos.offset_i32(&part_idx_to_dir(idx)))
+                .is_some_and(|o_cluster| o_cluster.state().is_loaded())
+        });
+        let all_neighbours_loaded = neighbour_loaded.iter().all(|loaded| *loaded);
 
         let Some(cluster) = ClusterState::ready(&o_cluster.cluster) else {
             return;
@@ -313,6 +324,9 @@ pub fn process_active_blocks(
             OverworldAccessor::new(Arc::clone(registry), Arc::clone(loaded_clusters)).into_read_only();
 
         for (pos, block_data) in cluster.active_blocks() {
+            if !all_neighbours_loaded && !ClusterPartSet::touched_by(&pos).all(|idx| neighbour_loaded[idx]) {
+                continue;
+            }
             let global_pos = cl_pos.to_block_pos().offset(&glm::convert(*pos.get()));
             let block = registry.get_block(block_data.block_id()).unwrap();
             let mut keep_active = false;
@@ -385,9 +399,7 @@ pub fn check_block(registry: &Registry, access: &mut OverworldAccessor, pos: &Bl
 
     for dir in &Facing::DIRECTIONS {
         let rel_pos = pos.offset_i32(dir);
-        access.update_block(&rel_pos, |data| {
-            *data.active_mut() = true;
-        });
+        access.set_active(&rel_pos, true);
     }
 }
 
@@ -504,9 +516,7 @@ pub fn apply_overworld_actions(
             unsafe { action.apply(&mut access) };
         }
         for (pos, activity) in &changes.activities {
-            access.update_block(pos, |v| {
-                *v.active_mut() = *activity;
-            });
+            access.set_active(pos, *activity);
         }
         for (pos, liquid) in &changes.liquids {
             access.set_liquid_state(pos, *liquid);

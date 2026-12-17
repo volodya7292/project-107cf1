@@ -10,7 +10,7 @@ use common::nd_range::NDRange;
 use common::parking_lot::RawRwLock;
 use common::parking_lot::lock_api::{ArcRwLockReadGuard, ArcRwLockUpgradableReadGuard, ArcRwLockWriteGuard};
 use common::types::Bool;
-use common::types::HashMap;
+use common::types::{HashMap, HashSet};
 use common::{MO_RELAXED, glm};
 use entity_data::EntityStorage;
 use glm::{DVec3, I64Vec3};
@@ -52,6 +52,8 @@ impl AccessGuard {
 pub struct ClustersAccessorCache {
     loaded_clusters: LoadedClusters,
     clusters_cache: HashMap<ClusterPos, AccessGuard>,
+    /// Clusters already marked as [`OverworldCluster::dirty`] through this cache.
+    marked_dirty: HashSet<ClusterPos>,
 }
 
 fn read_access_cluster(o_cluster: &OverworldCluster) -> Option<AccessGuard> {
@@ -76,6 +78,17 @@ impl ClustersAccessorCache {
         Self {
             loaded_clusters,
             clusters_cache: HashMap::with_capacity(32),
+            marked_dirty: HashSet::with_capacity(8),
+        }
+    }
+
+    /// Tells the orchestrator that the cluster changed (see [`OverworldCluster::dirty`]).
+    fn mark_dirty(&mut self, cluster_pos: &ClusterPos) {
+        if !self.marked_dirty.insert(*cluster_pos) {
+            return;
+        }
+        if let Some(o_cluster) = self.loaded_clusters.read().get(cluster_pos) {
+            o_cluster.dirty.store(true, MO_RELAXED);
         }
     }
 
@@ -121,10 +134,6 @@ impl ClustersAccessorCache {
                     }
                 };
 
-                let clusters = self.loaded_clusters.read();
-                let o_cluster = clusters.get(cluster_pos).unwrap();
-                o_cluster.dirty.store(true, MO_RELAXED);
-
                 Some(guard.into_mut())
             }
             hash_map::Entry::Vacant(e) => {
@@ -143,8 +152,6 @@ impl ClustersAccessorCache {
                 if t_cluster.is_compressed() {
                     t_cluster.decompress();
                 }
-
-                o_cluster.dirty.store(true, MO_RELAXED);
 
                 t_cluster.unwrap().update_used_time();
                 Some(e.insert(AccessGuard::Write(t_cluster)))
@@ -269,90 +276,112 @@ impl OverworldAccessor {
         &mut self.cache
     }
 
-    /// Returns block data or `None` if the respective cluster is not loaded
-    pub fn update_block<F: FnOnce(&mut BlockDataMut)>(&mut self, pos: &BlockPos, update_fn: F) -> bool {
-        if let Some(cluster) = self
-            .cache
-            .access_cluster_mut(&pos.cluster_pos())
-            .map(|access| access.cluster_mut())
-        {
-            let cluster_block_pos = pos.cluster_block_pos();
-            let pos_idx = cluster_block_pos.index();
-            let mut block_data = cluster.raw.get_mut(&cluster_block_pos);
+    /// Changes the block at `pos` if its cluster is loaded; `change` tells what it changed.
+    /// Returns `false` if the cluster is not loaded.
+    fn modify_block<F: FnOnce(&mut BlockDataMut) -> BlockChange>(&mut self, pos: &BlockPos, change: F) -> bool {
+        let cluster_pos = pos.cluster_pos();
+        let Some(access) = self.cache.access_cluster_mut(&cluster_pos) else {
+            return false;
+        };
+        let cluster = access.cluster_mut();
+        let cluster_block_pos = pos.cluster_block_pos();
+        let mut data = cluster.raw.get_mut(&cluster_block_pos);
 
-            update_fn(&mut block_data);
-            let active_after_update = block_data.active();
+        let change = change(&mut data);
+        let active = data.active();
 
-            cluster.active_cells.set(pos_idx, active_after_update);
-            cluster.dirty_parts.set_from_block_pos(&cluster_block_pos);
-
-            true
-        } else {
-            false
+        match change {
+            BlockChange::None => return true,
+            BlockChange::Hidden => {}
+            BlockChange::Visible => {
+                cluster.mesh_changes.set_from_block_pos(&cluster_block_pos);
+            }
         }
+        cluster.active_cells.set(cluster_block_pos.index(), active);
+        self.cache.mark_dirty(&cluster_pos);
+        true
+    }
+
+    /// Returns `false` if the respective cluster is not loaded
+    pub fn update_block<F: FnOnce(&mut BlockDataMut)>(&mut self, pos: &BlockPos, update_fn: F) -> bool {
+        self.modify_block(pos, |data| {
+            update_fn(data);
+            BlockChange::Visible
+        })
+    }
+
+    /// Activates or deactivates the cell if the respective cluster is loaded.
+    pub fn set_active(&mut self, pos: &BlockPos, active: bool) {
+        self.modify_block(pos, |data| {
+            if data.active() == active {
+                return BlockChange::None;
+            }
+            *data.active_mut() = active;
+            BlockChange::Hidden
+        });
     }
 
     /// Sets liquid state if the respective cluster is loaded. Activates the cell if the liquid is a source.
     pub fn set_liquid_state(&mut self, pos: &BlockPos, liquid: LiquidState) {
-        if let Some(cluster) = self
-            .cache
-            .access_cluster_mut(&pos.cluster_pos())
-            .map(|access| access.cluster_mut())
-        {
-            let cluster_block_pos = pos.cluster_block_pos();
-            let mut data = cluster.raw.get_mut(&cluster_block_pos);
+        self.modify_block(pos, |data| {
+            let changed = *data.liquid_state() != liquid;
+            let activated = !data.active();
 
             *data.liquid_state_mut() = liquid;
-
             // The liquid must spread or vanish
             *data.active_mut() = true;
-            cluster.active_cells.set(cluster_block_pos.index(), data.active());
 
-            cluster.dirty_parts.set_from_block_pos(&cluster_block_pos);
-        }
+            BlockChange::of(changed, activated)
+        });
     }
 
     /// Sets light level if the respective cluster is loaded
     pub fn set_light_source(&mut self, pos: &BlockPos, light_level: LightLevel, ty: LightType) {
-        if let Some(cluster) = self
-            .cache
-            .access_cluster_mut(&pos.cluster_pos())
-            .map(|access| access.cluster_mut())
-        {
-            let cluster_block_pos = pos.cluster_block_pos();
-            let mut data = cluster.raw.get_mut(&cluster_block_pos);
+        self.modify_block(pos, |data| {
+            let changed = data.raw_light_source() != light_level || data.light_source_type() != ty;
+            let activated = !data.active();
 
             *data.raw_light_source_mut() = light_level;
             *data.light_source_type_mut() = ty;
-
             // The light must spread or vanish
             *data.active_mut() = true;
-            cluster.active_cells.set(cluster_block_pos.index(), data.active());
 
-            cluster.dirty_parts.set_from_block_pos(&cluster_block_pos);
-        }
+            BlockChange::of(changed, activated)
+        });
     }
 
     /// Sets light level if the respective cluster is loaded
     pub fn set_light_state(&mut self, pos: &BlockPos, light_level: LightLevel, ty: LightType) {
-        if let Some(cluster) = self
-            .cache
-            .access_cluster_mut(&pos.cluster_pos())
-            .map(|access| access.cluster_mut())
-        {
-            let cluster_block_pos = pos.cluster_block_pos();
-            let mut data = cluster.raw.get_mut(&cluster_block_pos);
-
-            match ty {
-                LightType::Regular => {
-                    *data.regular_light_state_mut() = light_level;
-                }
-                LightType::Sky => {
-                    *data.sky_light_state_mut() = light_level;
-                }
+        self.modify_block(pos, |data| {
+            let state = match ty {
+                LightType::Regular => data.regular_light_state_mut(),
+                LightType::Sky => data.sky_light_state_mut(),
+            };
+            if *state == light_level {
+                return BlockChange::None;
             }
+            *state = light_level;
+            BlockChange::Visible
+        });
+    }
+}
 
-            cluster.dirty_parts.set_from_block_pos(&cluster_block_pos);
+/// What a change of a block changed.
+enum BlockChange {
+    None,
+    /// Only saved state that meshes don't show, like the activity of the cell
+    Hidden,
+    Visible,
+}
+
+impl BlockChange {
+    fn of(visible_changed: bool, hidden_changed: bool) -> Self {
+        if visible_changed {
+            Self::Visible
+        } else if hidden_changed {
+            Self::Hidden
+        } else {
+            Self::None
         }
     }
 }

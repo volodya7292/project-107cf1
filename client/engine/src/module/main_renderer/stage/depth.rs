@@ -434,6 +434,7 @@ impl DepthStage {
         );
 
         // Render solid objects for each cascade
+        cl.begin_label("shadow_map");
         cl.begin_render_pass(
             &self.shadow_map_render_pass,
             &main_shadow_framebuffer,
@@ -442,6 +443,7 @@ impl DepthStage {
         );
         cl.execute_secondary(cmd_lists.lock().iter());
         cl.end_render_pass();
+        cl.end_label();
 
         resources.create(Self::RES_LIGHT_PROJ, Arc::new(self.last_light_proj));
         resources.create(Self::RES_LIGHT_VIEW, Arc::new(self.last_light_view));
@@ -842,6 +844,7 @@ impl RenderStage for DepthStage {
         }
 
         // Render solid objects
+        cl.begin_label("depth");
         cl.begin_render_pass(
             &self.depth_render_pass,
             &framebuffer,
@@ -855,6 +858,7 @@ impl RenderStage for DepthStage {
         cl.next_subpass(true);
         cl.execute_secondary(translucency_depths_cmd_lists.lock().iter());
         cl.end_render_pass();
+        cl.end_label();
 
         // Render main shadow map
         // ----------------------------------------------------------------------------------------

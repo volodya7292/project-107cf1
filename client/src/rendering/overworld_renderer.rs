@@ -35,7 +35,8 @@ use std::sync::{Arc, atomic};
 pub struct OverworldRenderer {
     default_queue: Arc<SafeThreadPool>,
     device: Arc<vkw::Device>,
-    cluster_mat_pipeline: u32,
+    cluster_opaque_mat_pipeline: u32,
+    cluster_cutout_mat_pipeline: u32,
     registry: Arc<Registry>,
     resource_mapping: Arc<ResourceMapping>,
     loaded_clusters: LoadedClusters,
@@ -92,8 +93,17 @@ struct RCluster {
 
 #[derive(Default)]
 struct ClusterEntities {
-    solid: ObjectEntityId<VertexMeshObject>,
+    opaque: ObjectEntityId<VertexMeshObject>,
+    cutout: ObjectEntityId<VertexMeshObject>,
     translucent: ObjectEntityId<VertexMeshObject>,
+}
+
+impl ClusterEntities {
+    fn remove(&self, scene: &mut Scene) {
+        scene.remove_object(&self.opaque);
+        scene.remove_object(&self.cutout);
+        scene.remove_object(&self.translucent);
+    }
 }
 
 async fn build_cluster_mesh(update: PendingUpdate) {
@@ -117,7 +127,8 @@ async fn build_cluster_mesh(update: PendingUpdate) {
 impl OverworldRenderer {
     pub fn new(
         device: Arc<vkw::Device>,
-        cluster_mat_pipeline: u32,
+        cluster_opaque_mat_pipeline: u32,
+        cluster_cutout_mat_pipeline: u32,
         registry: Arc<Registry>,
         resource_mapping: Arc<ResourceMapping>,
         loaded_clusters: LoadedClusters,
@@ -126,7 +137,8 @@ impl OverworldRenderer {
         Self {
             default_queue: default_queue().unwrap(),
             device,
-            cluster_mat_pipeline,
+            cluster_opaque_mat_pipeline,
+            cluster_cutout_mat_pipeline,
             registry,
             resource_mapping,
             loaded_clusters,
@@ -194,7 +206,7 @@ impl OverworldRenderer {
 
         // 2. Collect dependent clusters, meshes of which may have been affected by changes of this cluster
         for (pos, parts) in &overworld_update.dirty_clusters_parts {
-            for part_idx in parts.iter_ones() {
+            for part_idx in parts.border_parts() {
                 let dir = part_idx_to_dir(part_idx);
                 let rel_pos = pos.offset_i32(&dir);
 
@@ -330,8 +342,7 @@ impl OverworldRenderer {
         for pos in removals {
             self.to_remove.remove(&pos);
             if let Some(entities) = self.entities.remove(&pos) {
-                scene.remove_object(&entities.solid);
-                scene.remove_object(&entities.translucent);
+                entities.remove(scene);
             }
             to_update_mesh.remove(&pos);
         }
@@ -344,7 +355,7 @@ impl OverworldRenderer {
         let stream_pos = self.last_stream_pos;
 
         for (pos, meshes) in to_update_mesh.iter() {
-            if meshes.solid.vertex_count() == 0 && meshes.transparent.vertex_count() == 0 {
+            if meshes.is_empty() {
                 empty_keys.push(*pos);
             } else {
                 let center: DVec3 = glm::convert(pos.get().add_scalar(half_cluster));
@@ -354,8 +365,7 @@ impl OverworldRenderer {
         for pos in empty_keys {
             to_update_mesh.remove(&pos);
             if let Some(entities) = self.entities.remove(&pos) {
-                scene.remove_object(&entities.solid);
-                scene.remove_object(&entities.translucent);
+                entities.remove(scene);
             }
         }
 
@@ -373,40 +383,43 @@ impl OverworldRenderer {
 
             let entities = self.entities.entry(pos).or_insert_with(|| {
                 let transform_comp = TransformC::new().with_position(glm::convert(*pos.get()));
-                let render_config_solid = MeshRenderConfigC::new(self.cluster_mat_pipeline, false);
-                let render_config_translucent = MeshRenderConfigC::new(self.cluster_mat_pipeline, true);
-
-                let entity_solid = scene.add_object(
-                    Some(self.root_entity),
-                    VertexMeshObject::new(transform_comp, render_config_solid, Default::default()),
-                );
-                let entity_translucent = scene.add_object(
-                    Some(self.root_entity),
-                    VertexMeshObject::new(transform_comp, render_config_translucent, Default::default()),
-                );
+                let render_config_opaque = MeshRenderConfigC::new(self.cluster_opaque_mat_pipeline, false);
+                let render_config_cutout = MeshRenderConfigC::new(self.cluster_cutout_mat_pipeline, false);
+                let render_config_translucent = MeshRenderConfigC::new(self.cluster_opaque_mat_pipeline, true);
+                let mut add = |config| {
+                    scene
+                        .add_object(
+                            Some(self.root_entity),
+                            VertexMeshObject::new(transform_comp, config, Default::default()),
+                        )
+                        .unwrap()
+                };
 
                 ClusterEntities {
-                    solid: entity_solid.unwrap(),
-                    translucent: entity_translucent.unwrap(),
+                    opaque: add(render_config_opaque),
+                    cutout: add(render_config_cutout),
+                    translucent: add(render_config_translucent),
                 }
             });
 
             {
-                let mut entry = scene.entry(&entities.solid);
-                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.solid.raw());
+                let mut entry = scene.entry(&entities.opaque);
+                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.opaque.raw());
+            }
+            {
+                let mut entry = scene.entry(&entities.cutout);
+                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.cutout.raw());
             }
             {
                 let mut entry = scene.entry(&entities.translucent);
-                *entry.get_mut_checked::<VertexMeshC>().unwrap() =
-                    VertexMeshC::new(&meshes.transparent.raw());
+                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.translucent.raw());
             }
         }
     }
 
     pub fn cleanup_everything(&mut self, scene: &mut Scene) {
-        for (_, entities) in &self.entities {
-            scene.remove_object(&entities.solid);
-            scene.remove_object(&entities.translucent);
+        for entities in self.entities.values() {
+            entities.remove(scene);
         }
     }
 }

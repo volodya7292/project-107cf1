@@ -155,6 +155,8 @@ impl Default for QuadTexUV {
 pub struct TexturedQuad {
     pub vertices: [Vertex; 4],
     pub transparent: bool,
+    /// The material has holes (see [`crate::rendering::texture_material::TextureMaterial::cutout`]).
+    pub cutout: bool,
     /// How the quad's texture may be turned per block; see [`orient_uvs`].
     pub orientation: Orientation,
 }
@@ -228,6 +230,7 @@ pub struct TexturedBlockModel {
     merge_enabled: bool,
     scatter: Option<TexturedScatter>,
     aabbs: Vec<AABB>,
+    two_sided: bool,
 }
 
 impl TexturedBlockModel {
@@ -251,6 +254,7 @@ impl TexturedBlockModel {
             merge_enabled: true,
             scatter: None,
             aabbs: model.aabbs().to_vec(),
+            two_sided: model.is_two_sided(),
         };
 
         // Calculate general occluder
@@ -358,6 +362,7 @@ impl TexturedBlockModel {
                 TexturedQuad {
                     vertices: tex_vertices.into_inner().unwrap(),
                     transparent: mat.translucent(),
+                    cutout: mat.cutout(),
                     orientation: mat.orientation(),
                 }
             })
@@ -398,6 +403,11 @@ impl TexturedBlockModel {
     pub fn get_quads_by_facing(&self, facing: Facing) -> &[TexturedQuad] {
         let range = self.side_quad_vertices[facing as usize].clone();
         &self.quads[range]
+    }
+
+    /// Whether the quads are seen from both sides (see [`BlockModel::two_sided`]).
+    pub fn is_two_sided(&self) -> bool {
+        self.two_sided
     }
 
     pub fn get_inner_quads(&self) -> &[TexturedQuad] {

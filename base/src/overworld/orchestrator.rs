@@ -183,9 +183,9 @@ fn remove_clusters(
 }
 
 pub struct OverworldUpdateResult {
-    /// When a cluster C has dirty parts, respective auxiliary parts of neighbour clusters
-    /// must be updated with cells from opposite parts of C.  
-    /// This represents clusters and their respective dirty parts
+    /// Clusters whose meshes must be built again, with the parts that changed (see
+    /// [`ClusterPartSet`]): the meshes of neighbours next to changed border parts must be built
+    /// again too.
     pub dirty_clusters_parts: HashMap<ClusterPos, ClusterPartSet>,
     pub new_clusters: Vec<ClusterPos>,
     pub removed_clusters: Vec<ClusterPos>,
@@ -306,9 +306,10 @@ impl OverworldOrchestrator {
 
         let mut just_loaded_clusters = HashSet::with_capacity(1024);
 
-        // 3. Collect dirty clusters
+        // 3. Collect changed clusters
         // ------------------------------------------------------------------------------------------------------
-        let mut dirty_clusters = HashMap::with_capacity(1024);
+        let mut changed_clusters = HashSet::with_capacity(1024);
+        let mut dirty_meshes = HashMap::with_capacity(1024);
 
         for (pos, o_cluster) in &*o_clusters {
             if !o_cluster.state().is_loaded() {
@@ -323,8 +324,11 @@ impl OverworldOrchestrator {
                 continue;
             }
 
-            let dirty_parts = cluster.take_dirty_parts();
-            dirty_clusters.insert(*pos, dirty_parts);
+            changed_clusters.insert(*pos);
+            let parts = cluster.take_mesh_changes();
+            if parts.has_any() {
+                dirty_meshes.insert(*pos, parts);
+            }
         }
 
         // 4. Check for previous finished load tasks
@@ -342,18 +346,19 @@ impl OverworldOrchestrator {
 
             o_cluster.state.store(ClusterStateEnum::Loaded as u32, MO_RELEASE);
 
-            if !dirty_clusters.contains_key(pos) && loaded_type == LoadedType::Loaded {
+            if !changed_clusters.contains(pos) && loaded_type == LoadedType::Loaded {
                 // The cluster hasn't been modified since loading
                 // and hence 'just' loaded without the need for persistence.
                 just_loaded_clusters.insert(*pos);
             }
 
-            dirty_clusters.insert(*pos, ClusterPartSet::ALL);
+            changed_clusters.insert(*pos);
+            dirty_meshes.insert(*pos, ClusterPartSet::ALL);
         }
 
-        // 5. Check dirty clusters for active blocks
+        // 5. Check changed clusters for active blocks
         // ------------------------------------------------------------------------------------------------------
-        for (pos, _) in &dirty_clusters {
+        for pos in &changed_clusters {
             let o_cluster = o_clusters.get(pos).unwrap();
             let t_cluster = o_cluster.cluster.read();
             let has_active_blocks = t_cluster.has_active_blocks();
@@ -409,7 +414,7 @@ impl OverworldOrchestrator {
 
         // 7. Persist changed clusters (but not that has just been loaded)
         // ------------------------------------------------------------------------------------------------------
-        for (pos, _) in &dirty_clusters {
+        for pos in &changed_clusters {
             if just_loaded_clusters.contains(pos) {
                 continue;
             }
@@ -419,7 +424,7 @@ impl OverworldOrchestrator {
         }
 
         OverworldUpdateResult {
-            dirty_clusters_parts: dirty_clusters,
+            dirty_clusters_parts: dirty_meshes,
             new_clusters: to_add,
             removed_clusters: to_remove,
         }

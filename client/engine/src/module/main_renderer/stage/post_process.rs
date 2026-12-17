@@ -568,6 +568,7 @@ impl PostProcessStage {
             )
         }
 
+        cl.begin_label("g_buffer_merge");
         cl.begin_render_pass(&self.merge_render_pass, &merge_framebuffer, &[], false);
         cl.bind_pipeline(&self.merge_pipeline);
         cl.bind_graphics_inputs(
@@ -578,6 +579,7 @@ impl PostProcessStage {
         );
         cl.draw(3, 0);
         cl.end_render_pass();
+        cl.end_label();
 
         Arc::clone(merge_framebuffer.get_image(0).unwrap())
     }
@@ -664,6 +666,7 @@ impl PostProcessStage {
                     .update_descriptor_set(resources_desc.get(0), &bindings);
             }
 
+            cl.begin_label(&format!("post_{name}"));
             cl.bind_pipeline(pipeline);
             cl.begin_render_pass(&self.custom_process_render_pass, &fb, &[], false);
 
@@ -671,6 +674,7 @@ impl PostProcessStage {
             cl.draw(3, 0);
 
             cl.end_render_pass();
+            cl.end_label();
 
             curr_back_image = Arc::clone(fb.get_image(0).unwrap());
         }
@@ -732,9 +736,11 @@ impl PostProcessStage {
             &[desc.get(0)],
             &[],
         );
+        cl.begin_label("combine_main_overlay");
         cl.begin_render_pass(&self.combine_main_overlay_render_pass, &framebuffer, &[], false);
         cl.draw(3, 0);
         cl.end_render_pass();
+        cl.end_label();
 
         Arc::clone(framebuffer.get_image(0).unwrap())
     }
@@ -866,6 +872,7 @@ impl PostProcessStage {
         // ------------------------------------------------------------------------------------
 
         // Do downscaling
+        cl.begin_label("bloom");
         cl.bind_pipeline(&self.bloom_downscale_pipeline);
 
         for (i, (fb, desc)) in bloom_framebuffers.iter().zip(downscale_descs.sets()).enumerate() {
@@ -905,6 +912,7 @@ impl PostProcessStage {
             cl.draw(3, 0);
             cl.end_render_pass();
         }
+        cl.end_label();
 
         Arc::clone(&bloom_image_views[0])
     }
@@ -969,9 +977,11 @@ impl PostProcessStage {
         // Mix source and bloom
         cl.bind_pipeline(&self.tonemap_pipeline);
         cl.bind_graphics_inputs(self.tonemap_pipeline.signature(), 0, &[tonemap_desc.get(0)], &[]);
+        cl.begin_label("tonemap");
         cl.begin_render_pass(&self.tonemap_render_pass, &tonemap_fb, &[], false);
         cl.draw(3, 0);
         cl.end_render_pass();
+        cl.end_label();
     }
 }
 

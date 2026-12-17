@@ -9,7 +9,11 @@ use engine::{EngineContext, vkw};
 use std::sync::Arc;
 
 pub struct MaterialPipelines {
-    pub cluster: MaterialPipelineId,
+    /// Cluster quads that hide everything behind them; also draws the translucent ones.
+    pub cluster_opaque: MaterialPipelineId,
+    /// Cluster quads with holes in their material or seen from both sides: no back-face
+    /// culling, and the pixel shader removes the fragments in the holes.
+    pub cluster_cutout: MaterialPipelineId,
     pub block_outline: MaterialPipelineId,
     pub text_3d: MaterialPipelineId,
 }
@@ -37,7 +41,7 @@ pub fn create(resources: &Arc<BufferedResourceReader>, ctx: &EngineContext) -> M
 
     let device = Arc::clone(renderer.device());
 
-    let cluster = {
+    let (cluster_opaque, cluster_cutout) = {
         let vertex = load_vertex_shader_bundle(
             &device,
             &resources.get("shaders/cluster.vert.b").unwrap(),
@@ -48,14 +52,23 @@ pub fn create(resources: &Arc<BufferedResourceReader>, ctx: &EngineContext) -> M
             "cluster.vert",
         )
         .unwrap();
-        let pixel = device
-            .load_pixel_shader_bundle(&resources.get("shaders/cluster.frag.b").unwrap(), "cluster.frag")
-            .unwrap();
+        let pixel = |name: &str| {
+            device
+                .load_pixel_shader_bundle(&resources.get(&format!("shaders/{name}.b")).unwrap(), name)
+                .unwrap()
+        };
 
-        renderer.register_material_pipeline(
-            &[vertex, pixel],
-            PrimitiveTopology::TRIANGLE_LIST,
-            CullMode::BACK,
+        (
+            renderer.register_material_pipeline(
+                &[Arc::clone(&vertex), pixel("cluster_opaque.frag")],
+                PrimitiveTopology::TRIANGLE_LIST,
+                CullMode::BACK,
+            ),
+            renderer.register_material_pipeline(
+                &[vertex, pixel("cluster_cutout.frag")],
+                PrimitiveTopology::TRIANGLE_LIST,
+                CullMode::NONE,
+            ),
         )
     };
 
@@ -108,7 +121,8 @@ pub fn create(resources: &Arc<BufferedResourceReader>, ctx: &EngineContext) -> M
     };
 
     MaterialPipelines {
-        cluster,
+        cluster_opaque,
+        cluster_cutout,
         block_outline,
         text_3d,
     }

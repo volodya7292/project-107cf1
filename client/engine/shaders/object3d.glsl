@@ -25,9 +25,10 @@
 layout(location = 0) out vec4 outAlbedo;
 #endif
 #else
-#if RENDER_DEPTH_ONLY == 0 || RENDER_CLOSEST_DEPTHS == 1
+#if RENDER_DEPTH_ONLY == 0 || RENDER_CLOSEST_DEPTHS == 1 || defined(ENGINE_PIXEL_SHADER_OPAQUE)
 // This helps filtering solids particularly in RENDER_CLOSEST_DEPTHS stage
-// Must not be enabled at solid depths stage to be able to use `discard`.
+// Must not be enabled at solid depths stage to be able to use `discard`, unless the shader
+// defines ENGINE_PIXEL_SHADER_OPAQUE: it never removes fragments.
 layout(early_fragment_tests) in;
 #endif 
 #if RENDER_DEPTH_ONLY == 0

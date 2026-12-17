@@ -1,5 +1,5 @@
 //! Software rendering of generated terrain with the game's own cluster meshes, shaded like
-//! `cluster.frag` (without waves, wind, shadows and post-processing). Shows changes to worldgen
+//! `cluster.glsl` (without waves, wind, shadows and post-processing). Shows changes to worldgen
 //! and meshing without starting the game:
 //!
 //! `cargo test -p project-107cf1 --release -- --ignored render_scene_preview`
@@ -175,7 +175,7 @@ fn sky_color(dir: Vec3) -> [f32; 3] {
     }
 }
 
-/// `cluster.frag` without waves and emission.
+/// `cluster.glsl` without waves and emission.
 fn shade(albedo: [f32; 4], normal: Vec3, a: &Attrs) -> [f32; 3] {
     let hemi = normal.y * 0.5 + 0.5;
     let sky_shade = lerp(0.72, 1.0, hemi);
@@ -307,8 +307,11 @@ fn rasterize(
     }
 }
 
+/// Triangles of `vertices`; `two_sided` quads are lit on the side facing the camera, like
+/// `cluster.glsl` does for them.
 fn triangles(
     vertices: &[crate::rendering::textured_block_model::PackedVertex],
+    two_sided: bool,
     origin: Vec3,
     camera: &Camera,
 ) -> Vec<Triangle> {
@@ -343,12 +346,14 @@ fn triangles(
                 rel.z,
             ]
         });
+        let faces_away = v[0].normal.dot(&(v[0].position + origin - camera.offset)) > 0.0;
+        let normal = if two_sided && faces_away { -v[0].normal } else { v[0].normal };
         // Same split as the index buffer: 0 2 1 and 2 3 1
         for ids in [[0, 2, 1], [2, 3, 1]] {
             out.push(Triangle {
                 view: ids.map(|i| view[i]),
                 attrs: ids.map(|i| attrs[i]),
-                normal: v[0].normal,
+                normal,
                 material: v[0].material_id,
             });
         }
@@ -472,11 +477,14 @@ fn render_scene_preview() {
         .map(|origin| {
             let accessor =
                 ClusterNeighbourhoodAccessor::new(registry.clone(), &loaded, ClusterPos::new(*origin));
-            let (solid, translucent) = cluster_vertices(&accessor, map);
+            let vertices = cluster_vertices(&accessor, map);
             let rel = (origin - camera.origin).map(|v| v as f32);
             (
-                triangles(&solid, rel, &camera),
-                triangles(&translucent, rel, &camera),
+                triangles(&vertices.opaque, false, rel, &camera)
+                    .into_iter()
+                    .chain(triangles(&vertices.cutout, true, rel, &camera))
+                    .collect(),
+                triangles(&vertices.translucent, false, rel, &camera),
             )
         })
         .collect();

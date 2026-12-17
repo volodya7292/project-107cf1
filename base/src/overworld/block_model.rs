@@ -75,9 +75,10 @@ pub fn cube_quads(p0: Vec3, p1: Vec3) -> [Quad; 6] {
     ]
 }
 
-/// Two vertical quads crossing on the block's vertical axis, each visible from both sides.
-/// They span `min..max` horizontally (along both diagonals) and `y0..y1` vertically.
-fn crossed_planes(min: f32, max: f32, y0: f32, y1: f32) -> [Quad; 4] {
+/// Two vertical quads crossing on the block's vertical axis. They are meant to be seen from both
+/// sides (see [`BlockModel::two_sided`]). They span `min..max` horizontally (along both diagonals)
+/// and `y0..y1` vertically.
+fn crossed_planes(min: f32, max: f32, y0: f32, y1: f32) -> [Quad; 2] {
     let diagonal = |x0: f32, z0: f32, x1: f32, z1: f32| {
         Quad::new([
             Vec3::new(x0, y1, z0),
@@ -86,16 +87,11 @@ fn crossed_planes(min: f32, max: f32, y0: f32, y1: f32) -> [Quad; 4] {
             Vec3::new(x1, y0, z1),
         ])
     };
-    [
-        diagonal(min, min, max, max),
-        diagonal(max, max, min, min),
-        diagonal(min, max, max, min),
-        diagonal(max, min, min, max),
-    ]
+    [diagonal(min, min, max, max), diagonal(min, max, max, min)]
 }
 
 /// Crossed sprites for plants. Slightly inset so the quads never coincide with block sides.
-pub fn cross_quads() -> [Quad; 4] {
+pub fn cross_quads() -> [Quad; 2] {
     crossed_planes(0.1, 0.9, 0.0, 1.0)
 }
 
@@ -118,6 +114,7 @@ pub struct BlockModel {
     inner_quads_range: Range<usize>,
     occluder: Occluder,
     aabbs: Vec<AABB>,
+    two_sided: bool,
 }
 
 pub fn determine_quad_side(quad: &Quad) -> Option<Facing> {
@@ -163,6 +160,7 @@ impl BlockModel {
             inner_quads_range: Default::default(),
             occluder: Default::default(),
             aabbs: aabbs.to_vec(),
+            two_sided: false,
         };
 
         let mut inner_quads = Vec::<Quad>::new();
@@ -195,6 +193,17 @@ impl BlockModel {
         }
 
         model
+    }
+
+    /// Marks the quads as seen from both sides: renderers draw them without back-face culling
+    /// instead of needing a second quad facing the other way.
+    pub fn two_sided(mut self) -> Self {
+        self.two_sided = true;
+        self
+    }
+
+    pub fn is_two_sided(&self) -> bool {
+        self.two_sided
     }
 
     pub fn content_type(&self) -> ContentType {

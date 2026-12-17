@@ -690,6 +690,7 @@ impl RenderStage for GBufferStage {
         };
 
         // Main g-buffer pass
+        cl.begin_label("g_buffer");
         cl.begin_render_pass(
             &self.render_pass,
             &framebuffer,
@@ -709,8 +710,10 @@ impl RenderStage for GBufferStage {
         cl.next_subpass(true);
         cl.execute_secondary(translucent_objects_cmd_lists.lock().iter());
         cl.end_render_pass();
+        cl.end_label();
 
         // Overlay pass
+        cl.begin_label("overlay");
         cl.begin_render_pass(
             &self.overlay_render_pass,
             &overlay_framebuffer,
@@ -719,6 +722,7 @@ impl RenderStage for GBufferStage {
         );
         cl.execute_secondary(iter::once(&*overlay_cmd_list.lock()));
         cl.end_render_pass();
+        cl.end_label();
 
         cl.end().unwrap();
 

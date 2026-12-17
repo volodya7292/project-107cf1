@@ -160,6 +160,7 @@ impl RenderStage for ComposeStage {
         cl.begin(true).unwrap();
 
         // Compose final swapchain image
+        cl.begin_label("compose");
         cl.begin_render_pass(
             &render_pass,
             &sw_framebuffers[ctx.render_sw_image.index() as usize],
@@ -170,6 +171,7 @@ impl RenderStage for ComposeStage {
         cl.bind_graphics_inputs(&self.compose_signature, 0, &[compose_desc.get(0)], &[]);
         cl.draw(3, 0);
         cl.end_render_pass();
+        cl.end_label();
 
         let needs_queue_transfer = graphics_queue.family_index() != present_queue.family_index();
         if needs_queue_transfer {

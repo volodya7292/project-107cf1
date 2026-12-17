@@ -178,6 +178,22 @@ impl CmdList {
         unsafe { self.device_wrapper.native.cmd_end_render_pass(self.native) };
     }
 
+    /// Starts a named region of commands for GPU profilers and debuggers; ends with
+    /// [`Self::end_label`]. Does nothing without `VK_EXT_debug_utils`.
+    pub fn begin_label(&mut self, name: &str) {
+        if let Some(debug_utils) = &self.device_wrapper.adapter.instance.debug_utils_ext {
+            let name = std::ffi::CString::new(name).unwrap();
+            let label = vk::DebugUtilsLabelEXT::builder().label_name(&name);
+            unsafe { debug_utils.cmd_begin_debug_utils_label(self.native, &label) };
+        }
+    }
+
+    pub fn end_label(&mut self) {
+        if let Some(debug_utils) = &self.device_wrapper.adapter.instance.debug_utils_ext {
+            unsafe { debug_utils.cmd_end_debug_utils_label(self.native) };
+        }
+    }
+
     pub fn begin_rendering(
         &mut self,
         attachments: &[(Arc<Image>, LoadStore)],

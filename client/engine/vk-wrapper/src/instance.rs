@@ -369,8 +369,10 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         unsafe {
-            if let Some(debug_utils_ext) = &self.debug_utils_ext {
-                debug_utils_ext.destroy_debug_utils_messenger(self.debug_utils_messenger.unwrap(), None);
+            if let (Some(debug_utils_ext), Some(messenger)) =
+                (&self.debug_utils_ext, self.debug_utils_messenger)
+            {
+                debug_utils_ext.destroy_debug_utils_messenger(messenger, None);
             }
             self.native.destroy_instance(None);
         };

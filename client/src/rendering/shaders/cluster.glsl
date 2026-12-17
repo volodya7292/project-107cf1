@@ -1,5 +1,5 @@
-#version 450
-#extension GL_GOOGLE_include_directive : require
+// Pixel shader of cluster quads, included by `cluster_opaque.frag` and `cluster_cutout.frag`.
+// CLUSTER_CUTOUT: remove the fragments in the holes of cutout materials.
 
 #define FN_TEXTURE_ATLAS
 #define ENGINE_PIXEL_SHADER
@@ -119,7 +119,9 @@ void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sample
 }
 
 void main() {
-    vec3 N = normalize(vs_in.surface_normal);
+    // Quads drawn without back-face culling are lit on the side that faces the viewer
+    vec3 surfaceNormal = gl_FrontFacing ? vs_in.surface_normal : -vs_in.surface_normal;
+    vec3 N = normalize(surfaceNormal);
     vec3 toFrag = vs_in.world_pos - info.camera.pos.xyz;
     float dist = length(toFrag);
     vec3 viewRayDir = toFrag / max(dist, 1e-4);
@@ -132,7 +134,7 @@ void main() {
     SampledMaterial mat;
     sample_material(vs_in.material_id, vs_in.tex_uv, dist, mat);
 
-#if RENDER_GBUFFER_TRANSPARENCY == 0 && RENDER_CLOSEST_DEPTHS == 0
+#if defined(CLUSTER_CUTOUT) && RENDER_GBUFFER_TRANSPARENCY == 0 && RENDER_CLOSEST_DEPTHS == 0
     // Cutout (foliage, plants). The solid depth pass discards too, so holes show what is behind.
     if ((materials[vs_in.material_id].flags & MATERIAL_FLAG_CUTOUT) != 0u) {
         if (mat.diffuse.a < CUTOUT_ALPHA_THRESHOLD) {

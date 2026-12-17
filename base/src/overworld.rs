@@ -84,13 +84,15 @@ pub fn is_cell_empty(registry: &Registry, data: impl BlockDataImpl) -> bool {
 
 pub struct TrackingCluster {
     pub raw: RawCluster,
-    pub dirty_parts: ClusterPartSet,
+    /// Parts whose cells changed what meshes show: the center when the cluster's own mesh must
+    /// be built again, border parts for the neighbour meshes.
+    pub mesh_changes: ClusterPartSet,
     pub active_cells: FixedBitSet,
     pub last_used_time: Mutex<Instant>,
 }
 
 impl TrackingCluster {
-    pub fn new(raw: RawCluster, dirty_parts: ClusterPartSet) -> TrackingCluster {
+    pub fn new(raw: RawCluster, mesh_changes: ClusterPartSet) -> TrackingCluster {
         let mut active_cells = FixedBitSet::with_capacity(RawCluster::VOLUME);
 
         for x in 0..RawCluster::SIZE {
@@ -108,7 +110,7 @@ impl TrackingCluster {
 
         Self {
             raw,
-            dirty_parts,
+            mesh_changes,
             active_cells,
             last_used_time: Mutex::new(Instant::now()),
         }
@@ -137,7 +139,7 @@ impl TrackingCluster {
 
 pub struct CompressedTrackingCluster {
     pub raw: CompressedCluster,
-    pub dirty_parts: ClusterPartSet,
+    pub mesh_changes: ClusterPartSet,
     pub has_active_blocks: bool,
 }
 
@@ -176,15 +178,16 @@ impl ClusterState {
         }
     }
 
-    pub fn take_dirty_parts(&mut self) -> ClusterPartSet {
-        let dirty_parts = match self {
-            ClusterState::Ready(cluster) => &mut cluster.dirty_parts,
-            ClusterState::Compressed(cluster) => &mut cluster.dirty_parts,
+    /// See [`TrackingCluster::mesh_changes`].
+    pub fn take_mesh_changes(&mut self) -> ClusterPartSet {
+        let mesh_changes = match self {
+            ClusterState::Ready(cluster) => &mut cluster.mesh_changes,
+            ClusterState::Compressed(cluster) => &mut cluster.mesh_changes,
             ClusterState::Initial => {
                 panic!("Invalid state!")
             }
         };
-        mem::replace(dirty_parts, ClusterPartSet::NONE)
+        mem::take(mesh_changes)
     }
 
     pub fn has_active_blocks(&self) -> bool {
@@ -208,7 +211,7 @@ impl ClusterState {
 
             Self::Compressed(CompressedTrackingCluster {
                 raw: raw_compressed,
-                dirty_parts: cluster.dirty_parts,
+                mesh_changes: cluster.mesh_changes,
                 has_active_blocks,
             })
         })
@@ -222,7 +225,7 @@ impl ClusterState {
 
             let raw_cluster = RawCluster::from_compressed(compressed.raw);
 
-            Self::Ready(TrackingCluster::new(raw_cluster, compressed.dirty_parts))
+            Self::Ready(TrackingCluster::new(raw_cluster, compressed.mesh_changes))
         })
     }
 
@@ -251,6 +254,8 @@ impl Default for ClusterState {
 pub struct OverworldCluster {
     pub cluster: Arc<RwLock<ClusterState>>,
     pub state: AtomicU32,
+    /// The cluster changed since the last update of the orchestrator: it must be saved, and its
+    /// mesh built again if [`TrackingCluster::mesh_changes`] says so.
     pub dirty: AtomicBool,
     /// Managed by [OverworldOrchestrator].
     pub has_active_blocks: AtomicBool,

@@ -19,8 +19,29 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct ClusterMeshes {
-    pub solid: VertexMesh<PackedVertex, ()>,
-    pub transparent: VertexMesh<PackedVertex, ()>,
+    pub opaque: VertexMesh<PackedVertex, ()>,
+    pub cutout: VertexMesh<PackedVertex, ()>,
+    pub translucent: VertexMesh<PackedVertex, ()>,
+}
+
+impl ClusterMeshes {
+    pub fn is_empty(&self) -> bool {
+        self.opaque.vertex_count() == 0 && self.cutout.vertex_count() == 0 && self.translucent.vertex_count() == 0
+    }
+}
+
+/// Vertices of the meshes of a cluster ([`ClusterMeshes`]): four per quad, drawn as the
+/// triangles `0 2 1` and `2 3 1`.
+#[derive(Default)]
+pub(crate) struct ClusterVertices {
+    /// Quads that hide everything behind them, drawn with back-face culling. Nothing in the pixel
+    /// shader removes their fragments, so depth tests run before it.
+    pub opaque: Vec<PackedVertex>,
+    /// Quads with holes in their material, and quads seen from both sides. Drawn without
+    /// back-face culling; the pixel shader removes the fragments in the holes.
+    pub cutout: Vec<PackedVertex>,
+    /// Blended quads, drawn with back-face culling.
+    pub translucent: Vec<PackedVertex>,
 }
 
 pub trait ClusterMeshBuilder {
@@ -92,24 +113,58 @@ fn calculate_ao(
 
 /// Which cells around a block hold something that takes ambient light away (solid blocks and
 /// foliage), for the ambient occlusion of quads that reach out of the block.
-struct AmbientCells([f32; 27]);
+struct AmbientCells {
+    cells: [f32; 27],
+    /// Bit per cell (index as in `cells`): it is foliage or a full block, so it hides what is
+    /// behind it.
+    hiding: u32,
+}
 
 impl AmbientCells {
+    const CENTER: usize = 13;
+
     fn new(accessor: &ClusterNeighbourhoodAccessor, res_map: &ResourceMapping, pos: &RelativeBlockPos) -> Self {
         let registry = accessor.registry();
         let mut cells = [0.0; 27];
+        let mut hiding = 0;
         for (i, cell) in cells.iter_mut().enumerate() {
-            let i = i as i32;
-            let offset = I32Vec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1);
+            let offset = Self::offset(i);
             let Some(state) = accessor.get_block(&pos.offset(&offset)) else {
                 continue;
             };
             let block = registry.get_block(state.block_id()).unwrap();
-            let fills = !block.occluder().is_empty()
-                || res_map.textured_model_for_block(state.block_id()).scatter().is_some();
+            let foliage = res_map.textured_model_for_block(state.block_id()).scatter().is_some();
+            let fills = !block.occluder().is_empty() || foliage;
             *cell = fills as u8 as f32;
+            if foliage || block.occluder().is_full() {
+                hiding |= 1 << i;
+            }
         }
-        Self(cells)
+        Self { cells, hiding }
+    }
+
+    fn offset(cell: usize) -> I32Vec3 {
+        let i = cell as i32;
+        I32Vec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1)
+    }
+
+    /// How many of the `count` scattered quads of a foliage block to place. Quads deep inside a
+    /// crown cannot be seen: a block hidden on all sides gets none, one with all six faces
+    /// covered half of them, one with a single open face three quarters. The blocks around the
+    /// hidden ones keep their quads, so the crown does not look hollow.
+    fn visible_scatter_quads(&self, count: u32) -> u32 {
+        let around = (0..27).filter(|&i| i != Self::CENTER);
+        if around.clone().all(|i| self.hiding & (1 << i) != 0) {
+            return 0;
+        }
+        let open_faces = around
+            .filter(|&i| Self::offset(i).abs().sum() == 1 && self.hiding & (1 << i) == 0)
+            .count();
+        match open_faces {
+            0 => count.div_ceil(2),
+            1 => (count * 3).div_ceil(4),
+            _ => count,
+        }
     }
 
     /// Ambient occlusion at `p` (relative to the block): how much of the space around it is
@@ -128,7 +183,7 @@ impl AmbientCells {
                 .map(|axis| if d[axis] == 1 { frac[axis] } else { 1.0 - frac[axis] })
                 .product::<f32>();
             let cell = |axis: usize| (base[axis] as i32 + d[axis] + 1) as usize;
-            filled += weight * self.0[cell(0) + cell(1) * 3 + cell(2) * 9];
+            filled += weight * self.cells[cell(0) + cell(1) * 3 + cell(2) * 9];
         }
         (((1.0 - filled) * 2.0).clamp(0.0, 1.0) * 255.0).round() as u8
     }
@@ -447,13 +502,14 @@ impl BlockRng {
     }
 }
 
-/// Places the quads of `scatter` in the block at `pos`: every block gets its own positions,
+/// Places `count` quads of `scatter` in the block at `pos`: every block gets its own positions,
 /// turns, tilts and sizes. Corners deep in foliage or next to solid blocks get darker.
 fn gen_scattered_quads(
     accessor: &ClusterNeighbourhoodAccessor,
     ambient: &AmbientCells,
     pos: &RelativeBlockPos,
     scatter: &TexturedScatter,
+    count: u32,
     vertices: &mut Vec<PackedVertex>,
 ) {
     use std::f32::consts::{PI, TAU};
@@ -464,7 +520,7 @@ fn gen_scattered_quads(
     let mut rng = BlockRng(face_variant(pos, 16));
     let first_turn = rng.range(0.0, TAU);
 
-    for i in 0..layout.count {
+    for i in 0..count {
         let mut jitter = |amount: f32| rng.range(-amount, amount);
         let center = Vec3::from_element(0.5)
             + Vec3::new(
@@ -475,7 +531,7 @@ fn gen_scattered_quads(
 
         // Turns are spread evenly over half a circle (quads are two-sided) and then disturbed,
         // so the block looks filled from every direction
-        let step = PI / layout.count as f32;
+        let step = PI / count as f32;
         let turn = first_turn + i as f32 * step + jitter(step * 0.35);
         let tilt = jitter(layout.tilt);
         let half = rng.range(layout.size.0, layout.size.1) * 0.5;
@@ -503,26 +559,23 @@ fn gen_scattered_quads(
             (center + right * half - up * half, Vec2::new(u1, v1)),
         ]
         .map(|(position, tex_uv)| (position, tex_uv, ambient.ao_at(position)));
-        // Both windings, so the quad is visible from either side
-        for order in [[0, 1, 2, 3], [2, 3, 0, 1]] {
-            let quad = order.map(|c| corners[c]);
-            let normal = common::utils::calc_triangle_normal(&quad[0].0, &quad[1].0, &quad[2].0);
-            vertices.extend(quad.map(|(position, tex_uv, ao)| {
-                Vertex {
-                    position: posf + position,
-                    normal,
-                    tex_uv,
-                    ao,
-                    // Lit like the block's own cell
-                    lighting: state.regular_light_state().raw(),
-                    sky_lighting: state.sky_light_state().raw(),
-                    material_id: scatter.material_id,
-                    waving: false,
-                    swaying: layout.sway,
-                }
-                .pack()
-            }));
-        }
+        // Drawn without back-face culling; the pixel shader turns the normal towards the viewer
+        let normal = common::utils::calc_triangle_normal(&corners[0].0, &corners[1].0, &corners[2].0);
+        vertices.extend(corners.map(|(position, tex_uv, ao)| {
+            Vertex {
+                position: posf + position,
+                normal,
+                tex_uv,
+                ao,
+                // Lit like the block's own cell
+                lighting: state.regular_light_state().raw(),
+                sky_lighting: state.sky_light_state().raw(),
+                material_id: scatter.material_id,
+                waving: false,
+                swaying: layout.sway,
+            }
+            .pack()
+        }));
     }
 }
 
@@ -544,9 +597,13 @@ fn gen_block_vertices(
     res_map: &ResourceMapping,
     pos: &RelativeBlockPos,
     liquid_cache: &mut LiquidHeightsCache,
-    vertices: &mut Vec<PackedVertex>,
-    vertices_translucent: &mut Vec<PackedVertex>,
+    out: &mut ClusterVertices,
 ) {
+    let ClusterVertices {
+        opaque: vertices,
+        cutout: vertices_cutout,
+        translucent: vertices_translucent,
+    } = out;
     let registry = accessor.registry();
 
     let state = accessor.get_block(pos).unwrap();
@@ -578,10 +635,9 @@ fn gen_block_vertices(
     let ambient = (model.scatter().is_some() || !model.get_inner_quads().is_empty())
         .then(|| AmbientCells::new(accessor, res_map, pos));
 
-    // Scattered quads leave gaps, so a crown's inside shows through its outside: every block
-    // gets its quads, else the crown looks hollow
     if let (Some(scatter), Some(ambient)) = (model.scatter(), &ambient) {
-        gen_scattered_quads(accessor, ambient, pos, scatter, vertices);
+        let count = ambient.visible_scatter_quads(scatter.layout.count);
+        gen_scattered_quads(accessor, ambient, pos, scatter, count, vertices_cutout);
     }
 
     // Inner quads inside a block cannot be seen when the same block surrounds it on all sides
@@ -616,17 +672,28 @@ fn gen_block_vertices(
                 vert.sky_lighting = state.sky_light_state().raw();
             }
 
-            let vertices_vec = if quad.transparent {
-                &mut *vertices_translucent
-            } else {
-                &mut *vertices
-            };
-
-            for mut v in quad_vertices {
+            for v in &mut quad_vertices {
                 v.position += posf;
                 v.normal = normal;
+            }
 
-                vertices_vec.push(v.pack());
+            if !quad.transparent {
+                let target = if quad.cutout || model.is_two_sided() {
+                    &mut *vertices_cutout
+                } else {
+                    &mut *vertices
+                };
+                target.extend(quad_vertices.map(|v| v.pack()));
+            } else {
+                vertices_translucent.extend(quad_vertices.map(|v| v.pack()));
+                // Blended quads are drawn with back-face culling, so the back needs its own quad
+                if model.is_two_sided() {
+                    vertices_translucent.extend([2, 3, 0, 1].map(|i| {
+                        let mut v = quad_vertices[i];
+                        v.normal = -normal;
+                        v.pack()
+                    }));
+                }
             }
         }
     }
@@ -740,6 +807,8 @@ fn gen_block_vertices(
 
             let vertices_vec = if quad.transparent {
                 &mut *vertices_translucent
+            } else if quad.cutout {
+                &mut *vertices_cutout
             } else {
                 &mut *vertices
             };
@@ -749,14 +818,12 @@ fn gen_block_vertices(
     }
 }
 
-/// Vertices of the solid and the translucent mesh of the accessor's center cluster: four per
-/// quad, drawn as the triangles `0 2 1` and `2 3 1`.
+/// Vertices of the meshes of the accessor's center cluster.
 pub(crate) fn cluster_vertices(
     accessor: &ClusterNeighbourhoodAccessor,
     res_map: &ResourceMapping,
-) -> (Vec<PackedVertex>, Vec<PackedVertex>) {
-    let mut vertices = Vec::<PackedVertex>::with_capacity(RawCluster::VOLUME * 8);
-    let mut vertices_translucent = Vec::<PackedVertex>::with_capacity(RawCluster::VOLUME * 8);
+) -> ClusterVertices {
+    let mut out = ClusterVertices::default();
     let mut liquid_cache = LiquidHeightsCache::default();
 
     for x in 0..RawCluster::SIZE {
@@ -768,52 +835,32 @@ pub(crate) fn cluster_vertices(
                     res_map,
                     &RelativeBlockPos(pos),
                     &mut liquid_cache,
-                    &mut vertices,
-                    &mut vertices_translucent,
+                    &mut out,
                 );
             }
         }
     }
-    (vertices, vertices_translucent)
+    out
 }
 
 impl ClusterMeshBuilder for ClusterNeighbourhoodAccessor {
     fn build_mesh(&self, device: &Arc<vkw::Device>, res_map: &ResourceMapping) -> ClusterMeshes {
-        let (vertices, vertices_translucent) = cluster_vertices(self, res_map);
+        let vertices = cluster_vertices(self, res_map);
 
-        let mut indices = vec![0; vertices.len() / 4 * 6];
-        let mut indices_translucent = vec![0; vertices_translucent.len() / 4 * 6];
-
-        let map_quad_ids = |quad_idx, chunk: &mut [u32]| {
-            let ind = (quad_idx * 4) as u32;
-            chunk[0] = ind;
-            chunk[1] = ind + 2;
-            chunk[2] = ind + 1;
-            chunk[3] = ind + 2;
-            chunk[4] = ind + 3;
-            chunk[5] = ind + 1;
+        let mesh = |vertices: &[PackedVertex]| {
+            let indices: Vec<u32> = (0..vertices.len() as u32 / 4)
+                .flat_map(|quad| [0, 2, 1, 2, 3, 1].map(|i| quad * 4 + i))
+                .collect();
+            device
+                .create_vertex_mesh(VAttributes::Slice(vertices), Some(&indices))
+                .unwrap()
         };
 
-        for (i, chunk) in indices.chunks_exact_mut(6).enumerate() {
-            map_quad_ids(i, chunk);
+        ClusterMeshes {
+            opaque: mesh(&vertices.opaque),
+            cutout: mesh(&vertices.cutout),
+            translucent: mesh(&vertices.translucent),
         }
-        for (i, chunk) in indices_translucent.chunks_exact_mut(6).enumerate() {
-            map_quad_ids(i, chunk);
-        }
-
-        let meshes = ClusterMeshes {
-            solid: device
-                .create_vertex_mesh(VAttributes::Slice(&vertices), Some(&indices))
-                .unwrap(),
-            transparent: device
-                .create_vertex_mesh(
-                    VAttributes::Slice(&vertices_translucent),
-                    Some(&indices_translucent),
-                )
-                .unwrap(),
-        };
-
-        meshes
     }
 }
 
@@ -821,12 +868,28 @@ impl ClusterMeshBuilder for ClusterNeighbourhoodAccessor {
 mod ambient_tests {
     use super::*;
 
-    /// Cells filled where `filled(offset)` says so.
+    /// Cells filled (with foliage) where `filled(offset)` says so.
     fn cells(filled: impl Fn(I32Vec3) -> bool) -> AmbientCells {
-        AmbientCells(std::array::from_fn(|i| {
-            let i = i as i32;
-            filled(I32Vec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1)) as u8 as f32
-        }))
+        let filled = |i| filled(AmbientCells::offset(i));
+        AmbientCells {
+            cells: std::array::from_fn(|i| filled(i) as u8 as f32),
+            hiding: (0..27).filter(|&i| filled(i)).fold(0, |mask, i| mask | 1 << i),
+        }
+    }
+
+    #[test]
+    fn hidden_foliage_gets_fewer_quads() {
+        let face = |d: I32Vec3| d.abs().sum() == 1;
+        // Deep inside a crown
+        assert_eq!(cells(|_| true).visible_scatter_quads(4), 0);
+        // All faces covered, a corner open
+        assert_eq!(cells(|d| d != I32Vec3::new(1, 1, 1)).visible_scatter_quads(4), 2);
+        // One face open
+        assert_eq!(cells(|d| d != I32Vec3::new(0, 1, 0)).visible_scatter_quads(4), 3);
+        // Two faces open
+        assert_eq!(cells(|d| !face(d) || d.y == 0).visible_scatter_quads(4), 4);
+        // A lone block
+        assert_eq!(cells(|d| d == I32Vec3::zeros()).visible_scatter_quads(4), 4);
     }
 
     #[test]

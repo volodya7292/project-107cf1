@@ -255,6 +255,9 @@ impl Entry {
         if want_validation {
             preferred_layers.push("VK_LAYER_KHRONOS_validation");
             required_extensions.push("VK_EXT_debug_utils");
+        } else {
+            // Labels of command buffer regions name the passes in GPU profilers
+            preferred_extensions.push("VK_EXT_debug_utils");
         }
         if config.enable_headless_surface {
             preferred_extensions.push("VK_EXT_headless_surface");
@@ -344,6 +347,7 @@ impl Entry {
         let native_instance = unsafe { self.ash_entry.create_instance(&info, None)? };
 
         // Init DebugUtils extension & create DebugUtilsMessenger
+        let debug_utils_enabled = enabled_extensions.contains(&CString::new("VK_EXT_debug_utils").unwrap());
         let (debug_utils_ext, debug_utils_messenger) = if want_validation {
             let debug_utils = ash::extensions::ext::DebugUtils::new(&self.ash_entry, &native_instance);
             let debug_utils_messenger =
@@ -355,6 +359,9 @@ impl Entry {
                     }
                 };
             (Some(debug_utils), Some(debug_utils_messenger))
+        } else if debug_utils_enabled {
+            let debug_utils = ash::extensions::ext::DebugUtils::new(&self.ash_entry, &native_instance);
+            (Some(debug_utils), None)
         } else {
             (None, None)
         };

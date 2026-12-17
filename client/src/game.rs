@@ -682,7 +682,8 @@ impl MainApp {
 
         let overworld_renderer = OverworldRenderer::new(
             Arc::clone(ctx.module::<MainRenderer>().device()),
-            self.material_pipelines.cluster,
+            self.material_pipelines.cluster_opaque,
+            self.material_pipelines.cluster_cutout,
             Arc::clone(self.main_registry.registry()),
             Arc::clone(self.res_map.storage()),
             Arc::clone(overworld_orchestrator.lock().loaded_clusters()),
