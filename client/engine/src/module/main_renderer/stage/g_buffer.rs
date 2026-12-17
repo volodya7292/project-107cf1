@@ -3,6 +3,7 @@ use crate::ecs::component::internal::HierarchyCacheC;
 use crate::ecs::component::render_config::RenderLayer;
 use crate::ecs::component::uniform_data::BASIC_UNIFORM_BLOCK_MAX_SIZE;
 use crate::module::main_renderer::camera::Frustum;
+use crate::module::main_renderer::constants::MAX_FRAMES_IN_FLIGHT;
 use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, PipelineConfig, PipelineKindId};
 use crate::module::main_renderer::resource_manager::{CmdListParams, ResourceManagementScope};
 use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, MaterialPipelineParams};
@@ -35,9 +36,9 @@ pub struct GBufferStage {
     render_pass: Arc<RenderPass>,
     overlay_render_pass: Arc<RenderPass>,
     frame_infos_indices: Vec<usize>,
-    /// Entities in the order of the previous frame: the occlusion result read while recording
-    /// comes from the previous frame and is indexed by this order.
-    prev_ordered_entities: Vec<EntityId>,
+    /// Per frame slot: entity order of the slot's previous frame, which wrote the slot's occlusion
+    /// result read while recording. Empty means no result yet, so everything counts as visible.
+    prev_ordered_entities: [Vec<EntityId>; MAX_FRAMES_IN_FLIGHT],
 }
 
 impl GBufferStage {
@@ -217,7 +218,7 @@ impl GBufferStage {
             render_pass,
             overlay_render_pass,
             frame_infos_indices: vec![],
-            prev_ordered_entities: vec![],
+            prev_ordered_entities: Default::default(),
         }
     }
 
@@ -234,17 +235,18 @@ impl GBufferStage {
         let draw_count_step = object_count / solid_objects_cls.len() + 1;
         let ordered_entities = ctx.ordered_entities;
 
-        // Occlusion culling uses the previous frame's result, so the depth pass and this pass go in
-        // one submit. Entities can be added or removed between frames, so look them up by id when
-        // the order changed. Entities without a previous result count as visible.
+        // Occlusion culling uses the result of this slot's previous frame, so the depth pass and this
+        // pass go in one submit. Entities can be added or removed between frames, so look them up by
+        // id when the order changed. Entities without a previous result count as visible.
         let visibility_host_buffer = resources
             .get_host_buffer::<VisibilityType>(DepthStage::RES_VISIBILITY_HOST_BUFFER)
             .lock_arc();
-        let same_order = self.prev_ordered_entities.as_slice() == ordered_entities;
+        let prev_ordered_entities = &self.prev_ordered_entities[ctx.frame_slot];
+        let same_order = prev_ordered_entities.as_slice() == ordered_entities;
         let prev_indices: HashMap<EntityId, usize> = if same_order {
             HashMap::default()
         } else {
-            self.prev_ordered_entities
+            prev_ordered_entities
                 .iter()
                 .enumerate()
                 .map(|(i, id)| (*id, i))
@@ -665,9 +667,10 @@ impl RenderStage for GBufferStage {
             ctx,
         );
         self.record_overlay_cmd_list(&mut overlay_cmd_list.lock(), &overlay_framebuffer, ctx);
-        // This frame's cull pass writes the visibility in this order
-        self.prev_ordered_entities.clear();
-        self.prev_ordered_entities.extend_from_slice(ctx.ordered_entities);
+        // This frame's cull pass writes the slot's visibility in this order
+        let prev_ordered_entities = &mut self.prev_ordered_entities[ctx.frame_slot];
+        prev_ordered_entities.clear();
+        prev_ordered_entities.extend_from_slice(ctx.ordered_entities);
 
         // ------------------------------------------------------------------------------------------
 

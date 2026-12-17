@@ -8,6 +8,9 @@ pub const CUTOUT_ALPHA_THRESHOLD: f32 = shader_ids::CUTOUT_ALPHA_THRESHOLD as f3
 pub const COMPUTE_LOCAL_THREADS_1D: u32 = shader_ids::THREAD_GROUP_1D_SIZE;
 pub const COMPUTE_LOCAL_THREADS_2D: u32 = shader_ids::THREAD_GROUP_2D_SIZE;
 
+/// Number of frames the CPU may record ahead of the GPU; CPU-written resources exist once per slot.
+pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
 pub const RESET_CAMERA_POS_THRESHOLD: f64 = 4096.0;
 pub const STAGING_BUFFER_SIZE: u64 = 64_000_000;
 

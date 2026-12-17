@@ -1,7 +1,9 @@
 use crate::device::DeviceWrapper;
 use crate::entry::VK_API_VERSION;
 use crate::sampler::SamplerClamp;
-use crate::{Instance, Queue, QueueType, SamplerFilter, SamplerMipmap, device::Device, surface::Surface};
+use crate::{
+    Instance, Queue, QueueType, SamplerFilter, SamplerMipmap, device::Device, surface::Surface, utils,
+};
 use ash::vk;
 use ash::vk::Handle;
 use common::parking_lot::{Mutex, RwLock};
@@ -29,6 +31,8 @@ pub struct Adapter {
     pub(crate) instance: Arc<Instance>,
     pub(crate) native: vk::PhysicalDevice,
     pub(crate) props: vk::PhysicalDeviceProperties,
+    /// `VkPhysicalDeviceDriverProperties::driverName`, e.g. "MoltenVK".
+    pub(crate) driver_name: String,
     pub(crate) enabled_extensions: Vec<CString>,
     pub(crate) features: vk::PhysicalDeviceFeatures,
     pub(crate) vulkan12_features: vk::PhysicalDeviceVulkan12Features,
@@ -345,6 +349,14 @@ impl Adapter {
                 vk::ImageCreateFlags::empty(),
             )?
         })
+    }
+
+    pub fn device_name(&self) -> String {
+        unsafe { utils::c_ptr_to_string(self.props.device_name.as_ptr()) }
+    }
+
+    pub fn driver_name(&self) -> &str {
+        &self.driver_name
     }
 
     pub fn is_extension_enabled(&self, name: &str) -> bool {

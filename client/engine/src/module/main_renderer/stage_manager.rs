@@ -1,21 +1,26 @@
+use crate::module::main_renderer::constants::MAX_FRAMES_IN_FLIGHT;
 use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt, GPUJobExecInfo};
 use crate::module::main_renderer::resource_manager::ResourceManager;
 use crate::module::main_renderer::stage::{RenderStage, RenderStageId, StageContext};
 use common::parking_lot::Mutex;
 use common::types::{HashMap, HashSet};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::time::Instant;
-use vk_wrapper::{Device, DeviceError, WaitSemaphore};
+use vk_wrapper::{Device, DeviceError, SignalSemaphore, WaitSemaphore};
 
 struct StageInfo {
     execution_dependencies: HashSet<RenderStageId>,
-    job: Mutex<GPUJob>,
+    /// One per frame slot, so recording a frame never waits for the cmd list of a frame in flight.
+    jobs: [Mutex<GPUJob>; MAX_FRAMES_IN_FLIGHT],
 }
 
 #[derive(Debug)]
 struct SubmitStages {
     /// This is sorted in execution-dependencies order
     stages: Vec<RenderStageId>,
+    /// Recording this batch reads results of earlier batches, so the CPU must wait for them first.
+    needs_cpu_wait: bool,
 }
 
 pub(crate) struct StageManager {
@@ -108,23 +113,30 @@ impl StageManager {
             );
 
         let partitioned = partition_dependencies(stages.keys().cloned().collect(), &combined_dependencies);
-        let mut submits = vec![SubmitStages { stages: vec![] }];
+        let mut submits = vec![SubmitStages {
+            stages: vec![],
+            needs_cpu_wait: false,
+        }];
 
         for stage_id in partitioned.into_iter().flatten() {
             let stage_queue_type = stages[&stage_id].lock().queue_type();
             let last_batch = submits.last().unwrap();
-            let queue_type_changed = last_batch
-                .stages
-                .last()
-                .map_or(false, |prev_id| stages[prev_id].lock().queue_type() != stage_queue_type);
+            let queue_type_changed = last_batch.stages.last().map_or(false, |prev_id| {
+                stages[prev_id].lock().queue_type() != stage_queue_type
+            });
             let has_record_deps = record_dependencies
                 .get(&stage_id)
                 .map_or(false, |deps| !deps.is_empty());
 
             if !last_batch.stages.is_empty() && (has_record_deps || queue_type_changed) {
-                submits.push(SubmitStages { stages: vec![] });
+                submits.push(SubmitStages {
+                    stages: vec![],
+                    needs_cpu_wait: false,
+                });
             }
-            submits.last_mut().unwrap().stages.push(stage_id);
+            let batch = submits.last_mut().unwrap();
+            batch.stages.push(stage_id);
+            batch.needs_cpu_wait |= has_record_deps;
         }
 
         let stages_infos: HashMap<_, _> = stages
@@ -135,7 +147,9 @@ impl StageManager {
                     *id,
                     StageInfo {
                         execution_dependencies: execution_dependencies.get(id).cloned().unwrap_or_default(),
-                        job: Mutex::new(GPUJob::new(stage.name(), device, stage.queue_type()).unwrap()),
+                        jobs: std::array::from_fn(|_| {
+                            Mutex::new(GPUJob::new(stage.name(), device, stage.queue_type()).unwrap())
+                        }),
                     },
                 )
             })
@@ -155,20 +169,30 @@ impl StageManager {
         &self.stages
     }
 
-    pub unsafe fn execute_to_completion(
+    /// Records and submits all stages of a frame. The last stage signals `frame_done`.
+    /// The caller must have waited for the previous frame in `slot` to finish on the GPU.
+    pub unsafe fn execute(
         &mut self,
         ctx: &StageContext,
+        slot: usize,
         initial_wait_semaphores: &[WaitSemaphore],
+        frame_done: SignalSemaphore,
     ) -> Result<(), DeviceError> {
         unsafe {
-            // Safety: waiting for completion of pending cmd lists
-            // is done inside Device::run_jobs()
-
-            let scope = self.res_manager.scope();
+            // Safety: the jobs and resources of `slot` were last used by the frame that the caller
+            // has waited for, so they can be reused without stalling.
+            let scope = self.res_manager.scope(slot);
+            let n_batches = self.submits.len();
             let mut last_stage_timings = vec![];
             last_stage_timings.clear();
 
             for (batch_idx, submit_batch) in self.submits.iter().enumerate() {
+                if submit_batch.needs_cpu_wait {
+                    for id in self.submits[..batch_idx].iter().flat_map(|b| &b.stages) {
+                        self.stages_infos[id].jobs[slot].lock().wait()?;
+                    }
+                }
+
                 let run_results: Vec<_> = submit_batch
                     .stages
                     .iter()
@@ -176,7 +200,7 @@ impl StageManager {
                         let mut stage = self.stages[id].lock();
                         let info = &self.stages_infos[id];
 
-                        let mut job = info.job.lock();
+                        let mut job = info.jobs[slot].lock();
                         let cmd_list = job.get_cmd_list_for_recording();
 
                         let t0 = Instant::now();
@@ -202,7 +226,7 @@ impl StageManager {
                             .iter()
                             .map(|dep_id| {
                                 let dep_info = &self.stages_infos[dep_id];
-                                let dep_job = dep_info.job.lock();
+                                let dep_job = dep_info.jobs[slot].lock();
                                 // Dependencies submitted in the same batch haven't incremented completion_value yet;
                                 // dependencies from earlier batches already completed and incremented completion_value.
                                 if submit_batch.stages.contains(dep_id) {
@@ -222,23 +246,32 @@ impl StageManager {
                 let mut submit_jobs: Vec<_> = submit_batch
                     .stages
                     .iter()
-                    .map(|id| self.stages_infos[id].job.lock())
+                    .map(|id| self.stages_infos[id].jobs[slot].lock())
                     .collect();
+                let last_stage_idx = submit_jobs.len() - 1;
 
                 let mut exec_infos: Vec<_> = submit_jobs
                     .iter_mut()
                     .zip(stages_wait_semaphores)
                     .zip(run_results)
-                    .map(|((job, wait_semaphores), run_results)| GPUJobExecInfo {
-                        job: &mut *job,
-                        wait_semaphores: wait_semaphores.into(),
-                        signal_semaphores: run_results.signal_semaphores.into(),
+                    .enumerate()
+                    .map(|(stage_idx, ((job, wait_semaphores), run_results))| {
+                        let mut signal_semaphores: SmallVec<_> = run_results.signal_semaphores.into();
+                        // The last stage depends on all the others, so it finishes the frame
+                        if batch_idx == n_batches - 1 && stage_idx == last_stage_idx {
+                            signal_semaphores.push(frame_done.clone());
+                        }
+                        GPUJobExecInfo {
+                            job: &mut *job,
+                            wait_semaphores: wait_semaphores.into(),
+                            signal_semaphores,
+                        }
                     })
                     .collect();
 
                 let t0 = Instant::now();
-                // Use _sync to wait for the completion because the next batch recording depends on these jobs.
-                self.device.run_jobs_sync(&mut exec_infos)?;
+                // Asynchronous: the CPU only waits when a later batch has record dependencies (see above)
+                self.device.run_jobs(&mut exec_infos)?;
                 let t1 = Instant::now();
 
                 let time = (t1 - t0).as_secs_f64();

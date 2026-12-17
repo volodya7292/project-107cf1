@@ -16,6 +16,10 @@ pub struct DevConfig {
     pub log_frame_timings: bool,
     /// Initial scene render scale (0.25..=1.0) instead of 1.0.
     pub render_scale: Option<f32>,
+    /// Frames the CPU may record ahead of the GPU (1..=2) instead of 2. 1 is for A/B tests.
+    pub frames_in_flight: Option<u32>,
+    /// Vulkan driver by its `driverName` (e.g. `KosmicKrisp`) instead of MoltenVK.
+    pub driver: Option<String>,
     /// Starts in fullscreen instead of a window.
     pub fullscreen: bool,
     /// Settings of the `render_scene_preview` test.

@@ -48,6 +48,7 @@ use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
 use engine::utils::basis::{Mipmaps, encode_rgba_to_basis};
 use engine::utils::srgb::srgb_to_linear_rgba8;
+use engine::vkw;
 use engine::vkw::utils::GLSLBool;
 use engine::winit::event_loop::ActiveEventLoop;
 use engine::winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
@@ -117,6 +118,25 @@ fn fog_range_for_render_distance(render_distance: u32) -> (f32, f32) {
     let fog_end = (render_distance as f32 - 26.0).max(38.0);
     let fog_start = fog_end * 0.37;
     (fog_start, fog_end)
+}
+
+/// KosmicKrisp 1.4.363 drops to 44-77 FPS with FIFO present on 120 Hz, MoltenVK holds ~115.
+const DEFAULT_VULKAN_DRIVER: &str = "MoltenVK";
+
+/// Index of the first adapter whose Vulkan driver is `driver` (case-insensitive), else 0.
+fn select_adapter(adapters: &[Arc<vkw::Adapter>], driver: &str) -> usize {
+    let idx = adapters
+        .iter()
+        .position(|a| a.driver_name().eq_ignore_ascii_case(driver));
+    if idx.is_none() {
+        let available: Vec<_> = adapters.iter().map(|a| a.driver_name()).collect();
+        common::log::warn!("Vulkan driver {driver} not found, available: {available:?}");
+    }
+    let idx = idx.unwrap_or(0);
+    if let Some(a) = adapters.get(idx) {
+        common::log::info!("Vulkan adapter: {} ({})", a.device_name(), a.driver_name());
+    }
+    idx
 }
 
 struct GameSettings {
@@ -318,9 +338,17 @@ impl MainApp {
                 texture_quality: main_renderer::TextureQuality::STANDARD,
                 textures_max_anisotropy: crate::rendering::constants::DEFAULT_MAX_ANISOTROPY,
                 render_scale: dev_config.render_scale.unwrap_or(1.0),
+                frames_in_flight: dev_config
+                    .frames_in_flight
+                    .unwrap_or(main_renderer::MAX_FRAMES_IN_FLIGHT as u32),
             },
             crate::rendering::constants::MAX_TEXTURE_COUNT,
-            |_adapter| 0,
+            |adapters| {
+                select_adapter(
+                    adapters,
+                    dev_config.driver.as_deref().unwrap_or(DEFAULT_VULKAN_DRIVER),
+                )
+            },
             root_entity,
             ctx,
             renderer_post_processes,

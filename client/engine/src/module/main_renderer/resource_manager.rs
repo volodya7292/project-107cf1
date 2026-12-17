@@ -1,9 +1,11 @@
 use crate::module::main_renderer::UniformsBlock;
+use crate::module::main_renderer::constants::MAX_FRAMES_IN_FLIGHT;
 use common::parking_lot::Mutex;
 use common::types::{HashMap, HashSet};
 use std::any::Any;
 use std::collections::hash_map;
 use std::hash::Hash;
+use std::mem;
 use std::sync::Arc;
 use vk_wrapper::image::ImageParams;
 use vk_wrapper::{
@@ -31,25 +33,48 @@ impl OwnedDescriptorSets {
 }
 
 type Name = String;
+type Entry = Box<dyn Any + Send + Sync>;
+
+#[derive(Default)]
+struct ResourceMap {
+    res_params: HashMap<Name, Entry>,
+    resources: HashMap<Name, Entry>,
+}
+
+#[derive(Copy, Clone)]
+enum Location {
+    /// Touched only by the GPU, so frames serialized on the GPU can share one instance.
+    Shared,
+    /// Written by the CPU while recording, so each frame slot needs its own instance.
+    Slot,
+}
 
 pub struct ResourceManager {
     device: Arc<Device>,
-    res_params: Mutex<HashMap<Name, Box<dyn Any + Send + Sync>>>,
-    resources: Mutex<HashMap<Name, Box<dyn Any + Send + Sync>>>,
+    shared: Mutex<ResourceMap>,
+    per_slot: [Mutex<ResourceMap>; MAX_FRAMES_IN_FLIGHT],
+    /// Replaced or unused shared values; the last frame that may use them ran in this slot.
+    retired: [Mutex<Vec<Entry>>; MAX_FRAMES_IN_FLIGHT],
 }
 
 impl ResourceManager {
     pub fn new(device: &Arc<Device>) -> Self {
         Self {
             device: Arc::clone(device),
-            res_params: Mutex::new(HashMap::with_capacity(128)),
-            resources: Mutex::new(HashMap::with_capacity(128)),
+            shared: Default::default(),
+            per_slot: Default::default(),
+            retired: Default::default(),
         }
     }
 
-    pub fn scope(&mut self) -> ResourceManagementScope<'_> {
+    /// The caller must ensure that the previous frame in `slot` has finished on the GPU.
+    pub fn scope(&mut self, slot: usize) -> ResourceManagementScope<'_> {
+        // Everything retired here was last usable by the previous frame in this slot
+        self.retired[slot].get_mut().clear();
+
         ResourceManagementScope {
             manager: self,
+            slot,
             used_names: Mutex::new(HashSet::with_capacity(128)),
             created_names: Default::default(),
         }
@@ -58,6 +83,7 @@ impl ResourceManager {
 
 pub struct ResourceManagementScope<'a> {
     manager: &'a ResourceManager,
+    slot: usize,
     used_names: Mutex<HashSet<String>>,
     /// Names whose resource was (re)created by a `request` in this scope.
     created_names: Mutex<HashSet<String>>,
@@ -76,15 +102,32 @@ impl ResourceManagementScope<'_> {
         self.created_names.lock().contains(name)
     }
 
+    fn map(&self, location: Location) -> &Mutex<ResourceMap> {
+        match location {
+            Location::Shared => &self.manager.shared,
+            Location::Slot => &self.manager.per_slot[self.slot],
+        }
+    }
+
+    /// Keeps `values` alive until the next scope of this slot, when no in-flight frame can use them.
+    fn retire(&self, values: impl IntoIterator<Item = Entry>) {
+        self.manager.retired[self.slot].lock().extend(values);
+    }
+
+    fn try_get_in<Res: 'static>(&self, location: Location, name: &str) -> Option<Arc<Res>> {
+        let map = self.map(location).lock();
+        let res = map.resources.get(name)?;
+        Some(Arc::clone(res.downcast_ref::<Arc<Res>>().unwrap()))
+    }
+
     pub fn get<Res: 'static>(&self, name: &str) -> Arc<Res> {
-        let resources = self.manager.resources.lock();
-        let res = resources.get(name).unwrap();
-        let res = res.downcast_ref::<Arc<Res>>().unwrap();
-        Arc::clone(res)
+        self.try_get_in(Location::Slot, name)
+            .or_else(|| self.try_get_in(Location::Shared, name))
+            .unwrap()
     }
 
     pub fn get_host_buffer<T: Copy + 'static>(&self, name: &str) -> Arc<Mutex<HostBuffer<T>>> {
-        self.get(name)
+        self.try_get_in(Location::Slot, name).unwrap()
     }
 
     pub fn get_image(&self, name: &str) -> Arc<Image> {
@@ -96,19 +139,19 @@ impl ResourceManagementScope<'_> {
     pub fn create<Res: Send + Sync + 'static>(&self, name: &str, value: Arc<Res>) -> Arc<Res> {
         self.add_used_name(name);
 
-        let mut data = self.manager.resources.lock();
+        let mut map = self.map(Location::Shared).lock();
 
-        match data.entry(name.to_owned()) {
+        match map.resources.entry(name.to_owned()) {
             hash_map::Entry::Vacant(res) => {
                 res.insert(Box::new(Arc::clone(&value)));
-                value
             }
             hash_map::Entry::Occupied(mut curr_res) => {
-                let curr_res = curr_res.get_mut().downcast_mut::<Arc<Res>>().unwrap();
-                *curr_res = Arc::clone(&value);
-                value
+                assert!(curr_res.get().is::<Arc<Res>>());
+                let old = mem::replace(curr_res.get_mut(), Box::new(Arc::clone(&value)));
+                self.retire([old]);
             }
         }
+        value
     }
 
     /// Requests a resource. If `key_params` has been changed, `on_create` is called.
@@ -123,12 +166,32 @@ impl ResourceManagementScope<'_> {
         key_params: Params,
         on_create: F,
     ) -> Arc<Res> {
+        self.request_in(Location::Shared, name, key_params, on_create)
+    }
+
+    fn request_in<
+        Params: PartialEq + Send + Sync + 'static,
+        Res: Send + Sync + 'static,
+        F: FnOnce(&Params, &str) -> Arc<Res>,
+    >(
+        &self,
+        location: Location,
+        name: &str,
+        key_params: Params,
+        on_create: F,
+    ) -> Arc<Res> {
         self.add_used_name(name);
 
-        let mut data = self.manager.resources.lock();
-        let mut params = self.manager.res_params.lock();
+        let mut map = self.map(location).lock();
+        let ResourceMap {
+            res_params,
+            resources,
+        } = &mut *map;
 
-        match (params.entry(name.to_owned()), data.entry(name.to_owned())) {
+        match (
+            res_params.entry(name.to_owned()),
+            resources.entry(name.to_owned()),
+        ) {
             (hash_map::Entry::Vacant(params), hash_map::Entry::Vacant(res)) => {
                 self.created_names.lock().insert(name.to_owned());
                 let val = on_create(&key_params, name);
@@ -137,22 +200,26 @@ impl ResourceManagementScope<'_> {
                 val
             }
             (hash_map::Entry::Occupied(mut curr_params), hash_map::Entry::Occupied(mut curr_res)) => {
-                let curr_params = curr_params.get_mut().downcast_mut::<Params>().unwrap();
-                let curr_res = curr_res.get_mut().downcast_mut::<Arc<Res>>().unwrap();
+                let params_changed = curr_params.get().downcast_ref::<Params>().unwrap() != &key_params;
 
-                if curr_params != &key_params {
+                if params_changed {
                     self.created_names.lock().insert(name.to_owned());
-                    *curr_res = on_create(&key_params, name);
-                    *curr_params = key_params;
+                    let val = on_create(&key_params, name);
+                    let old_params = mem::replace(curr_params.get_mut(), Box::new(key_params));
+                    let old_res = mem::replace(curr_res.get_mut(), Box::new(Arc::clone(&val)));
+                    // The previous frame may still be using the old value on the GPU
+                    self.retire([old_params, old_res]);
+                    val
+                } else {
+                    Arc::clone(curr_res.get().downcast_ref::<Arc<Res>>().unwrap())
                 }
-                Arc::clone(curr_res)
             }
             _ => unreachable!(),
         }
     }
 
     pub fn request_cmd_lists(&self, name: &str, params: CmdListParams) -> Arc<Mutex<Vec<CmdList>>> {
-        self.request(name, params, |params, name| {
+        self.request_in(Location::Slot, name, params, |params, name| {
             let queue = self.manager.device.get_queue(params.queue_type);
             let cmd_lists = (0..params.count)
                 .map(|i| {
@@ -170,7 +237,7 @@ impl ResourceManagementScope<'_> {
     pub fn request_cmd_list(&self, name: &str, params: CmdListParams) -> Arc<Mutex<CmdList>> {
         assert_eq!(params.count, 1);
 
-        self.request(name, params, |params, name| {
+        self.request_in(Location::Slot, name, params, |params, name| {
             let queue = self.manager.device.get_queue(params.queue_type);
             let cmd_list = if params.secondary {
                 queue.create_secondary_cmd_list(name).unwrap()
@@ -181,12 +248,13 @@ impl ResourceManagementScope<'_> {
         })
     }
 
+    /// Per frame slot: the CPU writes or reads it while the GPU may still run the other slot.
     pub fn request_host_buffer<T: Copy + Send + 'static>(
         &self,
         name: &str,
         params: HostBufferParams,
     ) -> Arc<Mutex<HostBuffer<T>>> {
-        self.request(name, params, |params, name| {
+        self.request_in(Location::Slot, name, params, |params, name| {
             let buffer = self
                 .manager
                 .device
@@ -196,8 +264,13 @@ impl ResourceManagementScope<'_> {
         })
     }
 
-    pub fn request_device_buffer(&self, name: &str, params: DeviceBufferParams) -> Arc<DeviceBuffer> {
-        self.request(name, params, |params, name| {
+    fn request_device_buffer_in(
+        &self,
+        location: Location,
+        name: &str,
+        params: DeviceBufferParams,
+    ) -> Arc<DeviceBuffer> {
+        self.request_in(location, name, params, |params, name| {
             let buffer = self
                 .manager
                 .device
@@ -205,6 +278,10 @@ impl ResourceManagementScope<'_> {
                 .unwrap();
             Arc::new(buffer)
         })
+    }
+
+    pub fn request_device_buffer(&self, name: &str, params: DeviceBufferParams) -> Arc<DeviceBuffer> {
+        self.request_device_buffer_in(Location::Shared, name, params)
     }
 
     pub fn request_uniform_buffer_raw(
@@ -220,7 +297,9 @@ impl ResourceManagementScope<'_> {
             HostBufferParams::new(BufferUsageFlags::TRANSFER_SRC, len as u64),
         );
 
-        let device_buffer = self.request_device_buffer(
+        // Per slot as well, so a frame's uniforms never alias another in-flight frame's
+        let device_buffer = self.request_device_buffer_in(
+            Location::Slot,
             name,
             DeviceBufferParams::new(
                 BufferUsageFlags::TRANSFER_DST | BufferUsageFlags::UNIFORM,
@@ -262,6 +341,7 @@ impl ResourceManagementScope<'_> {
         })
     }
 
+    /// Per frame slot: descriptor sets are updated on the CPU while recording.
     pub fn request_descriptors(
         &self,
         name: &str,
@@ -269,7 +349,8 @@ impl ResourceManagementScope<'_> {
         set_layout_id: u32,
         num_descriptors: usize,
     ) -> Arc<OwnedDescriptorSets> {
-        self.request(
+        self.request_in(
+            Location::Slot,
             name,
             (Arc::clone(signature), set_layout_id, num_descriptors),
             |(signature, set_layout_id, num_descriptors), name| {
@@ -286,15 +367,28 @@ impl ResourceManagementScope<'_> {
 
 impl Drop for ResourceManagementScope<'_> {
     fn drop(&mut self) {
-        let used_names = self.used_names.lock();
-        self.manager
-            .resources
-            .lock()
-            .retain(|name, _| used_names.contains(name));
-        self.manager
-            .res_params
-            .lock()
-            .retain(|name, _| used_names.contains(name));
+        let used_names = self.used_names.get_mut();
+
+        // The previous frame may still use unused shared values, so retire them
+        let mut shared = self.manager.shared.lock();
+        let ResourceMap {
+            res_params,
+            resources,
+        } = &mut *shared;
+        let mut retired = self.manager.retired[self.slot].lock();
+        for map in [res_params, resources] {
+            retired.extend(
+                map.extract_if(|name, _| !used_names.contains(name))
+                    .map(|(_, v)| v),
+            );
+        }
+        drop(retired);
+        drop(shared);
+
+        // Unused per-slot values were last used by the previous frame in this slot, which has finished
+        let mut slot_map = self.manager.per_slot[self.slot].lock();
+        slot_map.resources.retain(|name, _| used_names.contains(name));
+        slot_map.res_params.retain(|name, _| used_names.contains(name));
     }
 }
 

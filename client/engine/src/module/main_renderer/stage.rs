@@ -31,7 +31,10 @@ pub(crate) struct StageContext<'a> {
     pub curr_vertex_meshes: &'a HashMap<EntityId, Arc<RawVertexMesh>>,
     pub renderables: &'a HashMap<EntityId, Renderable>,
     pub g_per_frame_pool: &'a DescriptorPool,
+    /// The current slot's set.
     pub g_per_frame_in: DescriptorSet,
+    /// Slot of the frame being recorded, for state the CPU keeps per frame in flight.
+    pub frame_slot: usize,
     pub per_frame_ub: &'a DeviceBuffer,
     pub uniform_buffer_basic: &'a DeviceBuffer,
     /// Size of the scene images.

@@ -151,6 +151,11 @@ impl Instance {
                 continue;
             }
 
+            let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::builder().push_next(&mut driver_props);
+            unsafe { self.native.get_physical_device_properties2(p_device, &mut props2) };
+            let driver_name = unsafe { utils::c_ptr_to_string(driver_props.driver_name.as_ptr()) };
+
             // Check queue families
             // ------------------------------------------------------------------------------------
             let queue_families = unsafe { self.native.get_physical_device_queue_family_properties(p_device) };
@@ -312,8 +317,6 @@ impl Instance {
 
             let depth_format_features = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
                 | vk::FormatFeatureFlags::SAMPLED_IMAGE
-                | vk::FormatFeatureFlags::BLIT_SRC
-                | vk::FormatFeatureFlags::BLIT_DST
                 | vk::FormatFeatureFlags::TRANSFER_SRC
                 | vk::FormatFeatureFlags::TRANSFER_DST;
 
@@ -354,6 +357,7 @@ impl Instance {
                 instance: Arc::clone(self),
                 native: p_device,
                 props,
+                driver_name,
                 enabled_extensions,
                 features: enabled_features,
                 vulkan12_features: enabled_vulkan12_features,

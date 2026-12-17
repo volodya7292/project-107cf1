@@ -2,13 +2,16 @@ use crate::ecs::component::MeshRenderConfigC;
 use crate::ecs::component::render_config::GPUResource;
 use crate::ecs::component::uniform_data::BASIC_UNIFORM_BLOCK_MAX_SIZE;
 use crate::module::main_renderer::material_pipeline::MaterialPipelineSet;
-use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, Renderable};
+use crate::module::main_renderer::resources::{
+    GENERAL_OBJECT_DESCRIPTOR_IDX, Renderable, RetiredRenderables,
+};
 use crate::module::main_renderer::{BufferUpdate, BufferUpdate1, ImageUpdate};
 use crate::module::scene::change_manager::{ChangeType, ComponentChange};
 use common::types::HashMap;
 use entity_data::{EntityId, SystemAccess, SystemHandler};
 use index_pool::IndexPool;
 use smallvec::{SmallVec, smallvec};
+use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,6 +27,8 @@ pub(crate) struct RenderConfigComponentEvents<'a> {
     pub material_pipelines: &'a mut [MaterialPipelineSet],
     pub uniform_buffer_basic: &'a DeviceBuffer,
     pub uniform_buffer_offsets: &'a mut IndexPool,
+    /// Old descriptor sets and resources may still be used by a frame in flight.
+    pub retired: &'a mut RetiredRenderables,
     pub run_time: f64,
 }
 
@@ -96,8 +101,9 @@ impl RenderConfigComponentEvents<'_> {
                         BindingRes::Image(image, None, ImageLayout::SHADER_READ),
                     ));
                 }
-                GPUResource::None => {}
+                GPUResource::None => continue,
             }
+            renderable.bound_resources.push(res.clone());
         }
 
         if !new_binding_updates.is_empty() {
@@ -109,18 +115,24 @@ impl RenderConfigComponentEvents<'_> {
         }
     }
 
-    pub fn renderer_comp_removed(
-        renderable: &Renderable,
-        mat_pipelines: &mut [MaterialPipelineSet],
-        uniform_buffer_offsets: &mut IndexPool,
+    /// Defers freeing until the frames that may use the renderable have finished.
+    /// A set is never rewritten in place: under MoltenVK that would corrupt pending frames.
+    fn renderer_comp_removed(
+        renderable: &mut Renderable,
+        retired: &mut RetiredRenderables,
+        keep_uniform: bool,
     ) {
-        let mat_pipe = &mut mat_pipelines[renderable.mat_pipeline as usize];
+        retired.desc_sets.push((
+            renderable.mat_pipeline,
+            renderable.descriptor_sets[GENERAL_OBJECT_DESCRIPTOR_IDX],
+        ));
+        retired
+            .resources
+            .extend(mem::take(&mut renderable.bound_resources));
 
-        mat_pipe
-            .per_object_desc_pool
-            .free(renderable.descriptor_sets[GENERAL_OBJECT_DESCRIPTOR_IDX]);
-
-        let _ = uniform_buffer_offsets.return_id(renderable.uniform_buf_index);
+        if !keep_uniform {
+            retired.uniform_indices.push(renderable.uniform_buf_index);
+        }
     }
 }
 
@@ -137,28 +149,34 @@ impl SystemHandler for RenderConfigComponentEvents<'_> {
         for change in &self.component_changes {
             let entity = change.entity();
 
+            let config = if change.ty() == ChangeType::Removed {
+                None
+            } else {
+                renderer_comps
+                    .get_mut(entity)
+                    .filter(|config| config.mat_pipeline != u32::MAX)
+            };
+
+            // A recreated renderable keeps its uniform slot: its uniform data is not re-uploaded.
+            let mut uniform_buf_index = None;
             if change.ty() == ChangeType::Removed || change.ty() == ChangeType::Modified {
-                if let Some(renderable) = self.renderables.remove(entity) {
-                    Self::renderer_comp_removed(
-                        &renderable,
-                        self.material_pipelines,
-                        self.uniform_buffer_offsets,
-                    );
+                if let Some(mut renderable) = self.renderables.remove(entity) {
+                    let keep_uniform = config.is_some();
+                    Self::renderer_comp_removed(&mut renderable, self.retired, keep_uniform);
+                    if keep_uniform {
+                        uniform_buf_index = Some(renderable.uniform_buf_index);
+                    }
                 }
             }
-            if change.ty() == ChangeType::Removed {
-                continue;
-            }
 
-            let config = renderer_comps.get_mut(entity).unwrap();
-            if config.mat_pipeline == u32::MAX {
+            let Some(config) = config else {
                 continue;
-            }
+            };
 
             let mut renderable = Renderable {
-                buffers: smallvec![],
+                bound_resources: smallvec![],
                 mat_pipeline: config.mat_pipeline,
-                uniform_buf_index: self.uniform_buffer_offsets.new_id(),
+                uniform_buf_index: uniform_buf_index.unwrap_or_else(|| self.uniform_buffer_offsets.new_id()),
                 descriptor_sets: Default::default(),
             };
             Self::renderer_comp_created(&mut renderable, self.material_pipelines);

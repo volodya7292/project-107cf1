@@ -15,6 +15,31 @@ static VALIDATION_ERROR_COUNT: AtomicUsize = AtomicUsize::new(0);
 static VALIDATION_ABORT_ON_ERROR: AtomicBool = AtomicBool::new(true);
 static VALIDATION_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// `VkLayerSettingEXT` from VK_EXT_layer_settings (not in ash 0.37).
+#[repr(C)]
+struct LayerSettingEXT {
+    layer_name: *const c_char,
+    setting_name: *const c_char,
+    ty: i32,
+    value_count: u32,
+    values: *const c_void,
+}
+
+/// `VkLayerSettingsCreateInfoEXT` from VK_EXT_layer_settings (not in ash 0.37).
+#[repr(C)]
+struct LayerSettingsCreateInfoEXT {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    setting_count: u32,
+    settings: *const LayerSettingEXT,
+}
+
+unsafe impl vk::ExtendsInstanceCreateInfo for LayerSettingsCreateInfoEXT {}
+
+const STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT: vk::StructureType =
+    vk::StructureType::from_raw(1000496000);
+const LAYER_SETTING_TYPE_BOOL32_EXT: i32 = 0;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InstanceConfig {
     pub enable_validation: bool,
@@ -113,11 +138,11 @@ unsafe extern "system" fn vk_debug_callback(
                 VALIDATION_ERRORS.lock().push(format!("[{}] {}", msg_type, msg));
                 error!(target: "vulkan", "[{}] {:?}", msg_type, msg);
                 if VALIDATION_ABORT_ON_ERROR.load(Ordering::SeqCst)
-                    && std::env::var_os("VK_VALIDATION_CONTINUE").is_none()
+                    && !env_flag("VKW_VALIDATION_CONTINUE")
                 {
                     error!(
                         target: "vulkan",
-                        "Aborting due to Vulkan validation error (set VK_VALIDATION_CONTINUE=1 to continue)."
+                        "Aborting due to Vulkan validation error (set VKW_VALIDATION_CONTINUE=1 to continue)."
                     );
                     std::process::abort();
                 }
@@ -127,6 +152,11 @@ unsafe extern "system" fn vk_debug_callback(
     });
 
     vk::FALSE
+}
+
+/// True if the environment variable is set to anything except "" or "0".
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 pub fn enumerate_required_window_extensions(
@@ -221,6 +251,8 @@ impl Entry {
             window,
             InstanceConfig {
                 enable_validation: cfg!(debug_assertions),
+                enable_sync_validation: env_flag("VKW_SYNC_VALIDATION"),
+                enable_best_practices: env_flag("VKW_BEST_PRACTICES"),
                 ..Default::default()
             },
         )
@@ -250,7 +282,8 @@ impl Entry {
         let required_layers: Vec<&str> = vec![];
         let mut preferred_layers: Vec<&str> = vec![];
         let mut required_extensions: Vec<&str> = required_extensions.iter().map(|a| a.as_ref()).collect();
-        let mut preferred_extensions: Vec<&str> = vec!["VK_KHR_portability_enumeration"];
+        let mut preferred_extensions: Vec<&str> =
+            vec!["VK_KHR_portability_enumeration", "VK_EXT_layer_settings"];
 
         if want_validation {
             preferred_layers.push("VK_LAYER_KHRONOS_validation");
@@ -308,6 +341,13 @@ impl Entry {
 
         let validation_features_enabled = !validation_enables.is_empty()
             && enabled_extensions.contains(&CString::new("VK_EXT_validation_features").unwrap());
+        if validation_features_enabled {
+            info!(target: "vulkan", "Validation features enabled: {:?}", validation_enables);
+        } else if !validation_enables.is_empty() {
+            warn!(target: "vulkan", "VK_EXT_validation_features is not available; {:?} disabled", validation_enables);
+        }
+        let layer_settings_enabled =
+            enabled_extensions.contains(&CString::new("VK_EXT_layer_settings").unwrap());
         let headless_surface_enabled =
             enabled_extensions.contains(&CString::new("VK_EXT_headless_surface").unwrap());
 
@@ -336,7 +376,27 @@ impl Entry {
         let mut validation_features = vk::ValidationFeaturesEXT::builder()
             .enabled_validation_features(&validation_enables);
 
+        // MoltenVK encodes Metal commands inside vkQueueSubmit on the calling thread by default,
+        // including the wait for the next drawable. Asynchronous submits move that to its own thread.
+        let sync_submits_value: vk::Bool32 = vk::FALSE;
+        let layer_settings = [LayerSettingEXT {
+            layer_name: c"MoltenVK".as_ptr(),
+            setting_name: c"MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS".as_ptr(),
+            ty: LAYER_SETTING_TYPE_BOOL32_EXT,
+            value_count: 1,
+            values: (&sync_submits_value as *const vk::Bool32).cast(),
+        }];
+        let mut layer_settings_info = LayerSettingsCreateInfoEXT {
+            s_type: STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT,
+            p_next: std::ptr::null(),
+            setting_count: layer_settings.len() as u32,
+            settings: layer_settings.as_ptr(),
+        };
+
         // Push extension structures
+        if layer_settings_enabled {
+            info = info.push_next(&mut layer_settings_info);
+        }
         if want_validation {
             info = info.push_next(&mut debug_msg_info);
         }

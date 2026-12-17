@@ -48,7 +48,7 @@ use crate::module::main_renderer::camera::OrthoCamera;
 use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt, GPUJobExecInfo};
 use crate::module::main_renderer::material::MatComponent;
 use crate::module::main_renderer::material_pipeline::MaterialPipelineSet;
-use crate::module::main_renderer::resources::{MaterialPipelineParams, RendererResources};
+use crate::module::main_renderer::resources::{MaterialPipelineParams, RendererResources, RetiredResources};
 use crate::module::main_renderer::stage::compose::ComposeStage;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
@@ -91,8 +91,8 @@ use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::{
     AccessFlags, BindingLoc, BindingRes, BindingType, BufferUsageFlags, CopyRegion, DescriptorSet, Device,
     FORMAT_SIZES, Format, HostBuffer, Image, ImageLayout, PipelineStageFlags, PrimitiveTopology, QueueType,
-    SamplerFilter, SamplerMipmap, Semaphore, Shader, ShaderBinding, ShaderStageFlags, Surface, Swapchain,
-    SwapchainImage, WaitSemaphore, swapchain,
+    SamplerFilter, SamplerMipmap, Semaphore, Shader, ShaderBinding, ShaderStageFlags, SignalSemaphore,
+    Surface, Swapchain, SwapchainImage, WaitSemaphore, swapchain,
 };
 use vkw::{PipelineSignature, ShaderBindingDescription};
 use winit::window::Window;
@@ -124,6 +124,8 @@ pub struct RenderTimings {
 
 #[derive(Default, Clone)]
 pub struct RendererTimings {
+    /// CPU wait for the GPU to finish the frame that last used this frame slot.
+    pub frame_wait: f64,
     pub acquire: f64,
     pub update: UpdateTimings,
     pub render: RenderTimings,
@@ -133,7 +135,8 @@ pub struct RendererTimings {
 impl Display for RendererTimings {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_fmt(format_args!(
-            "acq {:.2} | mod {:.2} | xfer {:.2} | b0 {:.2} | b1 {:.2} | ub {:.2} | upd {:.2} || {} | ren {:.2} | pres {:.2}",
+            "fw {:.2} | acq {:.2} | mod {:.2} | xfer {:.2} | b0 {:.2} | b1 {:.2} | ub {:.2} | upd {:.2} || {} | ren {:.2} | pres {:.2}",
+            self.frame_wait * 1000.0,
             self.acquire * 1000.0,
             self.update.module_jobs * 1000.0,
             self.update.transfer_sync * 1000.0,
@@ -180,15 +183,25 @@ pub struct MainRenderer {
     device: Arc<Device>,
 
     staging_buffer: HostBuffer<u8>,
-    transfer_jobs: ParallelJob,
+    /// Mesh uploads, one per frame slot: the copy is submitted in one frame and acquired by the
+    /// graphics queue in the next, so a slot's jobs are reused only after its frame has finished.
+    transfer_jobs: [ParallelJob; MAX_FRAMES_IN_FLIGHT],
+    /// Slot whose transfer job holds the copies of `vertex_meshes_pending_updates`.
+    pending_transfer_slot: usize,
     staging_job: GPUJob,
     pending_render_waits: SmallVec<[WaitSemaphore; 4]>,
 
     material_updates: HashMap<u32, MaterialInfo>,
     vertex_meshes_to_update: HashMap<EntityId, Arc<RawVertexMesh>>,
     vertex_meshes_pending_updates: HashMap<EntityId, Arc<RawVertexMesh>>,
-    /// Keeps meshes referenced by in-flight transfer/staging jobs alive until `execute_to_completion` finishes.
-    in_flight_meshes: Vec<Arc<RawVertexMesh>>,
+    /// GPU objects dropped by a frame, released when its slot comes around again.
+    retired: [RetiredResources; MAX_FRAMES_IN_FLIGHT],
+    /// Signalled with the frame number when the GPU finishes a frame.
+    frame_timeline: Arc<Semaphore>,
+    /// Number of the last submitted frame; the first frame is 1.
+    frame_number: u64,
+    /// Slot of the frame being recorded: `(frame_number + 1) % MAX_FRAMES_IN_FLIGHT`.
+    frame_slot: usize,
 
     /// Entities ordered in respect to children order inside `Children` components:
     /// global parents are not in order, but all the children are.
@@ -226,6 +239,9 @@ pub struct Settings {
     /// Scene resolution relative to the surface, in `MIN_RENDER_SCALE..=1.0`. The scene is
     /// upscaled bilinearly; the UI overlay always renders at full resolution.
     pub render_scale: f32,
+    /// How many frames the CPU may record ahead of the GPU, in `1..=MAX_FRAMES_IN_FLIGHT`.
+    /// 1 makes the CPU wait for each frame.
+    pub frames_in_flight: u32,
 }
 
 pub const MIN_RENDER_SCALE: f32 = 0.25;
@@ -239,7 +255,17 @@ impl Default for Settings {
             texture_quality: TextureQuality::STANDARD,
             textures_max_anisotropy: 1.0,
             render_scale: 1.0,
+            frames_in_flight: MAX_FRAMES_IN_FLIGHT as u32,
         }
+    }
+}
+
+impl Settings {
+    /// Clamps the values to their valid ranges.
+    fn clamped(mut self) -> Self {
+        self.render_scale = self.render_scale.clamp(MIN_RENDER_SCALE, 1.0);
+        self.frames_in_flight = self.frames_in_flight.clamp(1, MAX_FRAMES_IN_FLIGHT as u32);
+        self
     }
 }
 
@@ -405,8 +431,8 @@ pub(crate) struct ParallelJob {
 }
 
 pub use constants::{
-    COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, CUSTOM_OBJ_BINDING_START_ID, CUTOUT_ALPHA_THRESHOLD, N_MAX_MATERIALS,
-    RESET_CAMERA_POS_THRESHOLD, STAGING_BUFFER_SIZE, TEXTURE_ID_NONE,
+    COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, CUSTOM_OBJ_BINDING_START_ID, CUTOUT_ALPHA_THRESHOLD,
+    MAX_FRAMES_IN_FLIGHT, N_MAX_MATERIALS, RESET_CAMERA_POS_THRESHOLD, STAGING_BUFFER_SIZE, TEXTURE_ID_NONE,
 };
 
 #[repr(u32)]
@@ -624,6 +650,7 @@ impl MainRenderer {
         ctx: &EngineContext,
         post_processes: Vec<PostProcess>,
     ) -> MainRenderer {
+        let settings = settings.clamped();
         let vke = vkw::Entry::new().unwrap();
         let instance = vke.create_instance(name, Some(window)).unwrap();
         let surface = instance.create_surface(window).unwrap();
@@ -695,9 +722,14 @@ impl MainRenderer {
             .create_pipeline_signature(&[], &*ADDITIONAL_PIPELINE_BINDINGS)
             .unwrap();
         let mut g_per_frame_pool = g_signature
-            .create_pool(shader_ids::SET_GENERAL_PER_FRAME, 1, "per-frame")
+            .create_pool(
+                shader_ids::SET_GENERAL_PER_FRAME,
+                MAX_FRAMES_IN_FLIGHT as u32,
+                "per-frame",
+            )
             .unwrap();
-        let g_per_frame_in = g_per_frame_pool.alloc().unwrap();
+        let g_per_frame_in: [DescriptorSet; MAX_FRAMES_IN_FLIGHT] =
+            std::array::from_fn(|_| g_per_frame_pool.alloc().unwrap());
 
         let tile_count = max_texture_count;
         let texture_atlases = [
@@ -749,55 +781,64 @@ impl MainRenderer {
             .unwrap();
 
         // Update pipeline inputs
-        unsafe {
-            device.update_descriptor_set(
-                g_per_frame_in,
-                &[
-                    g_per_frame_pool.create_binding(
-                        shader_ids::BINDING_FRAME_INFO,
-                        0,
-                        BindingRes::BufferRange(per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
-                    ),
-                    g_per_frame_pool.create_binding(
-                        shader_ids::BINDING_MATERIAL_BUFFER,
-                        0,
-                        BindingRes::Buffer(material_buffer.handle()),
-                    ),
-                    g_per_frame_pool.create_binding(
-                        shader_ids::BINDING_ALBEDO_ATLAS,
-                        0,
-                        BindingRes::Image(
-                            Arc::clone(&texture_atlases[0].image()),
-                            Some(Arc::clone(&tex_atlas_sampler)),
-                            ImageLayout::SHADER_READ,
+        for set in g_per_frame_in {
+            unsafe {
+                device.update_descriptor_set(
+                    set,
+                    &[
+                        g_per_frame_pool.create_binding(
+                            shader_ids::BINDING_FRAME_INFO,
+                            0,
+                            BindingRes::BufferRange(
+                                per_frame_ub.handle(),
+                                0..mem::size_of::<FrameInfo>() as u64,
+                            ),
                         ),
-                    ),
-                    g_per_frame_pool.create_binding(
-                        shader_ids::BINDING_SPECULAR_ATLAS,
-                        0,
-                        BindingRes::Image(
-                            Arc::clone(&texture_atlases[1].image()),
-                            Some(Arc::clone(&tex_atlas_sampler)),
-                            ImageLayout::SHADER_READ,
+                        g_per_frame_pool.create_binding(
+                            shader_ids::BINDING_MATERIAL_BUFFER,
+                            0,
+                            BindingRes::Buffer(material_buffer.handle()),
                         ),
-                    ),
-                    g_per_frame_pool.create_binding(
-                        shader_ids::BINDING_NORMAL_ATLAS,
-                        0,
-                        BindingRes::Image(
-                            Arc::clone(&texture_atlases[3].image()),
-                            Some(Arc::clone(&tex_atlas_sampler)),
-                            ImageLayout::SHADER_READ,
+                        g_per_frame_pool.create_binding(
+                            shader_ids::BINDING_ALBEDO_ATLAS,
+                            0,
+                            BindingRes::Image(
+                                Arc::clone(&texture_atlases[0].image()),
+                                Some(Arc::clone(&tex_atlas_sampler)),
+                                ImageLayout::SHADER_READ,
+                            ),
                         ),
-                    ),
-                ],
-            );
+                        g_per_frame_pool.create_binding(
+                            shader_ids::BINDING_SPECULAR_ATLAS,
+                            0,
+                            BindingRes::Image(
+                                Arc::clone(&texture_atlases[1].image()),
+                                Some(Arc::clone(&tex_atlas_sampler)),
+                                ImageLayout::SHADER_READ,
+                            ),
+                        ),
+                        g_per_frame_pool.create_binding(
+                            shader_ids::BINDING_NORMAL_ATLAS,
+                            0,
+                            BindingRes::Image(
+                                Arc::clone(&texture_atlases[3].image()),
+                                Some(Arc::clone(&tex_atlas_sampler)),
+                                ImageLayout::SHADER_READ,
+                            ),
+                        ),
+                    ],
+                );
+            }
         }
 
-        let transfer_jobs = ParallelJob {
-            work: device.create_job("transfer", QueueType::Transfer).unwrap(),
-            sync: device.create_job("transfer-sync", QueueType::Graphics).unwrap(),
-        };
+        let transfer_jobs = std::array::from_fn(|i| ParallelJob {
+            work: device
+                .create_job(&format!("transfer-{i}"), QueueType::Transfer)
+                .unwrap(),
+            sync: device
+                .create_job(&format!("transfer-sync-{i}"), QueueType::Graphics)
+                .unwrap(),
+        });
 
         let staging_job = device
             .create_job("renderer-staging", QueueType::Graphics)
@@ -849,6 +890,7 @@ impl MainRenderer {
         }
 
         let stage_manager = StageManager::new(&device, stages);
+        let frame_timeline = Arc::new(device.create_timeline_semaphore().unwrap());
 
         let mut renderer = MainRenderer {
             root_entity,
@@ -873,12 +915,16 @@ impl MainRenderer {
             device,
             staging_buffer,
             transfer_jobs,
+            pending_transfer_slot: 0,
             staging_job,
             pending_render_waits: SmallVec::new(),
             material_updates: Default::default(),
             vertex_meshes_to_update: HashMap::with_capacity(1024),
             vertex_meshes_pending_updates: HashMap::with_capacity(1024),
-            in_flight_meshes: Vec::with_capacity(256),
+            retired: Default::default(),
+            frame_timeline,
+            frame_number: 0,
+            frame_slot: 0,
             ordered_entities: Vec::with_capacity(N_MAX_OBJECTS),
             res: resources,
             update_handlers: vec![],
@@ -926,9 +972,9 @@ impl MainRenderer {
         self.scale_factor
     }
 
-    pub fn set_settings(&mut self, mut settings: Settings) {
+    pub fn set_settings(&mut self, settings: Settings) {
         // TODO: apply the remaining settings
-        settings.render_scale = settings.render_scale.clamp(MIN_RENDER_SCALE, 1.0);
+        let settings = settings.clamped();
         self.settings = settings;
         // Stage resources are keyed by the render size and get recreated on the next frame
         self.render_size = scaled_render_size(self.surface_size, settings.render_scale);
@@ -988,6 +1034,8 @@ impl MainRenderer {
         let first_level = (width / (self.settings.texture_quality as u32)).ilog2();
         let last_level = (width / 4).ilog2(); // BC block size = 4x4
 
+        // The atlas image is shared by all frames: let submitted frames finish reading it
+        self.frame_timeline.wait(self.frame_number).unwrap();
         self.res.texture_atlases[atlas_type as usize]
             .set_texture(
                 texture_index,
@@ -1087,6 +1135,15 @@ impl MainRenderer {
         self.material_updates.insert(id, info);
     }
 
+    /// GPU wait for the previous frame: uploads into shared buffers must not overtake its reads.
+    fn prev_frame_wait(&self) -> WaitSemaphore {
+        WaitSemaphore {
+            semaphore: Arc::clone(&self.frame_timeline),
+            wait_dst_mask: PipelineStageFlags::ALL_COMMANDS,
+            wait_value: self.frame_number,
+        }
+    }
+
     /// Copy each [u8] slice to appropriate DeviceBuffer with offset u64.
     /// The final batch is submitted asynchronously and chained via GPU semaphore to the render stage,
     /// avoiding a full CPU<->GPU roundtrip wait every frame.
@@ -1097,6 +1154,7 @@ impl MainRenderer {
 
         let update_count = updates.len();
         let staging_size = self.staging_buffer.size();
+        let prev_frame_wait = [self.prev_frame_wait()];
         let mut curr_offset = 0;
         let mut i = 0;
 
@@ -1127,10 +1185,8 @@ impl MainRenderer {
                             unreachable!()
                         }
                         BufferUpdate::Image(update) => {
-                            let texel_size = FORMAT_SIZES
-                                .get(&update.image.format())
-                                .copied()
-                                .unwrap_or(4) as u64;
+                            let texel_size =
+                                FORMAT_SIZES.get(&update.image.format()).copied().unwrap_or(4) as u64;
                             (texel_size.max(4), update.data.len() as u64)
                         }
                     };
@@ -1230,15 +1286,13 @@ impl MainRenderer {
 
             let is_last_batch = i >= update_count;
             unsafe {
+                let exec_info =
+                    GPUJobExecInfo::new(&mut self.staging_job).with_wait_semaphores(&prev_frame_wait);
                 if is_last_batch {
-                    self.device
-                        .run_jobs(&mut [GPUJobExecInfo::new(&mut self.staging_job)])
-                        .unwrap();
+                    self.device.run_jobs(&mut [exec_info]).unwrap();
                     self.pending_render_waits.push(self.staging_job.wait_semaphore());
                 } else {
-                    self.device
-                        .run_jobs_sync(&mut [GPUJobExecInfo::new(&mut self.staging_job)])
-                        .unwrap();
+                    self.device.run_jobs_sync(&mut [exec_info]).unwrap();
                 }
             };
         }
@@ -1282,12 +1336,14 @@ impl MainRenderer {
         }
 
         if !module_update_jobs.is_empty() {
+            // Module jobs may write resources that the previous frame still reads
+            let prev_frame_wait = [self.prev_frame_wait()];
             unsafe {
                 self.device
                     .run_jobs(
                         &mut module_update_jobs
                             .iter_mut()
-                            .map(|v| GPUJobExecInfo::new(v))
+                            .map(|v| GPUJobExecInfo::new(v).with_wait_semaphores(&prev_frame_wait))
                             .collect::<Vec<_>>(),
                     )
                     .unwrap();
@@ -1313,22 +1369,24 @@ impl MainRenderer {
         // Acquire buffers from transfer queue to render queue asynchronously via semaphore
         let t_xfer0 = Instant::now();
         if !self.vertex_meshes_pending_updates.is_empty() {
+            let jobs = &mut self.transfer_jobs[self.pending_transfer_slot];
+            let copy_done = jobs.work.wait_semaphore();
             unsafe {
                 self.device
-                    .run_jobs(&mut [GPUJobExecInfo::new(&mut self.transfer_jobs.sync)
-                        .with_wait_semaphores(&[self.transfer_jobs.work.wait_semaphore()])])
+                    .run_jobs(&mut [GPUJobExecInfo::new(&mut jobs.sync).with_wait_semaphores(&[copy_done])])
                     .unwrap();
             }
-            self.pending_render_waits
-                .push(self.transfer_jobs.sync.wait_semaphore());
+            self.pending_render_waits.push(jobs.sync.wait_semaphore());
         }
         timings.transfer_sync = (Instant::now() - t_xfer0).as_secs_f64();
 
         // Before updating new buffers, collect all the completed updates to commit them.
-        // Retain Arcs in `in_flight_meshes` until `execute_to_completion` finishes waiting on
+        // Retain Arcs until this frame slot is drained: this frame's render waits on
         // `transfer_jobs.sync` (and transitively `transfer_jobs.work`), preventing GPU UAF if
         // an entity is removed or replaced before the GPU transfer completes.
-        self.in_flight_meshes
+        let retired = &mut self.retired[self.frame_slot];
+        retired
+            .meshes
             .extend(self.vertex_meshes_pending_updates.values().cloned());
         let mut completed_updates = self.vertex_meshes_pending_updates.clone();
         self.vertex_meshes_pending_updates.clear();
@@ -1343,6 +1401,7 @@ impl MainRenderer {
             material_pipelines: &mut self.res.material_pipelines,
             uniform_buffer_basic: &self.res.uniform_buffer_basic,
             uniform_buffer_offsets: &mut self.res.uniform_buffer_offsets,
+            retired: &mut retired.renderables,
             run_time: 0.0,
         };
         let mut vertex_mesh_system = system::VertexMeshCompEvents {
@@ -1351,6 +1410,7 @@ impl MainRenderer {
             completed_updates: &mut completed_updates,
             to_update_buffers: &mut self.vertex_meshes_to_update,
             to_immediately_update_buffers: HashMap::with_capacity(1024),
+            retired_meshes: &mut retired.meshes,
             run_time: 0.0,
         };
         let mut hierarchy_propagation_system = system::HierarchyPropagation {
@@ -1384,7 +1444,7 @@ impl MainRenderer {
         // Collect immediate vertex mesh updates
         for (entity, mesh) in vertex_mesh_system.to_immediately_update_buffers {
             if let Some(staging_buffer) = &mesh.staging_buffer {
-                self.in_flight_meshes.push(Arc::clone(&mesh));
+                self.retired[self.frame_slot].meshes.push(Arc::clone(&mesh));
                 buffer_updates.push(BufferUpdate::FromStaging(BufferUpdate3 {
                     src_buffer: staging_buffer.handle(),
                     dst_buffer: mesh.buffer.as_ref().unwrap().handle(),
@@ -1443,7 +1503,7 @@ impl MainRenderer {
         };
         let mut buffer_update_system = system::GpuBuffersUpdate {
             device: Arc::clone(&self.device),
-            transfer_jobs: &mut self.transfer_jobs,
+            transfer_jobs: &mut self.transfer_jobs[self.frame_slot],
             vertex_meshes_to_update: &mut self.vertex_meshes_to_update,
             sorted_buffer_updates_entities: &sorted_buffer_updates_entities,
             pending_vertex_mesh_updates: &mut self.vertex_meshes_pending_updates,
@@ -1452,6 +1512,7 @@ impl MainRenderer {
         let mut commit_buffer_updates_system = system::CommitBufferUpdates {
             completed_vertex_mesh_updates: completed_updates,
             vertex_meshes: &mut self.res.curr_vertex_meshes,
+            retired_meshes: &mut self.retired[self.frame_slot].meshes,
             run_time: 0.0,
         };
 
@@ -1463,6 +1524,7 @@ impl MainRenderer {
 
         timings.batch1_h_cache = h_cache_events_system.run_time;
         timings.batch1_buffer_updates = buffer_update_system.run_time;
+        self.pending_transfer_slot = self.frame_slot;
         timings.batch1_updates_commit = commit_buffer_updates_system.run_time;
 
         let t11 = Instant::now();
@@ -1590,7 +1652,8 @@ impl MainRenderer {
             curr_vertex_meshes: &self.res.curr_vertex_meshes,
             renderables: &self.res.renderables,
             g_per_frame_pool: &self.res.g_per_frame_pool,
-            g_per_frame_in: self.res.g_per_frame_in,
+            g_per_frame_in: self.res.g_per_frame_in[self.frame_slot],
+            frame_slot: self.frame_slot,
             per_frame_ub: &self.res.per_frame_ub,
             uniform_buffer_basic: &self.res.uniform_buffer_basic,
             render_size: (self.render_size.x, self.render_size.y),
@@ -1599,15 +1662,18 @@ impl MainRenderer {
             render_sw_image: sw_image,
         };
 
-        let initial_waits = std::mem::take(&mut self.pending_render_waits);
+        // Frames run one after another on the GPU because they share GPU-only resources
+        let mut initial_waits = std::mem::take(&mut self.pending_render_waits);
+        initial_waits.push(self.prev_frame_wait());
+        let frame_done = SignalSemaphore {
+            semaphore: Arc::clone(&self.frame_timeline),
+            signal_value: self.frame_number + 1,
+        };
         unsafe {
             self.stage_manager
-                .execute_to_completion(&stage_ctx, &initial_waits)
+                .execute(&stage_ctx, self.frame_slot, &initial_waits, frame_done)
                 .unwrap();
         }
-        // All GPU jobs waited on by `initial_waits` (transfer_jobs.work/sync and staging_job)
-        // have completed; safe to drop retained mesh buffers now.
-        self.in_flight_meshes.clear();
         let t1 = Instant::now();
 
         timings.stages = self.stage_manager.last_stage_timings().to_vec();
@@ -1624,6 +1690,15 @@ impl MainRenderer {
         if !adapter.is_surface_valid(surface).unwrap() {
             return timings;
         }
+
+        // Wait until the GPU has finished the frame that last used this frame's slot
+        let frame_n = self.frame_number + 1;
+        let t_wait0 = Instant::now();
+        self.frame_timeline
+            .wait(frame_n.saturating_sub(self.settings.frames_in_flight as u64))
+            .unwrap();
+        timings.frame_wait = (Instant::now() - t_wait0).as_secs_f64();
+        self.frame_slot = (frame_n % MAX_FRAMES_IN_FLIGHT as u64) as usize;
 
         if self.surface_changed {
             Surface::update(&*ctx.window.borrow(), Some(self.backing_scale as f64)).unwrap();
@@ -1672,8 +1747,11 @@ impl MainRenderer {
             Ok((sw_image, suboptimal)) => {
                 self.surface_changed |= suboptimal;
 
+                self.free_retired();
                 timings.update = self.on_update(ctx);
                 timings.render = self.on_render(&sw_image, ctx);
+                // Only a submitted frame signals the timeline
+                self.frame_number = frame_n;
 
                 let t_pres0 = Instant::now();
                 let present_queue = self.device.get_queue(QueueType::Present);
@@ -1710,6 +1788,15 @@ impl MainRenderer {
         }
 
         timings
+    }
+
+    /// Releases GPU objects retired the last time the current slot was used.
+    /// `on_draw` has already waited for the slot's previous frame to finish.
+    fn free_retired(&mut self) {
+        self.retired[self.frame_slot].free(
+            &mut self.res.material_pipelines,
+            &mut self.res.uniform_buffer_offsets,
+        );
     }
 
     fn on_resize(&mut self, new_wsi_size: WSISize<u32>) {
@@ -1752,12 +1839,22 @@ impl EngineModule for MainRenderer {
             _ => {}
         }
     }
+
+    fn on_stop(&mut self, _: &EngineContext) {
+        // Up to two frames may still run on the GPU; other modules free their GPU resources after this
+        let _ = self.device.wait_idle();
+    }
 }
 
 impl Drop for MainRenderer {
     fn drop(&mut self) {
         let _ = self.device.wait_idle();
-        self.in_flight_meshes.clear();
+        for retired in &mut self.retired {
+            retired.free(
+                &mut self.res.material_pipelines,
+                &mut self.res.uniform_buffer_offsets,
+            );
+        }
 
         // Save pipeline cache
         if let Ok(pl_cache) = self.device.get_pipeline_cache() {

@@ -114,6 +114,8 @@ impl SystemHandler for GpuBuffersUpdate<'_> {
 pub(crate) struct CommitBufferUpdates<'a> {
     pub completed_vertex_mesh_updates: HashMap<EntityId, Arc<RawVertexMesh>>,
     pub vertex_meshes: &'a mut HashMap<EntityId, Arc<RawVertexMesh>>,
+    /// Replaced meshes may still be read by a frame in flight.
+    pub retired_meshes: &'a mut Vec<Arc<RawVertexMesh>>,
     pub run_time: f64,
 }
 
@@ -124,7 +126,9 @@ impl SystemHandler for CommitBufferUpdates<'_> {
 
         for (entity, updated_mesh) in self.completed_vertex_mesh_updates.drain() {
             if vertex_mesh_comps.contains(&entity) {
-                self.vertex_meshes.insert(entity, updated_mesh);
+                if let Some(old_mesh) = self.vertex_meshes.insert(entity, updated_mesh) {
+                    self.retired_meshes.push(old_mesh);
+                }
             }
         }
 

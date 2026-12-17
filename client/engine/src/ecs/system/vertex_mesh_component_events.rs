@@ -12,6 +12,8 @@ pub(crate) struct VertexMeshCompEvents<'a> {
     pub completed_updates: &'a mut HashMap<EntityId, Arc<RawVertexMesh>>,
     pub to_update_buffers: &'a mut HashMap<EntityId, Arc<RawVertexMesh>>,
     pub to_immediately_update_buffers: HashMap<EntityId, Arc<RawVertexMesh>>,
+    /// Removed meshes may still be read by a frame in flight.
+    pub retired_meshes: &'a mut Vec<Arc<RawVertexMesh>>,
     pub run_time: f64,
 }
 
@@ -25,7 +27,10 @@ impl SystemHandler for VertexMeshCompEvents<'_> {
             let entity = change.entity();
 
             if change.ty() == ChangeType::Removed {
-                self.curr_vertex_meshes.remove(entity);
+                if let Some(mesh) = self.curr_vertex_meshes.remove(entity) {
+                    self.retired_meshes.push(mesh);
+                }
+                // Already retained for the transfer jobs that use them
                 self.completed_updates.remove(entity);
                 // New vertex mesh doesn't need to be uploaded to the GPU
                 self.to_update_buffers.remove(entity);

@@ -23,9 +23,10 @@ impl FrameTimingsLog {
 
     pub fn add(&mut self, frame_time: f64, t: &RendererTimings) {
         self.add_entry("frame", frame_time);
+        self.add_entry("frame_wait", t.frame_wait);
         self.add_entry("acquire", t.acquire);
         self.add_entry("update", t.update.total);
-        // `exec` is the wait for a submit batch; batches are numbered in submit order
+        // `exec` is the submit of a batch, including any CPU wait for it; batches are numbered in submit order
         let mut batch = 0;
         for (name, time) in &t.render.stages {
             if name == "exec" {
