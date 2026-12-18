@@ -4,6 +4,7 @@
 //! 1.2. Construct depth pyramid.  
 //! 1.3. Use depth pyramid to cull objects by occlusion.  
 //! 1.4. Render translucent objects: find `TRANSLUCENCY_DEPTH_LAYERS` closest depths.
+//! 2. Shadow pass: depths of solid objects seen from the sun or moon, one map per cascade.
 //! 4. Render solid objects into g-buffer (with early-z testing).  
 //! 5. Render translucent objects: match depths with respective colors.
 //! 6. Compose solid and translucent colors.
@@ -27,6 +28,7 @@ pub(crate) mod resource_manager;
 pub(crate) mod resources;
 mod settings;
 pub mod shader;
+pub mod sky;
 pub(crate) mod stage;
 pub(crate) mod stage_manager;
 mod textures;
@@ -60,10 +62,12 @@ use crate::module::main_renderer::mesh_streamer::MeshStreamer;
 use crate::module::main_renderer::present::{Presenter, SurfaceStatus};
 use crate::module::main_renderer::resources::{MaterialPipelineParams, RendererResources};
 use crate::module::main_renderer::settings::scaled_render_size;
+use crate::module::main_renderer::sky::SkyLighting;
 use crate::module::main_renderer::stage::compose::ComposeStage;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
 use crate::module::main_renderer::stage::post_process::PostProcessStage;
+use crate::module::main_renderer::stage::shadow::{self, ShadowStage};
 use crate::module::main_renderer::stage::{FrameView, RenderStage, StageRegistry};
 use crate::module::main_renderer::stage_manager::StageManager;
 use crate::module::main_renderer::upload::{BufferRegionsWrite, BufferUpdate, BufferWrite, StagingUploader};
@@ -137,7 +141,9 @@ pub struct MainRenderer {
     res: RendererResources,
     update_handlers: Vec<Box<UpdateHandler>>,
     stage_manager: StageManager,
-    main_light_dir: Vec3,
+    lighting: SkyLighting,
+    /// The axis the sun turns around over the day.
+    sun_path_axis: Vec3,
     fog_distance: Vec2,
 
     last_timings: RendererTimings,
@@ -147,7 +153,8 @@ pub type MaterialPipelineId = u32;
 
 pub use crate::module::scene::objects::{VertexMeshObject, WrapperObject};
 pub use gpu_types::{
-    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MatComponent, MaterialInfo,
+    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_SPARKLE, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MatComponent,
+    MaterialInfo,
 };
 pub use settings::{FPSLimit, MIN_RENDER_SCALE, Settings, TextureQuality, TextureSettings};
 pub use textures::TextureAtlasType;
@@ -237,6 +244,7 @@ impl MainRenderer {
         let mut registry = StageRegistry::new();
         let stages: Vec<Box<dyn RenderStage>> = vec![
             Box::new(DepthStage::new(&device, &mut registry)),
+            Box::new(ShadowStage::new(&device, &mut registry)),
             Box::new(GBufferStage::new(&device, &mut registry)),
             {
                 let mut stage = Box::new(PostProcessStage::new(&device));
@@ -283,7 +291,8 @@ impl MainRenderer {
             res: resources,
             update_handlers: vec![],
             stage_manager,
-            main_light_dir: Vec3::new(-0.48, -0.72, -0.50).normalize(),
+            lighting: SkyLighting::new(Vec3::new(0.48, 0.72, 0.50)),
+            sun_path_axis: Vec3::z(),
             fog_distance: Vec2::zeros(),
             last_timings: Default::default(),
         };
@@ -308,6 +317,20 @@ impl MainRenderer {
     /// Objects completely beyond `end` are culled before rendering.
     pub fn set_fog_distance(&mut self, start: f32, end: f32) {
         self.fog_distance = Vec2::new(start, end);
+    }
+
+    /// Moves the sun; the light, the sky and the shadows follow it. `to_sun` points towards the sun,
+    /// `path_axis` is the axis it turns around over the day: shadow maps keep it fixed, so their
+    /// texels do not turn with the sun.
+    pub fn set_sun_direction(&mut self, to_sun: Vec3, path_axis: Vec3) {
+        if to_sun != self.lighting.sun_dir {
+            self.lighting = SkyLighting::new(to_sun);
+        }
+        self.sun_path_axis = path_axis;
+    }
+
+    pub fn lighting(&self) -> &SkyLighting {
+        &self.lighting
     }
 
     pub fn settings(&self) -> &Settings {
@@ -653,6 +676,11 @@ impl MainRenderer {
         let cam_dir = camera.direction();
         let cam_proj = camera.projection();
         let cam_view: Mat4 = camera::create_view_matrix(&cam_pos, camera.rotation());
+        let light = &self.lighting;
+        let (shadow_cascades, shadow_texel_sizes) =
+            shadow::cascades(cam_pos, light.light_dir, self.sun_path_axis);
+        let mut texel_sizes = Vec4::zeros();
+        texel_sizes.as_mut_slice()[..shadow_texel_sizes.len()].copy_from_slice(&shadow_texel_sizes);
 
         FrameInfo {
             camera: CameraInfo {
@@ -665,13 +693,22 @@ impl MainRenderer {
                 z_near: camera.z_near(),
                 fovy: camera.fovy(),
             },
-            main_light_dir: self.main_light_dir.push(0.0),
+            // Points from the sun towards the ground
+            main_light_dir: (-light.sun_dir).push(0.0),
             atlas_info: U32Vec4::new(self.res.texture_atlases[0].tile_width(), 0, 0, 0),
             frame_size: self.render_size,
             surface_size: self.presenter.surface_size(),
             scale_factor: self.presenter.scale_factor(),
             time: self.shader_time,
             fog_distance: self.fog_distance,
+            light_dir: light.light_dir.push(0.0),
+            light_color: light.light_color.push(0.0),
+            ambient_color: light.ambient_color.push(0.0),
+            horizon_color: light.horizon_color.push(0.0),
+            sun_tint: light.sun_tint.push(0.0),
+            night_sky: light.night_sky.push(light.moon),
+            shadow_cascades,
+            shadow_texel_sizes: texel_sizes,
         }
     }
 
@@ -698,6 +735,9 @@ impl MainRenderer {
             &self.res,
             &self.meshes,
             &Frustum::new(&main_frame_info.camera.proj_view),
+            &main_frame_info
+                .shadow_cascades
+                .map(|cascade| Frustum::new(&cascade)),
             self.relative_camera_pos,
             self.fog_distance.y,
         );

@@ -39,6 +39,15 @@ pub(crate) struct FrameInfo {
     pub(crate) scale_factor: f32,
     pub(crate) time: f32,
     pub(crate) fog_distance: Vec2,
+    pub(crate) light_dir: Vec4,
+    pub(crate) light_color: Vec4,
+    pub(crate) ambient_color: Vec4,
+    pub(crate) horizon_color: Vec4,
+    pub(crate) sun_tint: Vec4,
+    /// `.w`: visibility of the moon.
+    pub(crate) night_sky: Vec4,
+    pub(crate) shadow_cascades: [Mat4; N_SHADOW_CASCADES],
+    pub(crate) shadow_texel_sizes: Vec4,
 }
 
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the
@@ -48,6 +57,10 @@ pub const MATERIAL_FLAG_UV_MAPPED: u32 = 1;
 pub const MATERIAL_FLAG_CUTOUT: u32 = 2;
 /// Shades upward faces as a waving liquid surface; goes with vertices marked as waving.
 pub const MATERIAL_FLAG_WAVES: u32 = 4;
+/// Single texels glint in direct light, like snow crystals.
+pub const MATERIAL_FLAG_SPARKLE: u32 = 8;
+
+pub(crate) const N_SHADOW_CASCADES: usize = shader_ids::SHADOW_CASCADES as usize;
 
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -60,6 +73,9 @@ pub struct MaterialInfo {
     pub(crate) diffuse: Vec4,
     pub(crate) specular: Vec4,
     pub(crate) emission: Vec4,
+    /// Pixel-art texels per unit of the texture coordinates; the light is constant over each texel.
+    /// 0 for smooth materials.
+    pub(crate) pixel_grid: f32,
 }
 
 impl MaterialInfo {
@@ -81,6 +97,7 @@ impl MaterialInfo {
             diffuse: Default::default(),
             specular: Default::default(),
             emission,
+            pixel_grid: 0.0,
         };
 
         match diffuse {
@@ -99,10 +116,16 @@ impl MaterialInfo {
         self.flags = flags;
         self
     }
+
+    /// `texels` of pixel art per unit of the texture coordinates.
+    pub fn with_pixel_grid(mut self, texels: f32) -> Self {
+        self.pixel_grid = texels;
+        self
+    }
 }
 
 lazy_static! {
-    pub(crate) static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 10] = [
+    pub(crate) static ref ADDITIONAL_PIPELINE_BINDINGS: [(BindingLoc, ShaderBindingDescription); 11] = [
         // Per frame info
         (
             BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_FRAME_INFO),
@@ -182,6 +205,15 @@ lazy_static! {
                 stage_flags: ShaderStageFlags::PIXEL,
                 binding_type: BindingType::SAMPLED_IMAGE,
                 count: 1,
+            }.auto_describe(),
+        ),
+        // Shadow maps
+        (
+            BindingLoc::new(shader_ids::SET_GENERAL_PER_FRAME, shader_ids::BINDING_SHADOW_MAPS),
+            ShaderBinding {
+                stage_flags: ShaderStageFlags::PIXEL,
+                binding_type: BindingType::SAMPLED_IMAGE,
+                count: shader_ids::SHADOW_CASCADES,
             }.auto_describe(),
         ),
         // Per object info

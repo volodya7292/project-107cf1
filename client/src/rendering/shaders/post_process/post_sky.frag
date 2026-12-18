@@ -34,8 +34,8 @@ void main() {
         vec3 sunDir = normalize(-info.main_light_dir.xyz);
         float sunCos = max(dot(rayDir, sunDir), 0.0);
 
-        // Neutral atmospheric horizon color
-        vec3 horizonColor = vec3(0.42, 0.54, 0.70);
+        // Atmospheric horizon color, also the color of the fog; it follows the time of day
+        vec3 horizonColor = info.horizon_color.rgb;
 
         if (rayDir.y >= 0.0) {
             vec3 skyCol = calculateSkyFromRay(
@@ -43,7 +43,7 @@ void main() {
                 rayDir,
                 info.main_light_dir.xyz
             );
-            skyCol = clamp(skyCol, vec3(0.0), vec3(15.0));
+            skyCol = clamp(skyCol, vec3(0.0), vec3(15.0)) + info.night_sky.rgb;
 
             // Solid geometry in front of the sun blocks the direct solar disc while still receiving
             // atmospheric fog; once fully behind fog (backAlbedo.a == 0), the sky is unobscured.
@@ -59,8 +59,14 @@ void main() {
                 sunDisc * vec3(10.0, 8.8, 6.8)
                 + sunInnerHalo * vec3(1.0, 0.92, 0.75)
                 + sunOuterGlow * vec3(1.0, 0.85, 0.62)
-            ) * aboveHorizon;
+            ) * aboveHorizon * info.sun_tint.rgb;
             skyCol += sunContribution;
+
+            // The moon, opposite of the sun
+            float moonCos = dot(rayDir, -sunDir);
+            float moonDisc = smoothstep(0.99955, 0.9998, moonCos) * (1.0 - sunOcclusion);
+            float moonGlow = pow(max(moonCos, 1e-4), 64.0) * 0.08;
+            skyCol += (moonDisc * vec3(1.6, 1.7, 1.9) + moonGlow * vec3(0.5, 0.6, 0.9)) * aboveHorizon * info.night_sky.a;
 
             // Smooth atmospheric horizon haze
             float horizonHaze = (1.0 - smoothstep(0.0, 0.18, rayDir.y)) * 0.85 + exp(-rayDir.y * 9.0) * 0.15;
@@ -69,7 +75,7 @@ void main() {
             // Atmospheric mist below the horizon: continuous with `horizonColor` at rayDir.y = 0
             // and gently deeper downwards so distant fogged valleys blend seamlessly into the sky.
             float groundT = smoothstep(0.0, 1.0, clamp(-rayDir.y * 1.6, 0.0, 1.0));
-            vec3 lowerMist = vec3(0.26, 0.35, 0.48);
+            vec3 lowerMist = horizonColor * vec3(0.62, 0.65, 0.69);
             skyColor = mix(horizonColor, lowerMist, groundT);
         }
     }

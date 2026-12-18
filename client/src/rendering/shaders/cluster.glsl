@@ -13,11 +13,26 @@ layout(location = 0) in Output {
     vec3 surface_normal;
     flat uint material_id;
     float ao;
+    vec2 ao_quad_uv;
+    flat uint ao_corners;
     vec3 light;
     vec3 sky_light;
 } vs_in;
 
 vec2 triplan_coord2;
+
+// Ambient occlusion in 0..1. Block faces blend the levels of their 4 corners over the whole quad
+// with smooth weights: corners fade out softly, and neither the diagonal of the quad nor the
+// borders between blocks show as creases. Other quads use their per-vertex value.
+float ambientOcclusion() {
+    if (vs_in.ao_corners == 0u) {
+        return vs_in.ao;
+    }
+    uint c = vs_in.ao_corners;
+    vec4 levels = vec4(uvec4(c, c >> 2, c >> 4, c >> 6) & 3u) / 3.0;
+    vec2 f = smoothstep(0.0, 1.0, clamp(vs_in.ao_quad_uv, 0.0, 1.0));
+    return mix(mix(levels.x, levels.y, f.x), mix(levels.z, levels.w, f.x), f.y);
+}
 
 vec3 hash33(vec3 p) {
     p = vec3(
@@ -84,6 +99,38 @@ vec4 textureNoTile(in sampler2D samp, uint tile_width, vec2 uv, uint texId) {
     return col;
 }
 
+// Moves `pos` along the surface to the center of its pixel-art texel; `grid` is the number of texels
+// per unit of `uv`. Uses screen-space derivatives: call it in uniform control flow.
+vec3 texelCenter(vec3 pos, vec2 uv, float grid) {
+    vec3 dpdx = dFdx(pos);
+    vec3 dpdy = dFdy(pos);
+    vec2 duvdx = dFdx(uv);
+    vec2 duvdy = dFdy(uv);
+    float det = duvdx.x * duvdy.y - duvdx.y * duvdy.x;
+    if (grid <= 0.0 || abs(det) < 1e-14) {
+        return pos;
+    }
+    vec3 dpdu = (dpdx * duvdy.y - dpdy * duvdx.y) / det;
+    vec3 dpdv = (dpdy * duvdx.x - dpdx * duvdy.x) / det;
+    vec2 duv = (floor(uv * grid) + 0.5) / grid - uv;
+    return pos + dpdu * duv.x + dpdv * duv.y;
+}
+
+// Glints of single texels, like snow crystals: each texel is a tiny mirror and flashes where it
+// reflects the light into the eye. The mirrors lean up to 60 degrees away from `N` on block faces,
+// most of them less: glints are dense around the reflection of the light and thin out away from
+// it, and some are brighter than others. `texelId` is the same for the whole texel.
+float sparkle(vec3 texelId, vec3 N, vec3 toLight, vec3 toEye) {
+    vec3 rnd = hash33(texelId);
+    // An offset of up to `s` along each axis leans the mirror by up to atan(sqrt(2) * s / (1 - s))
+    vec3 facet = normalize(N + (rnd * 2.0 - 1.0) * 0.55);
+    float glint = pow(max(dot(facet, normalize(toLight + toEye)), 0.0), 900.0);
+    // Half of the texels are crystals, some brighter than others
+    float pick = fract(rnd.x * 13.7 + rnd.y * 7.3);
+    float brightness = step(0.5, pick) * mix(0.4, 1.6, (pick - 0.5) / 0.5);
+    return glint * brightness;
+}
+
 void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sampled_mat) {
     Material mat = materials[id];
 
@@ -136,6 +183,11 @@ void main() {
     SampledMaterial mat;
     sample_material(vs_in.material_id, vs_in.tex_uv, dist, mat);
 
+    // Pixel-art texel for the sparkle; before the discard below, as it uses derivatives.
+    // Texel centers lie on odd multiples of half a texel and faces on even ones: stable when rounded
+    float pixelGrid = materials[vs_in.material_id].pixel_grid;
+    vec3 texelId = round(texelCenter(vs_in.local_pos, vs_in.tex_uv, pixelGrid) * (2.0 * pixelGrid));
+
 #if defined(CLUSTER_CUTOUT) && RENDER_GBUFFER_TRANSPARENCY == 0 && RENDER_CLOSEST_DEPTHS == 0
     // Cutout (foliage, plants). The solid depth pass discards too, so holes show what is behind.
     if ((materials[vs_in.material_id].flags & MATERIAL_FLAG_CUTOUT) != 0u) {
@@ -157,29 +209,44 @@ void main() {
         N = normalize(vec3(-slope.x, 1.0, -slope.y));
     }
 
-    // Direction-independent voxel lighting (symmetric on walls, no directional light leaks without shadow maps)
-    float hemi = N.y * 0.5 + 0.5;
-    float skyFaceShade = mix(0.72, 1.0, hemi);
-    vec3 skyContribution = vs_in.sky_light * skyFaceShade;
-
-    // Warm local block/torch lighting
-    vec3 blockLight = vs_in.light * vec3(1.08, 0.92, 0.72);
-
-    // Subtle cave ambient floor so unlit caves retain readable silhouettes
-    vec3 caveFloor = vec3(0.035, 0.04, 0.05) * mix(0.85, 1.0, hemi);
-
-    vec3 totalLight = max(skyContribution, caveFloor) + blockLight;
+    uint flags = materials[vs_in.material_id].flags;
+    vec3 toLight = info.light_dir.xyz;
+    float NdotL = dot(N, toLight);
+    // Thin foliage lets some light through, its far side glows a little
+    bool foliage = (flags & MATERIAL_FLAG_CUTOUT) != 0u;
+    float lambert = foliage ? max(NdotL, -0.4 * NdotL) : max(NdotL, 0.0);
 
     // Smooth voxel ambient occlusion for rich corner/crevice depth without crushing darks
-    float ao = mix(0.45, 1.0, pow(clamp(vs_in.ao, 1e-4, 1.0), 1.2));
-    vec3 diffuse = mat.diffuse.rgb * totalLight * ao;
+    float ao = mix(0.45, 1.0, pow(clamp(ambientOcclusion(), 1e-4, 1.0), 1.2));
+
+    // Direct light of the sun or moon. Closed caves get none, also where no shadow cascade reaches.
+    float skyLevel = dot(vs_in.sky_light, vec3(0.2126, 0.7152, 0.0722));
+    float open = smoothstep(0.02, 0.2, skyLevel);
+    float lit = 0.0;
+    if (lambert > 0.0 && open > 0.0) {
+        // Per pixel, not per texel: snapped to texels, the edge would jump a texel at a time with the sun
+        lit = directLightVisibility(vs_in.world_pos, NdotL >= 0.0 ? N : -N);
+    }
+    vec3 direct = info.light_color.rgb * (lambert * lit * open) * mix(1.0, ao, 0.4);
+
+    // Sky light comes mostly from above; its color follows the sky (blue by day, violet at dusk)
+    float skyFacing = N.y >= 0.0 ? mix(0.8, 1.0, N.y) : mix(0.8, 0.55, -N.y);
+    vec3 ambient = info.ambient_color.rgb * vs_in.sky_light * skyFacing * ao;
+
+    // Warm local block/torch lighting
+    vec3 blockLight = vs_in.light * vec3(1.08, 0.92, 0.72) * ao;
+
+    // Subtle cave ambient floor so unlit caves retain readable silhouettes
+    vec3 caveFloor = vec3(0.035, 0.04, 0.05) * mix(0.85, 1.0, N.y * 0.5 + 0.5);
+
+    vec3 totalLight = max(direct + ambient, caveFloor) + blockLight;
+    vec3 diffuse = mat.diffuse.rgb * totalLight;
 
     if (waving) {
-        // Crests are a little lighter than troughs, and catch a glint of the sky
+        // Crests are a little lighter than troughs, and catch a glint of the sun or moon
         diffuse *= 1.0 + 2.2 * waveHeight;
-        vec3 skyDir = normalize(vec3(0.35, 0.8, 0.45));
-        float glint = pow(max(dot(reflect(viewRayDir, N), skyDir), 0.0), 48.0);
-        diffuse += vec3(0.9, 0.95, 1.0) * glint * 0.35 * vs_in.sky_light;
+        float glint = pow(max(dot(reflect(viewRayDir, N), toLight), 0.0), 48.0);
+        diffuse += info.light_color.rgb * glint * 0.6 * lit * open;
     }
 
     // Subtle symmetric sky Fresnel on translucent surfaces (water)
@@ -188,13 +255,19 @@ void main() {
         float oneMinusNdv = clamp(1.0 - max(dot(N, viewDir), 0.0), 0.0, 1.0);
         float f2 = oneMinusNdv * oneMinusNdv;
         float fresnel = f2 * f2;
-        diffuse += vec3(0.35, 0.52, 0.68) * fresnel * 0.25 * vs_in.sky_light;
+        diffuse += info.ambient_color.rgb * fresnel * 0.4 * vs_in.sky_light;
     }
 
-    vec4 outAlbedo = vec4(clamp(diffuse, 0.0, 1.0), mat.diffuse.a);
+    vec4 outAlbedo = vec4(max(diffuse, 0.0), mat.diffuse.a);
 
     // Real HDR material emission (attenuated by distance fog in the post-process merge pass)
     vec3 emission = mat.emission * (0.35 + 0.65 * mat.diffuse.rgb);
+
+    // Glints fade out before their texels get smaller than a pixel
+    if ((flags & MATERIAL_FLAG_SPARKLE) != 0u && NdotL > 0.0 && dist < 28.0) {
+        float glint = sparkle(texelId, N, toLight, -viewRayDir) * lit * open * (1.0 - smoothstep(14.0, 28.0, dist));
+        emission += info.light_color.rgb * glint * 8.0;
+    }
 
     writeOutput(vs_in.world_pos, outAlbedo, mat.specular, emission, N);
 }

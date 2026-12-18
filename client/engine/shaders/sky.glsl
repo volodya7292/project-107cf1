@@ -154,19 +154,21 @@ bool get_sun_light(
 	float t0, t1;
 	isect_sphere(ray, atmosphere, t0, t1);
 
-    optical_depthR =
+    // The approximation works in scale heights; the optical depths are in meters.
+    // The planet in the way gives a huge depth: no sunlight in its shadow.
+    optical_depthR = hR *
         approx_air_column_density_ratio_along_3d_ray_for_curved_world (
-            ray.origin,    // position of viewer
+            ray.origin / hR,    // position of viewer
             ray.direction, // direction of viewer (unit vector)
-            t1, // distance from the viewer at which we stop the "raymarch"
+            t1 / hR, // distance from the viewer at which we stop the "raymarch"
             earth_radius, // radius of the planet
             hR  // scale height of the planet's atmosphere
         );
-    optical_depthM =
+    optical_depthM = hM *
         approx_air_column_density_ratio_along_3d_ray_for_curved_world (
-            ray.origin,    // position of viewer
+            ray.origin / hM,    // position of viewer
             ray.direction, // direction of viewer (unit vector)
-            t1, // distance from the viewer at which we stop the "raymarch"
+            t1 / hM, // distance from the viewer at which we stop the "raymarch"
             earth_radius, // radius of the planet
             hM  // scale height of the planet's atmosphere
         );

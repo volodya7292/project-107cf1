@@ -16,6 +16,9 @@
 #define BINDING_SOLID_DEPTHS 7
 /// Scene depth texture sampled in overlay shaders (in DEPTH_STENCIL_READ layout)
 #define BINDING_SCENE_DEPTH 8
+/// Depths seen from the sun (or the moon), one map per cascade
+#define BINDING_SHADOW_MAPS 9
+#define SHADOW_CASCADES 2
 
 
 /// Specific to material pipeline descriptor set for its per-frame resources

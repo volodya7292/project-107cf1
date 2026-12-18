@@ -360,16 +360,42 @@ impl Default for PlayerState {
     }
 }
 
+/// Ticks of a whole day and night: 20 minutes at 50 ticks per second.
+pub const DAY_LENGTH_TICKS: u64 = 60_000;
+/// Time of day of new worlds: the morning.
+pub const START_DAY_TIME: f64 = 0.3;
+
 #[derive(Copy, Clone, Serialize, Deserialize)]
 pub struct OverworldState {
     pub seed: u64,
     pub tick_count: u64,
     pub player_state: PlayerState,
+    /// Time of day as a fraction of the day: 0 is midnight, 0.25 sunrise, 0.5 noon, 0.75 sunset.
+    #[serde(default = "start_day_time")]
+    pub day_time: f64,
+}
+
+fn start_day_time() -> f64 {
+    START_DAY_TIME
 }
 
 impl OverworldState {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            tick_count: 0,
+            player_state: PlayerState::new(),
+            day_time: START_DAY_TIME,
+        }
+    }
+
     pub fn player_state(&self) -> PlayerState {
         self.player_state
+    }
+
+    /// Moves the time of day forward by `days`, wrapping around midnight.
+    pub fn advance_day_time(&mut self, days: f64) {
+        self.day_time = (self.day_time + days).rem_euclid(1.0);
     }
 
     pub fn update_player_state<F: FnOnce(&mut PlayerState)>(&mut self, f: F) {

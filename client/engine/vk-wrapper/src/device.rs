@@ -39,6 +39,22 @@ pub enum DeviceError {
     InvalidSignature(&'static str),
 }
 
+/// Descriptors of a binding of type `inner`: the length of a sized array, 65536 for a runtime array
+/// (bindless). Descriptor arrays are `TypeInner::Array`; a `sampler2DArray` is a single descriptor.
+fn descriptor_count(inner: &spirv_cross2::reflect::TypeInner) -> u32 {
+    use spirv_cross2::reflect::{ArrayDimension, TypeInner};
+    let TypeInner::Array { dimensions, .. } = inner else {
+        return 1;
+    };
+    dimensions
+        .iter()
+        .try_fold(1u32, |count, dim| match dim {
+            ArrayDimension::Literal(len) if *len > 0 => Some(count * len),
+            _ => None,
+        })
+        .unwrap_or(65536)
+}
+
 impl From<vk::Result> for DeviceError {
     fn from(err: vk::Result) -> Self {
         DeviceError::VkError(err)
@@ -745,12 +761,6 @@ impl Device {
         macro_rules! binding_image {
             ($res: ident, $desc_type: ident) => {{
                 let type_desc = compiler.type_description($res.type_id)?;
-                // Descriptor arrays are represented as `TypeInner::Array`, NOT `ImageClass::arrayed`
-                // (which denotes a single `sampler2DArray` descriptor).
-                let is_descriptor_array = matches!(
-                    type_desc.inner,
-                    spirv_cross2::reflect::TypeInner::Array { .. }
-                );
                 (
                     BindingLoc::new(
                         compiler
@@ -767,7 +777,7 @@ impl Device {
                     ShaderBindingDescription {
                         stage_flags: stage,
                         binding_type: BindingType(vk::DescriptorType::$desc_type),
-                        count: if is_descriptor_array { 65536 } else { 1 },
+                        count: descriptor_count(&type_desc.inner),
                         readable: compiler
                             .decoration($res.id, spirv_cross2::spirv::Decoration::NonReadable)?
                             .is_none(),
@@ -782,10 +792,6 @@ impl Device {
         macro_rules! binding_buffer {
             ($res: ident, $desc_type: ident) => {{
                 let type_desc = compiler.type_description($res.type_id).unwrap();
-                let is_array = match type_desc.inner {
-                    spirv_cross2::reflect::TypeInner::Array { .. } => true,
-                    _ => false,
-                };
                 (
                     BindingLoc::new(
                         compiler
@@ -802,7 +808,7 @@ impl Device {
                     ShaderBindingDescription {
                         stage_flags: stage,
                         binding_type: BindingType(vk::DescriptorType::$desc_type),
-                        count: if is_array { 65536 } else { 1 },
+                        count: descriptor_count(&type_desc.inner),
                         readable: compiler
                             .decoration($res.id, spirv_cross2::spirv::Decoration::NonReadable)?
                             .is_none(),

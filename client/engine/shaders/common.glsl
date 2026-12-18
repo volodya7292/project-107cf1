@@ -14,6 +14,7 @@
 #define MATERIAL_FLAG_UV_MAPPED 1u
 #define MATERIAL_FLAG_CUTOUT 2u
 #define MATERIAL_FLAG_WAVES 4u
+#define MATERIAL_FLAG_SPARKLE 8u
 
 struct Material {
     uint diffuse_tex_id;
@@ -24,6 +25,8 @@ struct Material {
     vec4 diffuse; // .a - opacity/translucency
     vec4 specular; // .a - roughness
     vec4 emission;
+    // Pixel-art texels per unit of the texture coordinates; the light is constant over each texel. 0: smooth.
+    float pixel_grid;
 };
 
 struct SampledMaterial {
@@ -60,6 +63,14 @@ struct FrameInfo {
     float scale_factor;
     float time;
     vec2 fog_distance; // .x: fog start, .y: fog end (<= 0 disables fog)
+    vec4 light_dir; // .xyz: towards the direct light, the sun by day and the moon by night
+    vec4 light_color;
+    vec4 ambient_color; // sky light on an upward face under the open sky
+    vec4 horizon_color; // fog and haze
+    vec4 sun_tint; // the sun disc relative to noon
+    vec4 night_sky; // .rgb: added to the scattered sky, .a: visibility of the moon
+    mat4 shadow_cascades[SHADOW_CASCADES]; // world to shadow map clip space
+    vec4 shadow_texel_sizes; // size of a shadow map texel per cascade, in blocks
 };
 
 vec2 normalToSphericalAngles(vec3 normal) {

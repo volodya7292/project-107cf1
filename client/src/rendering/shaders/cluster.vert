@@ -22,6 +22,8 @@ layout(location = 0) out Output {
     vec3 surface_normal;
     uint material_id;
     float ao;
+    vec2 ao_quad_uv;
+    uint ao_corners;
     vec3 light;
     vec3 sky_light;
 } vs_out;
@@ -54,8 +56,9 @@ void main() {
     inNormal = inNormal / 254.0 * 2.0 - 1.0;
     vec2 inTexUV = vec2(uvec2((inPack1[3] >> 16) & 0xffffu, inPack1[3] & 0xffffu));
     inTexUV = inTexUV / float(TEX_UV_STEPS_PER_UNIT);
-    float inAO = float((inPack1[2] >> 16) & 0xffu) / 255.0;
-    uint inMaterialId = inPack1[2] & 0xffffu;
+    uint inAO = (inPack1[2] >> 16) & 0xffu;
+    uint inMaterialId = inPack1[2] & ((1u << MATERIAL_ID_BITS) - 1u);
+    uint inAOMode = (inPack1[2] >> MATERIAL_ID_BITS) & 7u;
 
     // Light levels use 15 bits each; bit 15 marks vertices of waving liquid surfaces
     bool inWaving = ((inPack2 >> 15) & 1u) != 0u;
@@ -80,7 +83,16 @@ void main() {
     vs_out.world_pos = world_pos.xyz;
     vs_out.surface_normal = inNormal;
     vs_out.material_id = inMaterialId;
-    vs_out.ao = inAO;
+    if ((inAOMode & 1u) != 0u) {
+        // AO levels of the 4 quad corners, blended in the pixel shader; bit 8 marks them
+        vs_out.ao = 1.0;
+        vs_out.ao_corners = inAO | 0x100u;
+        vs_out.ao_quad_uv = vec2(float(inAOMode >> 1 & 1u), float(inAOMode >> 2));
+    } else {
+        vs_out.ao = float(inAO) / 255.0;
+        vs_out.ao_corners = 0u;
+        vs_out.ao_quad_uv = vec2(0.0);
+    }
     vs_out.light = light;
     vs_out.sky_light = skyLight;
 

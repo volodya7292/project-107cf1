@@ -450,18 +450,6 @@ fn controls_settings(local_id: &str, ctx: &mut UIScopeContext) {
                     );
                 },
             );
-            ui_text(
-                make_static_id!(),
-                ctx,
-                ui_text_props("Click a binding, then press a key or mouse button.")
-                    .layout(UILayoutC::new().with_width_grow())
-                    .style(
-                        TextStyle::new()
-                            .with_color(Color::grayscale(0.7))
-                            .with_font_size(16.0),
-                    )
-                    .wrap(true),
-            );
 
             for (section, actions) in Action::SECTIONS {
                 height_spacer(&make_static_id!(section), ctx, 14.0);

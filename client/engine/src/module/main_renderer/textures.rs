@@ -28,7 +28,9 @@ impl TextureAtlasType {
 
     fn format(&self) -> Format {
         match self {
-            TextureAtlasType::ALBEDO | TextureAtlasType::SPECULAR => Format::BC7_UNORM,
+            // sRGB colors, decoded to linear by the sampler
+            TextureAtlasType::ALBEDO => Format::BC7_SRGB,
+            TextureAtlasType::SPECULAR => Format::BC7_UNORM,
             TextureAtlasType::NORMAL => Format::BC5_RG_UNORM,
         }
     }

@@ -99,6 +99,9 @@ impl StageManager {
         let n_stages = self.stages.len();
         let mut timings = Vec::with_capacity(n_stages + 3);
 
+        for entry in self.stages.iter_mut() {
+            entry.stage.prepare(&scope, view);
+        }
         for (i, entry) in self.stages.iter_mut().enumerate() {
             let cl = entry.jobs[slot].get_cmd_list_for_recording();
 

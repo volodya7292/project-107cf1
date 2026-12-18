@@ -34,6 +34,7 @@ use common::glm::{I64Vec3, Vec3};
 use common::rayon::prelude::*;
 use common::resource_file::{BufferedResourceReader, ResourceFile};
 use engine::module::main_renderer::MatComponent;
+use engine::module::main_renderer::sky::SkyLighting;
 use std::collections::HashMap;
 
 const SIZE: i64 = RawCluster::SIZE as i64;
@@ -175,17 +176,30 @@ fn sky_color(dir: Vec3) -> [f32; 3] {
     }
 }
 
-/// `cluster.glsl` without waves and emission.
-fn shade(albedo: [f32; 4], normal: Vec3, a: &Attrs) -> [f32; 3] {
-    let hemi = normal.y * 0.5 + 0.5;
-    let sky_shade = lerp(0.72, 1.0, hemi);
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// `cluster.glsl` without waves, emission and shadows.
+fn shade(albedo: [f32; 4], normal: Vec3, a: &Attrs, light: &SkyLighting) -> [f32; 3] {
+    let lambert = normal.dot(&light.light_dir).max(0.0);
     let ao = lerp(0.45, 1.0, a[2].clamp(1e-4, 1.0).powf(1.2));
+    let sky_level = a[6] * 0.2126 + a[7] * 0.7152 + a[8] * 0.0722;
+    let direct = lambert * smoothstep(0.02, 0.2, sky_level) * lerp(1.0, ao, 0.4);
+    let sky_facing = if normal.y >= 0.0 {
+        lerp(0.8, 1.0, normal.y)
+    } else {
+        lerp(0.8, 0.55, -normal.y)
+    };
     let block_tint = [1.08, 0.92, 0.72];
     let cave = [0.035, 0.04, 0.05];
+    let hemi = normal.y * 0.5 + 0.5;
     let mut out = [0.0; 3];
     for c in 0..3 {
-        let total = (a[6 + c] * sky_shade).max(cave[c] * lerp(0.85, 1.0, hemi)) + a[3 + c] * block_tint[c];
-        out[c] = albedo[c] * total * ao;
+        let sky = light.light_color[c] * direct + light.ambient_color[c] * a[6 + c] * sky_facing * ao;
+        let total = sky.max(cave[c] * lerp(0.85, 1.0, hemi)) + a[3 + c] * block_tint[c] * ao;
+        out[c] = albedo[c] * total;
     }
     out
 }
@@ -195,6 +209,7 @@ fn rasterize(
     translucent: bool,
     map: &ResourceMapping,
     textures: &Textures,
+    light: &SkyLighting,
     target: &mut Target,
 ) {
     // Clip against the near plane
@@ -289,7 +304,7 @@ fn rasterize(
                     let t = ((dist - 85.0) / (230.0 - 85.0)).clamp(0.0, 1.0);
                     t * t * (3.0 - 2.0 * t)
                 };
-                let lit = shade(albedo, tri.normal, &a);
+                let lit = shade(albedo, tri.normal, &a, light);
                 let bg = sky_color(rel);
                 let rgb = std::array::from_fn(|c| lerp(lit[c], bg[c], fog));
                 let dst = &mut target.color[idx];
@@ -334,7 +349,7 @@ fn triangles(
             [
                 v[i].tex_uv.x,
                 v[i].tex_uv.y,
-                v[i].ao as f32 / 255.0,
+                v[i].ao.own() as f32 / 255.0,
                 light[0],
                 light[1],
                 light[2],
@@ -489,6 +504,9 @@ fn render_scene_preview() {
         })
         .collect();
 
+    // Late morning
+    let light = SkyLighting::new(crate::game::day_cycle::sun_direction(0.4));
+
     // Sky: horizon color fading to a deeper blue upwards
     let mut target = Target {
         width,
@@ -506,12 +524,12 @@ fn render_scene_preview() {
     }
     for (solid, _) in &meshes {
         for tri in solid {
-            rasterize(tri, false, map, &textures, &mut target);
+            rasterize(tri, false, map, &textures, &light, &mut target);
         }
     }
     for (_, translucent) in &meshes {
         for tri in translucent {
-            rasterize(tri, true, map, &textures, &mut target);
+            rasterize(tri, true, map, &textures, &light, &mut target);
         }
     }
 

@@ -1,4 +1,5 @@
 pub mod controls;
+pub(crate) mod day_cycle;
 mod ui;
 
 use crate::default_resource_mapping::DefaultResourceMapping;
@@ -26,7 +27,7 @@ use base::overworld::light_state::LightLevel;
 use base::overworld::liquid_state::LiquidState;
 use base::overworld::position::BlockPos;
 use base::overworld::raw_cluster::{BlockDataImpl, LightType};
-use base::overworld::{Overworld, OverworldOrchestrator, OverworldState, PlayerState};
+use base::overworld::{DAY_LENGTH_TICKS, Overworld, OverworldOrchestrator, OverworldState};
 use base::physics::aabb::AABB;
 use base::physics::{G_ACCEL, MOTION_EPSILON, calc_acceleration, calc_force};
 use common::glm::{DVec3, I64Vec3, Vec2, Vec3};
@@ -47,14 +48,12 @@ use engine::module::ui::reactive::{StateId, UIReactor};
 use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
 use engine::utils::basis::{Mipmaps, encode_rgba_to_basis};
-use engine::utils::srgb::srgb_to_linear_rgba8;
 use engine::vkw;
 use engine::vkw::utils::GLSLBool;
 use engine::winit::event_loop::ActiveEventLoop;
 use engine::winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
 use engine::{EngineContext, winit};
 use entity_data::EntityId;
-use std::borrow::Cow;
 use std::cell::RefMut;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
@@ -159,6 +158,7 @@ struct HeldActions {
     sprint: bool,
     place_block: bool,
     break_block: bool,
+    fast_forward_time: bool,
 }
 
 impl HeldActions {
@@ -174,6 +174,7 @@ impl HeldActions {
             sprint: held(Action::Sprint),
             place_block: held(Action::PlaceBlock),
             break_block: held(Action::BreakBlock),
+            fast_forward_time: held(Action::FastForwardTime),
         }
     }
 }
@@ -391,13 +392,8 @@ impl MainApp {
                         } else {
                             Mipmaps::Box
                         };
-                        // Generated images are sRGB, the atlases hold linear values
-                        let rgba = if ty.is_srgb() {
-                            Cow::Owned(srgb_to_linear_rgba8(rgba))
-                        } else {
-                            Cow::Borrowed(rgba.as_slice())
-                        };
-                        Some(encode_rgba_to_basis(*size, &rgba, false, mipmaps))
+                        // Generated images are sRGB, as the albedo atlas
+                        Some(encode_rgba_to_basis(*size, rgba, ty.is_srgb(), mipmaps))
                     }
                 })
                 .collect();
@@ -686,14 +682,7 @@ impl MainApp {
         let seed_digest = common::ring::digest::digest(&common::ring::digest::SHA256, seed_str.as_bytes());
         let seed = u64::from_le_bytes((seed_digest.as_ref()[..8]).try_into().unwrap());
 
-        LocalOverworldInterface::create_overworld(
-            world_path,
-            OverworldState {
-                seed,
-                tick_count: 0,
-                player_state: PlayerState::new(),
-            },
-        );
+        LocalOverworldInterface::create_overworld(world_path, OverworldState::new(seed));
     }
 
     pub fn delete_overworld(&mut self, overworld_name: &str) {
@@ -1222,6 +1211,11 @@ impl MainApp {
         let held = HeldActions::new(&self.settings.controls, &input);
 
         let mut curr_state = main_state.lock();
+        if held.fast_forward_time {
+            curr_state.overworld.interface().update_persisted_state(&|state| {
+                state.advance_day_time(dt * day_cycle::FAST_FORWARD_DAYS_PER_SECOND);
+            });
+        }
         let player_state = curr_state.overworld.interface().persisted_state().player_state();
 
         if player_state.is_dead() {
@@ -1746,6 +1740,8 @@ impl EngineModule for MainApp {
                     "Block"
                 };
                 let selected_line = format!("Selected: {selected_name}");
+                let day_time = curr_state.overworld.interface().persisted_state().day_time;
+                let time_line = format!("Time: {}", day_cycle::clock_time(day_time));
 
                 let debug_info_state = reactor.root_state(&ui_root_states::DEBUG_INFO).unwrap();
                 debug_info_state.update(vec![
@@ -1754,6 +1750,7 @@ impl EngineModule for MainApp {
                     vel_line,
                     look_at_line,
                     selected_line,
+                    time_line,
                     format!("MainApp: {:.1} ms", app_time * 1000.0),
                     format!("Input: {:.1} ms", input_time * 1000.0),
                     format!("UIInteractionManager: {:.1} ms", ui_inter_manager_time * 1000.0),
@@ -1770,6 +1767,13 @@ impl EngineModule for MainApp {
 
         if debug_visible && should_update_debug_text {
             self.last_debug_text_update = now;
+        }
+
+        // The sun follows the time of day of the world
+        if let Some(state) = &self.game_state {
+            let day_time = state.lock().overworld.interface().persisted_state().day_time;
+            ctx.module_mut::<MainRenderer>()
+                .set_sun_direction(day_cycle::sun_direction(day_time), day_cycle::sun_path_axis());
         }
 
         if self.is_menu_visible().unwrap_or(true) {
@@ -1900,6 +1904,7 @@ fn on_tick(main_state: Arc<Mutex<GameProcessState>>, overworld_renderer: Arc<Mut
         let tick_count = main_state.lock().tick_count;
         curr_state.overworld.interface().update_persisted_state(&|state| {
             state.tick_count = tick_count;
+            state.advance_day_time(1.0 / DAY_LENGTH_TICKS as f64);
         });
     }
 }

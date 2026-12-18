@@ -172,6 +172,8 @@ pub struct TextureRecipe {
     smooth_outline: bool,
     /// Amount of grain and whether it only lightens; see [`TextureRecipe::grained`].
     grain: (f32, bool),
+    /// See [`TextureRecipe::sparkling`].
+    sparkling: bool,
 }
 
 impl TextureRecipe {
@@ -191,6 +193,7 @@ impl TextureRecipe {
             shadow_edges: None,
             smooth_outline: false,
             grain: (0.0, false),
+            sparkling: false,
         }
     }
 
@@ -265,6 +268,17 @@ impl TextureRecipe {
     pub fn lightly_grained(mut self, amount: f32) -> Self {
         self.grain = (amount, true);
         self
+    }
+
+    /// Single pixels glint in direct light, like snow crystals. A property of the material,
+    /// not of the image: the renderer draws the glints.
+    pub fn sparkling(mut self) -> Self {
+        self.sparkling = true;
+        self
+    }
+
+    pub fn sparkles(&self) -> bool {
+        self.sparkling
     }
 
     /// Renders at the recipe's resolution. `seed` varies the details, not the look.

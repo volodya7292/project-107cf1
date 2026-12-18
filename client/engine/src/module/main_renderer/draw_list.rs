@@ -3,7 +3,7 @@ use crate::ecs::component::internal::HierarchyCacheC;
 use crate::ecs::component::render_config::RenderLayer;
 use crate::ecs::component::uniform_data::BASIC_UNIFORM_BLOCK_MAX_SIZE;
 use crate::module::main_renderer::camera::Frustum;
-use crate::module::main_renderer::gpu_types::compose_descriptor_sets;
+use crate::module::main_renderer::gpu_types::{N_SHADOW_CASCADES, compose_descriptor_sets};
 use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, PipelineKindId};
 use crate::module::main_renderer::mesh_streamer::MeshStreamer;
 use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, Renderable, RendererResources};
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use vk_wrapper::{CmdList, Framebuffer, RenderPass};
 
 /// A mesh to draw in the frame.
+#[derive(Clone)]
 pub(crate) struct DrawItem<'a> {
     /// Index in the frame's ordered entities; the occlusion cull result is indexed by it.
     pub entity_index: u32,
@@ -64,20 +65,24 @@ pub(crate) struct DrawList<'a> {
     pub main: Vec<DrawItem<'a>>,
     pub world_overlay: Vec<DrawItem<'a>>,
     pub overlay: Vec<DrawItem<'a>>,
+    /// Solid meshes of the main layer inside each shadow cascade, also those the camera does not see.
+    pub shadow_casters: [Vec<DrawItem<'a>>; N_SHADOW_CASCADES],
 }
 
 impl<'a> DrawList<'a> {
-    /// `frustum` and `camera_pos` are relative to the camera origin; `fog_end <= 0.0` disables the fog cull.
+    /// `frustum`, `shadow_frusta` and `camera_pos` are relative to the camera origin;
+    /// `fog_end <= 0.0` disables the fog cull.
     pub fn build(
         storage: &EntityStorage,
         ordered_entities: &[EntityId],
         res: &'a RendererResources,
         meshes: &'a MeshStreamer,
         frustum: &Frustum,
+        shadow_frusta: &[Frustum; N_SHADOW_CASCADES],
         camera_pos: Vec3,
         fog_end: f32,
     ) -> Self {
-        let items: Vec<(RenderLayer, DrawItem)> = ordered_entities
+        let items: Vec<(RenderLayer, DrawItem, bool, [bool; N_SHADOW_CASCADES])> = ordered_entities
             .par_iter()
             .enumerate()
             .filter_map(|(entity_index, id)| {
@@ -89,20 +94,28 @@ impl<'a> DrawList<'a> {
                     return None;
                 }
 
+                let main_layer = render_config.render_layer == RenderLayer::Main;
+                let casts_shadow = main_layer && !render_config.translucent;
+                let mut visible = true;
+                let mut in_cascades = [casts_shadow; N_SHADOW_CASCADES];
                 let mut sphere = Vec4::zeros();
                 if let Some(bounds) = mesh.sphere() {
                     let center = bounds.center() + h_cache.position_f32();
                     let radius = bounds.radius() * h_cache.scale.max();
                     sphere = Vec4::new(center.x, center.y, center.z, radius);
 
-                    if render_config.render_layer == RenderLayer::Main {
+                    if main_layer {
                         let max_dist = fog_end + radius;
-                        if (fog_end > 0.0 && (center - camera_pos).norm_squared() >= max_dist * max_dist)
-                            || !frustum.is_sphere_visible(&center, radius)
-                        {
-                            return None;
-                        }
+                        visible = !(fog_end > 0.0
+                            && (center - camera_pos).norm_squared() >= max_dist * max_dist)
+                            && frustum.is_sphere_visible(&center, radius);
                     }
+                    for (in_cascade, cascade) in in_cascades.iter_mut().zip(shadow_frusta) {
+                        *in_cascade &= cascade.is_sphere_visible(&center, radius);
+                    }
+                }
+                if !visible && !in_cascades.contains(&true) {
+                    return None;
                 }
 
                 let item = DrawItem {
@@ -113,7 +126,7 @@ impl<'a> DrawList<'a> {
                     translucent: render_config.translucent,
                     sphere,
                 };
-                Some((render_config.render_layer, item))
+                Some((render_config.render_layer, item, visible, in_cascades))
             })
             .collect();
 
@@ -121,8 +134,20 @@ impl<'a> DrawList<'a> {
             main: Vec::with_capacity(items.len()),
             world_overlay: vec![],
             overlay: vec![],
+            shadow_casters: Default::default(),
         };
-        for (layer, item) in items {
+        for (layer, item, visible, in_cascades) in items {
+            for (casters, _) in list
+                .shadow_casters
+                .iter_mut()
+                .zip(in_cascades)
+                .filter(|(_, inside)| *inside)
+            {
+                casters.push(item.clone());
+            }
+            if !visible {
+                continue;
+            }
             match layer {
                 RenderLayer::Main => list.main.push(item),
                 RenderLayer::WorldOverlay => list.world_overlay.push(item),

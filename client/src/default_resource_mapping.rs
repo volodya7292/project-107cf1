@@ -51,6 +51,8 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
                     TextureMaterial::new(MatComponent::Texture(texture))
                         .with_uv_mapped(true)
                         .with_cutout(cutout)
+                        .with_pixel_grid(recipe.resolution())
+                        .with_sparkle(recipe.sparkles())
                         .with_orientation(recipe.orientation()),
                 )
             })

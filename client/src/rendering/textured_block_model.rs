@@ -1,4 +1,6 @@
-use crate::rendering::vertex_packing::{POSITION_MARGIN, POSITION_STEPS_PER_BLOCK, TEX_UV_STEPS_PER_UNIT};
+use crate::rendering::vertex_packing::{
+    MATERIAL_ID_BITS, POSITION_MARGIN, POSITION_STEPS_PER_BLOCK, TEX_UV_STEPS_PER_UNIT,
+};
 use crate::resource_mapping::ResourceMapping;
 use base::overworld::block_appearance::QuadScatter;
 use base::overworld::block_model;
@@ -39,12 +41,41 @@ impl VertexPositionImpl for PackedVertex {
     }
 }
 
+/// One of the 3 steps of [`VertexAo::Own`] between AO levels `0..=3`: level 3 (nothing occludes) is 255.
+pub const AO_STEP: u8 = u8::MAX / 3;
+
+/// Ambient occlusion of a vertex.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum VertexAo {
+    /// The vertex's own AO, 255 where nothing occludes. Blended per triangle.
+    Own(u8),
+    /// AO levels (`0..=3`, 2 bits per corner, corner 0 lowest) of all 4 corners of the vertex's quad
+    /// and which of them the vertex is. Blended over the whole quad.
+    Quad { levels: u8, corner: u8 },
+}
+
+impl VertexAo {
+    /// AO at the vertex itself, 255 where nothing occludes.
+    pub fn own(self) -> u8 {
+        match self {
+            Self::Own(ao) => ao,
+            Self::Quad { levels, corner } => (levels >> (2 * corner) & 3) * AO_STEP,
+        }
+    }
+}
+
+impl Default for VertexAo {
+    fn default() -> Self {
+        Self::Own(0)
+    }
+}
+
 #[derive(Debug, Copy, Clone, Default)]
 pub struct Vertex {
     pub position: Vec3,
     pub normal: Vec3,
     pub tex_uv: Vec2,
-    pub ao: u8,
+    pub ao: VertexAo,
     pub lighting: u16,
     pub sky_lighting: u16,
     pub material_id: u32,
@@ -69,8 +100,15 @@ impl Vertex {
 
         let pack1_0 = ((enc_pos[0] & 0xffff) << 16) | (enc_pos[1] & 0xffff);
         let pack1_1 = ((enc_pos[2] & 0xffff) << 16) | ((enc_normal[0] & 0xff) << 8) | (enc_normal[1] & 0xff);
-        let pack1_2 =
-            ((enc_normal[2] & 0xff) << 24) | ((self.ao as u32 & 0xff) << 16) | (self.material_id & 0xffff);
+        debug_assert!(self.material_id < 1 << MATERIAL_ID_BITS);
+        let (ao, ao_mode) = match self.ao {
+            VertexAo::Quad { levels, corner } => (levels as u32, 1 | (corner as u32 & 3) << 1),
+            VertexAo::Own(ao) => (ao as u32, 0),
+        };
+        let pack1_2 = ((enc_normal[2] & 0xff) << 24)
+            | (ao << 16)
+            | (ao_mode << MATERIAL_ID_BITS)
+            | (self.material_id & ((1 << MATERIAL_ID_BITS) - 1));
         let pack1_3 = ((enc_tex_uv[0] & 0xffff) << 16) | (enc_tex_uv[1] & 0xffff);
 
         // Light levels use 15 bits each, which leaves bits 15 and 31 for the motion flags
@@ -96,14 +134,23 @@ impl PackedVertex {
             Vec3::new((p0 >> 16) as f32, (p0 & 0xffff) as f32, (p1 >> 16) as f32) / POSITION_STEPS_PER_BLOCK;
         let normal =
             Vec3::new(((p1 >> 8) & 0xff) as f32, (p1 & 0xff) as f32, (p2 >> 24) as f32) / 254.0 * 2.0;
+        let ao = ((p2 >> 16) & 0xff) as u8;
+        let ao_mode = (p2 >> MATERIAL_ID_BITS) & 7;
         Vertex {
             position: position.add_scalar(-POSITION_MARGIN),
             normal: normal.add_scalar(-1.0),
             tex_uv: Vec2::new((p3 >> 16) as f32, (p3 & 0xffff) as f32) / TEX_UV_STEPS_PER_UNIT,
-            ao: ((p2 >> 16) & 0xff) as u8,
+            ao: if ao_mode & 1 != 0 {
+                VertexAo::Quad {
+                    levels: ao,
+                    corner: (ao_mode >> 1) as u8,
+                }
+            } else {
+                VertexAo::Own(ao)
+            },
             lighting: (self.pack2 & 0x7fff) as u16,
             sky_lighting: ((self.pack2 >> 16) & 0x7fff) as u16,
-            material_id: p2 & 0xffff,
+            material_id: p2 & ((1 << MATERIAL_ID_BITS) - 1),
             waving: (self.pack2 >> 15) & 1 != 0,
             swaying: self.pack2 >> 31 != 0,
         }
@@ -350,7 +397,7 @@ impl TexturedBlockModel {
                         position: *p,
                         normal,
                         tex_uv: *uv,
-                        ao: 0,
+                        ao: VertexAo::default(),
                         lighting: 0,
                         sky_lighting: 0,
                         material_id,
@@ -503,6 +550,32 @@ mod tests {
                 "{position:?} -> {unpacked:?}"
             );
         }
+    }
+
+    #[test]
+    fn quad_ao_and_material_survive_packing() {
+        let material_id = (1 << MATERIAL_ID_BITS) - 1;
+        for corner in 0..4 {
+            let vertex = Vertex {
+                ao: VertexAo::Quad {
+                    levels: 0b10_01_00_11,
+                    corner,
+                },
+                material_id,
+                ..Default::default()
+            };
+            let unpacked = vertex.pack().unpack();
+            assert_eq!(unpacked.ao, vertex.ao);
+            assert_eq!(unpacked.material_id, material_id);
+            assert_eq!(unpacked.ao.own(), [3, 0, 1, 2][corner as usize] * AO_STEP);
+        }
+        let plain = Vertex {
+            ao: VertexAo::Own(170),
+            material_id: 5,
+            ..Default::default()
+        };
+        let unpacked = plain.pack().unpack();
+        assert_eq!((unpacked.ao, unpacked.material_id), (VertexAo::Own(170), 5));
     }
 
     #[test]

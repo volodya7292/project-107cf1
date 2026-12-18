@@ -31,9 +31,15 @@ impl Format {
     pub const BC3_RGBA_UNORM: Self = Self(vk::Format::BC3_UNORM_BLOCK);
     pub const BC5_RG_UNORM: Self = Self(vk::Format::BC5_UNORM_BLOCK);
     pub const BC7_UNORM: Self = Self(vk::Format::BC7_UNORM_BLOCK);
+    pub const BC7_SRGB: Self = Self(vk::Format::BC7_SRGB_BLOCK);
 }
 
-pub const BC_IMAGE_FORMATS: [Format; 3] = [Format::BC3_RGBA_UNORM, Format::BC5_RG_UNORM, Format::BC7_UNORM];
+pub const BC_IMAGE_FORMATS: [Format; 4] = [
+    Format::BC3_RGBA_UNORM,
+    Format::BC5_RG_UNORM,
+    Format::BC7_UNORM,
+    Format::BC7_SRGB,
+];
 pub const DEPTH_FORMAT: Format = Format::D32_FLOAT;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -114,6 +120,7 @@ lazy_static! {
         (Format::BC3_RGBA_UNORM, 1),
         (Format::BC5_RG_UNORM, 1),
         (Format::BC7_UNORM, 1),
+        (Format::BC7_SRGB, 1),
     ]
     .into_iter()
     .collect();

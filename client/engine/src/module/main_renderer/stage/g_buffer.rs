@@ -62,9 +62,10 @@ impl GBufferStage {
                         final_layout: ImageLayout::SHADER_READ,
                         load_store: LoadStore::InitClearFinalStore,
                     },
-                    // Albedo
+                    // Albedo: the lit color. In float, so dark scenes at night do not band, and glints
+                    // may exceed 1.
                     Attachment {
-                        format: Format::RGBA8_UNORM,
+                        format: Format::RGBA16_FLOAT,
                         init_layout: ImageLayout::UNDEFINED,
                         final_layout: ImageLayout::SHADER_READ,
                         load_store: LoadStore::InitClearFinalStore,

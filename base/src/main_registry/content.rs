@@ -190,6 +190,7 @@ fn snow() -> TextureRecipe {
     texture(snow_palette(), soften(&(clumps * 0.35 + 0.8), 0.7) + sparkles)
         .lightly_grained(GRAIN)
         .oriented(Orientation::Fixed)
+        .sparkling()
 }
 
 /// Narrow vertical streaks with dark furrows.

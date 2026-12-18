@@ -2,7 +2,8 @@ use base::procedural_texture::Orientation;
 use common::glm::Vec4;
 use engine::module::main_renderer::MatComponent;
 use engine::module::main_renderer::{
-    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MaterialInfo, TEXTURE_ID_NONE,
+    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_SPARKLE, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MaterialInfo,
+    TEXTURE_ID_NONE,
 };
 
 const TEXTURE_ID_NAME: u16 = u16::MAX;
@@ -16,6 +17,8 @@ pub struct TextureMaterial {
     uv_mapped: bool,
     cutout: bool,
     waves: bool,
+    sparkle: bool,
+    pixel_grid: u32,
     orientation: Orientation,
 }
 
@@ -30,6 +33,8 @@ impl TextureMaterial {
             uv_mapped: false,
             cutout: false,
             waves: false,
+            sparkle: false,
+            pixel_grid: 0,
             orientation: Orientation::Fixed,
         }
     }
@@ -88,6 +93,18 @@ impl TextureMaterial {
         self
     }
 
+    /// Single texels glint in direct light, like snow crystals. Needs a pixel grid.
+    pub fn with_sparkle(mut self, sparkle: bool) -> Self {
+        self.sparkle = sparkle;
+        self
+    }
+
+    /// The diffuse texture is pixel art of `texels` per side; the light is constant over each texel.
+    pub fn with_pixel_grid(mut self, texels: u32) -> Self {
+        self.pixel_grid = texels;
+        self
+    }
+
     pub fn cutout(&self) -> bool {
         self.cutout
     }
@@ -113,6 +130,11 @@ impl TextureMaterial {
         if self.waves {
             flags |= MATERIAL_FLAG_WAVES;
         }
-        MaterialInfo::new(self.diffuse, self.specular, self.normal_tex_id, self.emission).with_flags(flags)
+        if self.sparkle {
+            flags |= MATERIAL_FLAG_SPARKLE;
+        }
+        MaterialInfo::new(self.diffuse, self.specular, self.normal_tex_id, self.emission)
+            .with_flags(flags)
+            .with_pixel_grid(self.pixel_grid as f32)
     }
 }

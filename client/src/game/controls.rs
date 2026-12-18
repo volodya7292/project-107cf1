@@ -46,10 +46,12 @@ pub enum Action {
     ToggleStreamPos,
     PrintPosition,
     ToggleCursorGrab,
+    /// Time of day runs fast while held.
+    FastForwardTime,
 }
 
 impl Action {
-    pub const COUNT: usize = Self::ToggleCursorGrab as usize + 1;
+    pub const COUNT: usize = Self::FastForwardTime as usize + 1;
 
     /// Every action once, grouped for the settings view.
     pub const SECTIONS: [(&'static str, &'static [Action]); 5] = [
@@ -80,7 +82,12 @@ impl Action {
         ("Interface", &[Self::Inventory, Self::DebugInfo, Self::Fullscreen]),
         (
             "Debug",
-            &[Self::ToggleStreamPos, Self::PrintPosition, Self::ToggleCursorGrab],
+            &[
+                Self::ToggleStreamPos,
+                Self::PrintPosition,
+                Self::ToggleCursorGrab,
+                Self::FastForwardTime,
+            ],
         ),
     ];
 
@@ -108,6 +115,7 @@ impl Action {
             Self::ToggleStreamPos => "Freeze Streaming",
             Self::PrintPosition => "Print Position",
             Self::ToggleCursorGrab => "Cursor Grab",
+            Self::FastForwardTime => "Fast Time",
         }
     }
 
@@ -135,6 +143,7 @@ impl Action {
             Self::ToggleStreamPos => (Key(KeyCode::KeyL), None),
             Self::PrintPosition => (Key(KeyCode::KeyP), None),
             Self::ToggleCursorGrab => (Key(KeyCode::KeyT), None),
+            Self::FastForwardTime => (Key(KeyCode::KeyK), None),
         };
         [Some(a), b]
     }

@@ -13,6 +13,7 @@ pub mod compose;
 pub mod depth;
 pub mod g_buffer;
 pub mod post_process;
+pub mod shadow;
 
 /// Everything the stages read while a frame is prepared and recorded.
 pub(crate) struct FrameView<'a> {
@@ -107,6 +108,10 @@ pub(crate) trait RenderStage: Send + Sync + 'static {
     }
     /// Fills the frame infos this stage got from the [StageRegistry]. They start as a copy of the main one.
     fn update_frame_infos(&self, _infos: &mut [FrameInfo], _view: &FrameView) {}
+
+    /// Runs for all stages before any of them records. Binds resources to the per-frame set here:
+    /// updating the set invalidates the command buffers recorded with it before.
+    fn prepare(&mut self, _resources: &ResourceManagementScope, _view: &FrameView) {}
 
     /// Records the stage's commands into `cl`, which the stage manager begins and ends.
     /// The stage runs on the GPU after the previous stage has finished.

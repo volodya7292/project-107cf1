@@ -1,5 +1,6 @@
 //! Helpers for Basis Universal textures.
 
+use crate::utils::srgb;
 use basis_universal::{BasisTextureFormat, ColorSpace, Compressor, CompressorParams, UASTC_QUALITY_DEFAULT};
 
 /// How the mip chain of an encoded texture is made.
@@ -16,8 +17,8 @@ pub enum Mipmaps {
 }
 
 /// Encodes a square RGBA8 image with a full mip chain into a `.basis` (UASTC) file.
-/// `srgb` tells whether the pixels are sRGB-encoded colors (as opposed to linear values); it tunes
-/// the encoder's error metric and does not convert anything.
+/// `srgb` tells whether the pixels are sRGB-encoded colors (as opposed to linear values): the mip
+/// levels then average the colors in linear light, and the encoder's error metric is tuned to it.
 /// Takes ~0.1 s for 256x256; thread-safe, so batches can be encoded in parallel.
 pub fn encode_rgba_to_basis(size: u32, rgba: &[u8], srgb: bool, mipmaps: Mipmaps) -> Vec<u8> {
     assert!(size.is_power_of_two());
@@ -35,7 +36,7 @@ pub fn encode_rgba_to_basis(size: u32, rgba: &[u8], srgb: bool, mipmaps: Mipmaps
     match mipmaps {
         Mipmaps::Box => {
             // Source mipmap images start at level 1
-            for (i, (level_size, level)) in box_mips(size, rgba).iter().enumerate() {
+            for (i, (level_size, level)) in box_mips(size, rgba, srgb).iter().enumerate() {
                 params
                     .source_mipmap_image_mut(0, i as u32)
                     .init(level, *level_size, *level_size, 4);
@@ -43,7 +44,9 @@ pub fn encode_rgba_to_basis(size: u32, rgba: &[u8], srgb: bool, mipmaps: Mipmaps
         }
         Mipmaps::PreserveAlphaCoverage { threshold } => {
             // Source mipmap images start at level 1
-            for (i, (level_size, level)) in coverage_preserving_mips(size, rgba, threshold).iter().enumerate()
+            for (i, (level_size, level)) in coverage_preserving_mips(size, rgba, srgb, threshold)
+                .iter()
+                .enumerate()
             {
                 params
                     .source_mipmap_image_mut(0, i as u32)
@@ -61,26 +64,52 @@ pub fn encode_rgba_to_basis(size: u32, rgba: &[u8], srgb: bool, mipmaps: Mipmaps
     compressor.basis_file().to_vec()
 }
 
+/// Color channels of an RGBA8 image as linear values (0..=1), and back; alpha stays linear.
+fn to_linear(rgba: &[u8], srgb: bool) -> Vec<[f32; 4]> {
+    let color = |v: u8| if srgb { srgb::decode(v) } else { v as f32 / 255.0 };
+    rgba.chunks_exact(4)
+        .map(|p| [color(p[0]), color(p[1]), color(p[2]), p[3] as f32 / 255.0])
+        .collect()
+}
+
+fn to_rgba8(pixels: &[[f32; 4]], srgb: bool) -> Vec<u8> {
+    let color = |v: f32| {
+        if srgb {
+            srgb::encode(v)
+        } else {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    };
+    pixels
+        .iter()
+        .flat_map(|p| {
+            [
+                color(p[0]),
+                color(p[1]),
+                color(p[2]),
+                (p[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        })
+        .collect()
+}
+
 /// Mip levels 1.. (down to 1x1) of a square RGBA8 image as `(size, rgba)`, see [`Mipmaps::Box`].
-fn box_mips(size: u32, rgba: &[u8]) -> Vec<(u32, Vec<u8>)> {
-    let mut levels: Vec<(u32, Vec<u8>)> = Vec::new();
+/// Averages in linear values and keeps full precision from level to level.
+fn box_mips(size: u32, rgba: &[u8], srgb: bool) -> Vec<(u32, Vec<u8>)> {
+    let mut pixels = to_linear(rgba, srgb);
+    let mut levels = Vec::new();
     let mut n = size as usize;
     while n > 1 {
-        let src = levels.last().map_or(rgba, |(_, level)| level.as_slice());
         let half = n / 2;
-        let mut level = Vec::with_capacity(half * half * 4);
-        for y in 0..half {
-            for x in 0..half {
-                for c in 0..4 {
-                    let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
-                        .iter()
-                        .map(|(dx, dy)| src[((2 * y + dy) * n + 2 * x + dx) * 4 + c] as u32)
-                        .sum();
-                    level.push(((sum + 2) / 4) as u8);
-                }
-            }
-        }
-        levels.push((half as u32, level));
+        pixels = (0..half * half)
+            .map(|i| {
+                let (x, y) = (i % half, i / half);
+                let texels =
+                    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| pixels[(2 * y + dy) * n + 2 * x + dx]);
+                std::array::from_fn(|c| texels.iter().map(|t| t[c]).sum::<f32>() / 4.0)
+            })
+            .collect();
+        levels.push((half as u32, to_rgba8(&pixels, srgb)));
         n = half;
     }
     levels
@@ -88,12 +117,9 @@ fn box_mips(size: u32, rgba: &[u8]) -> Vec<(u32, Vec<u8>)> {
 
 /// Mip levels 1.. (down to 1x1) of a square RGBA8 image as `(size, rgba)`, see
 /// [`Mipmaps::PreserveAlphaCoverage`].
-fn coverage_preserving_mips(size: u32, rgba: &[u8], threshold: f32) -> Vec<(u32, Vec<u8>)> {
+fn coverage_preserving_mips(size: u32, rgba: &[u8], srgb: bool, threshold: f32) -> Vec<(u32, Vec<u8>)> {
     let cutoff = threshold * 255.0;
-    let mut rgb: Vec<[f32; 3]> = rgba
-        .chunks_exact(4)
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
-        .collect();
+    let mut rgb: Vec<[f32; 3]> = to_linear(rgba, srgb).iter().map(|p| [p[0], p[1], p[2]]).collect();
     // Levels are filtered from the unscaled alpha of the previous level, so scale errors do not add up
     let mut alpha: Vec<f32> = rgba.chunks_exact(4).map(|p| p[3] as f32).collect();
     let coverage = alpha.iter().filter(|&&a| a >= cutoff).count() as f32 / alpha.len() as f32;
@@ -123,11 +149,12 @@ fn coverage_preserving_mips(size: u32, rgba: &[u8], threshold: f32) -> Vec<(u32,
         (rgb, alpha, n) = (next_rgb, next_alpha, half);
 
         let scale = alpha_scale_for_coverage(&alpha, cutoff, coverage * alpha.len() as f32);
-        let level = rgb
+        let pixels: Vec<[f32; 4]> = rgb
             .iter()
             .zip(&alpha)
-            .flat_map(|(c, a)| [c[0], c[1], c[2], (a * scale).min(255.0)].map(|v| v.round() as u8))
+            .map(|(c, a)| [c[0], c[1], c[2], (a * scale / 255.0).min(1.0)])
             .collect();
+        let level = to_rgba8(&pixels, srgb);
         levels.push((n as u32, level));
     }
     levels
@@ -225,7 +252,7 @@ mod tests {
         let rgba: Vec<u8> = (0..size * size)
             .flat_map(|i| pixels[(i / size / 8) * 4 + i % size / 8])
             .collect();
-        for (level_size, level) in box_mips(size as u32, &rgba) {
+        for (level_size, level) in box_mips(size as u32, &rgba, true) {
             if level_size < 4 {
                 break;
             }
@@ -261,8 +288,8 @@ mod tests {
         let full = coverage(&rgba, 128);
 
         // Plain mipmaps for comparison: threshold 0 keeps every scale at 1
-        let plain = coverage_preserving_mips(size, &rgba, 0.0);
-        let levels = coverage_preserving_mips(size, &rgba, 0.5);
+        let plain = coverage_preserving_mips(size, &rgba, false, 0.0);
+        let levels = coverage_preserving_mips(size, &rgba, false, 0.5);
         assert_eq!(levels.len(), size.ilog2() as usize);
         for ((level_size, level), (_, plain)) in levels.iter().zip(&plain).filter(|((s, _), _)| *s >= 4) {
             let (c, c_plain) = (coverage(level, 128), coverage(plain, 128));
@@ -292,7 +319,7 @@ mod tests {
                 [200, 200, 200, if (x + y) % 2 == 0 { 255 } else { 0 }]
             })
             .collect();
-        let levels = coverage_preserving_mips(size, &rgba, 0.5);
+        let levels = coverage_preserving_mips(size, &rgba, false, 0.5);
         for (_, level) in &levels[..2] {
             assert!(level.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
             assert_eq!(coverage(level, 128), 0.5);

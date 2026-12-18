@@ -1,4 +1,6 @@
-use crate::rendering::textured_block_model::{PackedVertex, TexturedScatter, Vertex, orient_uvs};
+use crate::rendering::textured_block_model::{
+    AO_STEP, PackedVertex, TexturedScatter, Vertex, VertexAo, orient_uvs,
+};
 use crate::resource_mapping::ResourceMapping;
 use base::overworld::accessor::ClusterNeighbourhoodAccessor;
 use base::overworld::facing::Facing;
@@ -6,8 +8,8 @@ use base::overworld::light_state::LightLevel;
 use base::overworld::liquid_state::LiquidState;
 use base::overworld::occluder::Occluder;
 use base::overworld::position::RelativeBlockPos;
+use base::overworld::raw_cluster::BlockDataImpl;
 use base::overworld::raw_cluster::RawCluster;
-use base::overworld::raw_cluster::{BlockDataImpl, LightType};
 use base::registry::Registry;
 use common::glm;
 use common::glm::{I32Vec3, Vec2, Vec3};
@@ -50,9 +52,9 @@ pub trait ClusterMeshBuilder {
     fn build_mesh(&self, device: &Arc<vkw::Device>, res_map: &ResourceMapping) -> ClusterMeshes;
 }
 
-/// Ambient occlusion of a face vertex, from the two side blocks and the corner block in front of
-/// the face next to it: 255 when none occludes, one step darker per occluder, and fully dark when
-/// both sides occlude (the corner is hidden then).
+/// Ambient occlusion level of a face vertex, from the two side blocks and the corner block in front
+/// of the face next to it: 3 when none occludes, one step lower per occluder, and 0 when both sides
+/// occlude (the corner is hidden then).
 #[inline]
 fn calculate_ao(
     accessor: &ClusterNeighbourhoodAccessor,
@@ -105,12 +107,11 @@ fn calculate_ao(
         !side2_occluder.is_empty(),
         !corner_occluder.is_empty(),
     );
-    let level = if side1 && side2 {
+    if side1 && side2 {
         0
     } else {
         3 - (side1 as u8 + side2 as u8 + corner as u8)
-    };
-    level * 85
+    }
 }
 
 /// Which cells around a block hold something that takes ambient light away (solid blocks and
@@ -207,17 +208,74 @@ impl AmbientCells {
 /// How bright a vertex appears, to choose the diagonal of its quad.
 fn vertex_brightness(v: &Vertex) -> u32 {
     let light = |raw: u16| ((raw >> 10) & 0x1f) as u32 + ((raw >> 5) & 0x1f) as u32 + (raw & 0x1f) as u32;
-    (v.ao as u32 + 1) * (light(v.lighting) + light(v.sky_lighting) + 1)
+    (v.ao.own() as u32 + 1) * (light(v.lighting) + light(v.sky_lighting) + 1)
 }
 
+/// How much the light of two vertices differs, to choose the diagonal of their quad.
+fn light_difference(a: &Vertex, b: &Vertex) -> u32 {
+    let diff = |a: u16, b: u16| {
+        (0..3)
+            .map(|i| ((a >> (5 * i)) & 0x1f).abs_diff((b >> (5 * i)) & 0x1f) as u32)
+            .sum::<u32>()
+    };
+    diff(a.lighting, b.lighting) + diff(a.sky_lighting, b.sky_lighting)
+}
+
+/// Whether the triangles of a quad share the diagonal 0-3 instead of 1-2. Light is blended per
+/// triangle, so the diagonal runs between the corners with the most similar light: where light
+/// ends or saturates, its border then runs straight through the quad instead of around a corner.
+/// Equal choices fall back to the brighter diagonal.
+fn diagonal_through_first_corner(quad: &[Vertex; 4]) -> bool {
+    let along_03 = light_difference(&quad[0], &quad[3]);
+    let along_12 = light_difference(&quad[1], &quad[2]);
+    if along_03 != along_12 {
+        return along_03 < along_12;
+    }
+    let brightness = quad.map(|v| vertex_brightness(&v));
+    brightness[0] + brightness[3] > brightness[1] + brightness[2]
+}
+
+/// Regular and sky light of a cell, `None` if the cell holds no light: a block that light does not
+/// pass, or a cell that is not loaded.
+type CellLight = Option<[LightLevel; 2]>;
+
+/// Light (in light levels) at a corner of a face: the mean of the 4 cells in front of the face
+/// that touch the corner. `base` is the cell right in front of the face, `side_a` and `side_b`
+/// are next to it and `corner` is diagonal to it. Cells that hold no light count as `base`, so a
+/// wall does not darken the faces at its foot; so does the corner cell behind two of them, as its
+/// light does not reach the face. Cells that hold light always count with their own level, also
+/// when it is zero: every face around the corner then gets the same light there.
+fn blend_corner_light(base: CellLight, side_a: CellLight, side_b: CellLight, corner: CellLight) -> [Vec3; 2] {
+    let base = base.unwrap_or([LightLevel::ZERO; 2]);
+    let corner = if side_a.is_none() && side_b.is_none() {
+        None
+    } else {
+        corner
+    };
+    let cells = [
+        base,
+        side_a.unwrap_or(base),
+        side_b.unwrap_or(base),
+        corner.unwrap_or(base),
+    ];
+    [0, 1].map(|ty| {
+        cells
+            .iter()
+            .map(|cell| glm::convert::<_, Vec3>(cell[ty].components()))
+            .sum::<Vec3>()
+            * 0.25
+    })
+}
+
+/// Regular and sky light of the 4 vertices of a face quad, blended from the cells in front of the
+/// face ([`blend_corner_light`]).
 #[inline]
 fn calc_quad_lighting(
     accessor: &ClusterNeighbourhoodAccessor,
     block_pos: &RelativeBlockPos,
     quad: &[Vertex; 4],
     facing: Facing,
-    light_type: LightType,
-) -> [u16; 4] {
+) -> [[u16; 4]; 2] {
     const RELATIVE_SIDES: [[I32Vec3; 4]; 6] = [
         [
             *Facing::NegativeY.direction(),
@@ -257,21 +315,15 @@ fn calc_quad_lighting(
         ],
     ];
 
-    fn blend_lighting(base: LightLevel, mut neighbours: [LightLevel; 3]) -> Vec3 {
-        for n in &mut neighbours {
-            if n.is_zero() {
-                *n = base;
-            }
-        }
-
-        glm::convert::<_, Vec3>(
-            base.components()
-                + neighbours[0].components()
-                + neighbours[1].components()
-                + neighbours[2].components(),
-        ) / (LightLevel::MAX_COMPONENT_VALUE as f32)
-            * 0.25
-    }
+    let registry = accessor.registry();
+    let cell_light = |pos: &RelativeBlockPos| -> CellLight {
+        let cell = accessor.get_block(pos)?;
+        registry
+            .get_block(cell.block_id())
+            .unwrap()
+            .can_pass_light()
+            .then(|| [cell.regular_light_state(), cell.sky_light_state()])
+    };
 
     let sides = &RELATIVE_SIDES[facing as usize];
 
@@ -279,41 +331,18 @@ fn calc_quad_lighting(
     let dir = facing.direction();
     let rel_pos = block_pos.offset(dir);
 
-    let base = accessor
-        .get_block(&rel_pos)
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let side0 = accessor
-        .get_block(&rel_pos.offset(&sides[0]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let side1 = accessor
-        .get_block(&rel_pos.offset(&sides[1]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let side2 = accessor
-        .get_block(&rel_pos.offset(&sides[2]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let side3 = accessor
-        .get_block(&rel_pos.offset(&sides[3]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-
-    let corner01 = accessor
-        .get_block(&rel_pos.offset(&sides[0]).offset(&sides[1]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let corner12 = accessor
-        .get_block(&rel_pos.offset(&sides[1]).offset(&sides[2]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let corner23 = accessor
-        .get_block(&rel_pos.offset(&sides[2]).offset(&sides[3]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
-    let corner30 = accessor
-        .get_block(&rel_pos.offset(&sides[3]).offset(&sides[0]))
-        .map_or(LightLevel::ZERO, |v| v.light_state_by(light_type));
+    let base = cell_light(&rel_pos);
+    let side: [CellLight; 4] = std::array::from_fn(|i| cell_light(&rel_pos.offset(&sides[i])));
+    // Between side `i` and the next one
+    let corner: [CellLight; 4] =
+        std::array::from_fn(|i| cell_light(&rel_pos.offset(&sides[i]).offset(&sides[(i + 1) % 4])));
 
     // The order of values implies quad in Z curve (viewing from +Y, with origin at X=0,Z=1)
     let lights = [
-        blend_lighting(base, [side3, side0, corner30]),
-        blend_lighting(base, [side2, side3, corner23]),
-        blend_lighting(base, [side0, side1, corner01]),
-        blend_lighting(base, [side1, side2, corner12]),
+        blend_corner_light(base, side[3], side[0], corner[3]),
+        blend_corner_light(base, side[2], side[3], corner[2]),
+        blend_corner_light(base, side[0], side[1], corner[0]),
+        blend_corner_light(base, side[1], side[2], corner[1]),
     ];
 
     const ADJACENT_COORD_IDS: [[usize; 2]; 3] = [[1, 2], [0, 2], [0, 1]];
@@ -321,17 +350,22 @@ fn calc_quad_lighting(
     let facing_comp = dir.iamax();
     let [vi, vj] = ADJACENT_COORD_IDS[facing_comp];
 
-    let mut result = [0_u16; 4];
+    let mut result = [[0_u16; 4]; 2];
 
     for (v_idx, v) in quad.iter().enumerate() {
         let ij = Vec2::new(v.position[vi], v.position[vj]);
         let inv_v = Vec2::from_element(1.0) - ij;
         let weights = [inv_v.x * inv_v.y, ij.x * inv_v.y, inv_v.x * ij.y, ij.x * ij.y];
 
-        let lighting =
-            weights[0] * lights[2] + weights[1] * lights[3] + weights[2] * lights[0] + weights[3] * lights[1];
-
-        result[v_idx] = LightLevel::from_color(lighting).raw();
+        for (ty, result) in result.iter_mut().enumerate() {
+            let levels = weights[0] * lights[2][ty]
+                + weights[1] * lights[3][ty]
+                + weights[2] * lights[0][ty]
+                + weights[3] * lights[1][ty];
+            // Rounded down; the margin keeps whole levels whole
+            let max = LightLevel::MAX_COMPONENT_VALUE as f32;
+            result[v_idx] = LightLevel::from_vec(levels.map(|c| (c + 1e-3).clamp(0.0, max) as u8)).raw();
+        }
     }
 
     result
@@ -523,7 +557,7 @@ fn construct_liquid_quad(
             position: posf + pos,
             normal,
             tex_uv: uv,
-            ao: u8::MAX,
+            ao: VertexAo::Own(u8::MAX),
             lighting,
             sky_lighting,
             material_id,
@@ -623,7 +657,7 @@ fn gen_scattered_quads(
                 position: posf + position,
                 normal,
                 tex_uv,
-                ao,
+                ao: VertexAo::Own(ao),
                 // Lit like the block's own cell
                 lighting: state.regular_light_state().raw(),
                 sky_lighting: state.sky_light_state().raw(),
@@ -730,7 +764,7 @@ fn gen_block_vertices(
             // make them black next to walls. Filled cells around a vertex darken it softly.
             let ambient = ambient.as_ref().unwrap();
             for vert in &mut quad_vertices {
-                vert.ao = ambient.ao_at(vert.position);
+                vert.ao = VertexAo::Own(ambient.ao_at(vert.position));
                 vert.lighting = state.regular_light_state().raw();
                 vert.sky_lighting = state.sky_light_state().raw();
             }
@@ -836,9 +870,7 @@ fn gen_block_vertices(
                 &quad_vertices[2].position,
             );
 
-            let regular_lighting =
-                calc_quad_lighting(accessor, pos, &quad_vertices, facing, LightType::Regular);
-            let sky_lighting = calc_quad_lighting(accessor, pos, &quad_vertices, facing, LightType::Sky);
+            let [regular_lighting, sky_lighting] = calc_quad_lighting(accessor, pos, &quad_vertices, facing);
 
             for ((v, regular_light), sky_light) in
                 quad_vertices.iter_mut().zip(regular_lighting).zip(sky_lighting)
@@ -846,20 +878,31 @@ fn gen_block_vertices(
                 let ao = calculate_ao(accessor, pos, &v.position, facing);
                 v.position += posf;
                 v.normal = normal;
-                v.ao = ao;
+                v.ao = VertexAo::Own(ao * AO_STEP);
                 v.lighting = regular_light;
                 v.sky_lighting = sky_light;
             }
 
-            // The triangles share the diagonal 1-2. Running it between the brighter corners makes
-            // a dark corner fade out evenly instead of in a streak along the diagonal.
-            let brightness = quad_vertices.map(|v| vertex_brightness(&v));
-            if brightness[0] + brightness[3] > brightness[1] + brightness[2] {
+            // The triangles share the diagonal 1-2
+            if diagonal_through_first_corner(&quad_vertices) {
                 let vc = quad_vertices;
                 quad_vertices[1] = vc[0];
                 quad_vertices[3] = vc[1];
                 quad_vertices[0] = vc[2];
                 quad_vertices[2] = vc[3];
+            }
+            // Every vertex carries the AO of all 4 corners: the pixel shader blends them over the
+            // whole quad, so the corners fade out softly and the diagonal does not show.
+            // With 1-2 as the diagonal, corner i lies at (i & 1, i >> 1) of the quad.
+            let levels = quad_vertices
+                .iter()
+                .enumerate()
+                .fold(0u8, |levels, (i, v)| levels | (v.ao.own() / AO_STEP) << (2 * i));
+            for (i, v) in quad_vertices.iter_mut().enumerate() {
+                v.ao = VertexAo::Quad {
+                    levels,
+                    corner: i as u8,
+                };
             }
 
             let vertices_vec = if quad.transparent {
@@ -972,5 +1015,79 @@ mod ambient_tests {
         let lone = cells(|d| d == I32Vec3::zeros());
         assert_eq!(lone.ao_at(Vec3::new(1.0, 1.0, 0.0)), 255);
         assert_eq!(lone.ao_at(Vec3::new(1.2, -0.2, 1.1)), 255);
+    }
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    fn cell(regular: u8, sky: u8) -> CellLight {
+        Some([
+            LightLevel::from_intensity(regular),
+            LightLevel::from_intensity(sky),
+        ])
+    }
+
+    fn vertex(light: u8) -> Vertex {
+        Vertex {
+            lighting: LightLevel::from_intensity(light).raw(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unlit_cells_count_the_same_for_every_face_around_a_corner() {
+        // Where light ends: one of the 4 cells around the corner is lit, three hold no light.
+        // Each face around the corner has another of them in front of it.
+        let cells = [cell(1, 0), cell(0, 0), cell(0, 0), cell(0, 0)];
+        for base in 0..4 {
+            let [regular, sky] = blend_corner_light(
+                cells[base],
+                cells[(base + 1) % 4],
+                cells[(base + 3) % 4],
+                cells[(base + 2) % 4],
+            );
+            assert_eq!(regular, Vec3::from_element(0.25));
+            assert_eq!(sky, Vec3::zeros());
+        }
+    }
+
+    #[test]
+    fn cells_without_light_count_as_the_cell_in_front() {
+        // At the foot of a wall
+        let [regular, sky] = blend_corner_light(cell(8, 20), None, cell(8, 20), None);
+        assert_eq!(regular, Vec3::from_element(8.0));
+        assert_eq!(sky, Vec3::from_element(20.0));
+        // Light behind two walls does not reach the face
+        let [regular, _] = blend_corner_light(cell(8, 0), None, None, cell(31, 0));
+        assert_eq!(regular, Vec3::from_element(8.0));
+        // Past one wall it does
+        let [regular, _] = blend_corner_light(cell(8, 0), None, cell(8, 0), cell(16, 0));
+        assert_eq!(regular, Vec3::from_element(10.0));
+    }
+
+    #[test]
+    fn diagonal_runs_between_corners_with_similar_light() {
+        // Where light ends (one lit corner) and where it saturates (one darker corner), the
+        // diagonal does not go through the odd corner
+        for odd in 0..4 {
+            for (others, odd_light) in [(0, 1), (31, 30)] {
+                let mut quad = [vertex(others); 4];
+                quad[odd] = vertex(odd_light);
+                assert_eq!(diagonal_through_first_corner(&quad), odd == 1 || odd == 2);
+            }
+        }
+        // A ridge of light stays a ridge
+        let ridge = [vertex(5), vertex(4), vertex(4), vertex(5)];
+        assert!(diagonal_through_first_corner(&ridge));
+        // Equal light: the brighter (less occluded) diagonal
+        let mut occluded = [vertex(5); 4];
+        occluded[1].ao = VertexAo::Own(255);
+        occluded[2].ao = VertexAo::Own(255);
+        assert!(!diagonal_through_first_corner(&occluded));
+        occluded.swap(0, 1);
+        occluded.swap(2, 3);
+        assert!(diagonal_through_first_corner(&occluded));
     }
 }

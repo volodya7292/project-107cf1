@@ -7,6 +7,8 @@ A voxel game engine and sandbox built from scratch in Rust with a custom Vulkan 
 ### Rendering Engine
 - Custom Vulkan 1.3 rendering backend with modern GPU-driven techniques
 - Deferred shading with G-buffer
+- Sun and moon light with colors derived from the atmospheric sky model; day and night sky with a moon
+- Cascaded shadow maps, sharp at contact and softer with distance; sparkling materials
 - Bloom, tonemapping, and post-processing pipeline
 - GPU frustum culling and depth pyramid occlusion
 - MSDF-based text rendering
@@ -25,7 +27,8 @@ A voxel game engine and sandbox built from scratch in Rust with a custom Vulkan 
 - Climate-driven biomes with blended terrain, 3D caves and overhangs, depth-based material layers and trees
 - Rivers, ore pockets, boulders, plants and trees with light-filtering foliage; selectable world types
 - Procedural pixel-art block textures from node graphs, registered together with each block and turned at random per face
-- Block-based voxel world with 32³ cluster chunks
+- Block-based voxel world with 24³ cluster chunks
+- Day-night cycle: a 20-minute day, saved with the world
 - Dynamic lighting with light propagation
 - Liquid simulation with flow dynamics
 - Structure generation system (caves, buildings, etc.)
