@@ -555,7 +555,7 @@ impl BlockRng {
 }
 
 /// Places `count` quads of `scatter` in the block at `pos`: every block gets its own positions,
-/// turns, tilts and sizes. Corners deep in foliage or next to solid blocks get darker.
+/// turns, tilts and sizes; their pixels are as large as those of the blocks. Corners deep in foliage or next to solid blocks get darker.
 fn gen_scattered_quads(
     accessor: &ClusterNeighbourhoodAccessor,
     ambient: &AmbientCells,
@@ -598,10 +598,15 @@ fn gen_scattered_quads(
             );
         }
 
-        // Each quad shows the texture mirrored differently
-        let flips = rng.next();
-        let (u0, u1) = if flips & 1 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
-        let (v0, v1) = if flips & 2 == 0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        // The middle of the texture, as much as fits the quad at the pixel size of the blocks.
+        // Mirrored only sideways: the light stays on top
+        let reach = half * scatter.uv_per_block;
+        let (u0, u1) = if rng.next() & 1 == 0 {
+            (0.5 - reach, 0.5 + reach)
+        } else {
+            (0.5 + reach, 0.5 - reach)
+        };
+        let (v0, v1) = (0.5 - reach, 0.5 + reach);
 
         // Strip order: top-left, bottom-left, top-right, bottom-right
         let corners = [

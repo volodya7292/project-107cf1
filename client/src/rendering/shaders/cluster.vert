@@ -3,10 +3,7 @@
 #define ENGINE_VERTEX_SHADER
 #include "../../../engine/shaders/object3d.glsl"
 #include "liquid_wave.glsl"
-
-#define CLUSTER_SIZE 24
-// Positions cover the cluster plus a margin, so block models may reach outside their block
-#define POSITION_MARGIN 1.0
+#include "vertex_packing.h"
 
 layout(location = 0) in uvec4 inPack1;
 layout(location = 1) in uint inPack2;
@@ -52,11 +49,11 @@ vec3 decodeLight(uint rawLight) {
 
 void main() {
     vec3 inPosition = vec3(uvec3((inPack1[0] >> 16) & 0xffffu, (inPack1[0]) & 0xffffu, (inPack1[1] >> 16) & 0xffffu));
-    inPosition = inPosition / 65535.0 * (CLUSTER_SIZE + 2.0 * POSITION_MARGIN) - POSITION_MARGIN;
+    inPosition = inPosition / float(POSITION_STEPS_PER_BLOCK) - float(POSITION_MARGIN);
     vec3 inNormal = vec3(uvec3((inPack1[1] >> 8) & 0xffu, inPack1[1] & 0xffu, (inPack1[2] >> 24) & 0xffu));
     inNormal = inNormal / 254.0 * 2.0 - 1.0;
     vec2 inTexUV = vec2(uvec2((inPack1[3] >> 16) & 0xffffu, inPack1[3] & 0xffffu));
-    inTexUV = inTexUV / 65535.0 * 64.0;
+    inTexUV = inTexUV / float(TEX_UV_STEPS_PER_UNIT);
     float inAO = float((inPack1[2] >> 16) & 0xffu) / 255.0;
     uint inMaterialId = inPack1[2] & 0xffffu;
 

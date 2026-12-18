@@ -4,6 +4,7 @@
 //!
 //! Neighbours wrap around the tile, like the texture does on a face.
 
+use super::graph::{mix, unit};
 use super::{TextureImage, hsv_to_rgb, rgb_to_hsv};
 
 /// Pieces of shadow edge shorter than this many pixels are left out.
@@ -214,9 +215,53 @@ pub(super) fn shadow_edges(image: &mut TextureImage, covered: &[bool]) {
     }
 }
 
+/// Brightness range of grain at full amount, as in Pixelhain's "Körnung": at 10 % a pixel is
+/// up to 6.4 lighter or darker (of 255).
+const GRAIN_RANGE: f32 = 64.0;
+/// Grain moves pixels by whole shades of this size, so the colors stay flat. About the step
+/// between neighbouring colors after Pixelhain reduces a tile to 16 colors.
+const GRAIN_STEP: f32 = 6.0;
+
+/// Fine grain like Pixelhain's "Körnung" at `amount` (0.1 is 10 %): every opaque pixel gets a
+/// random brightness offset (triangular, up to `amount * GRAIN_RANGE`), rounded to whole
+/// [`GRAIN_STEP`]s. At 10 % about a quarter of the pixels turn one shade lighter or darker;
+/// with `lighten` only lighter (sparkle on snow). The only intended single pixels: one shade
+/// is too faint to read as a speck.
+pub(super) fn grain(image: &mut TextureImage, amount: f32, lighten: bool, seed: u64) {
+    let range = amount * GRAIN_RANGE;
+    for (i, px) in image.rgba.chunks_exact_mut(4).enumerate() {
+        if px[3] == 0 {
+            continue;
+        }
+        let h = mix(seed, i as u64);
+        let offset = (unit(h) + unit(mix(h, 1)) - 1.0) * range;
+        let shift = (offset / GRAIN_STEP).round() * GRAIN_STEP;
+        let shift = if lighten { shift.abs() } else { shift };
+        for c in &mut px[..3] {
+            *c = (*c as f32 + shift).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grain_moves_some_pixels_by_one_shade() {
+        let mut img = image(&["gggggggg"; 8]);
+        img.rgba[3] = 0;
+        grain(&mut img, 0.1, false, 3);
+        let shifts: Vec<i32> = img
+            .rgba
+            .chunks_exact(4)
+            .map(|px| px[1] as i32 - GREEN[1] as i32)
+            .collect();
+        assert_eq!(img.rgba[..3], GREEN, "transparent pixels keep their color");
+        assert!(shifts.iter().all(|s| [-6, 0, 6].contains(s)), "{shifts:?}");
+        let moved = shifts.iter().filter(|s| **s != 0).count();
+        assert!((5..=30).contains(&moved), "{moved} of 64 moved");
+    }
 
     const GREEN: [u8; 3] = [40, 120, 30];
     const LIGHT: [u8; 3] = [80, 160, 60];

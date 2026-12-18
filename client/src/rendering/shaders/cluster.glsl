@@ -96,8 +96,10 @@ void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sample
     if (mat.diffuse_tex_id == uint(-1)) {
         sampled_mat.diffuse = mat.diffuse;
     } else if ((mat.flags & MATERIAL_FLAG_UV_MAPPED) != 0u) {
-        // Pixel art and sprites: one texture per quad, no anti-tiling
-        sampled_mat.diffuse = textureAtlas(albedoAtlas, info.tex_atlas_info.x, coord, mat.diffuse_tex_id);
+        // Pixel art and sprites: one texture per quad, no anti-tiling. Its UVs lie within 0..1, and the
+        // edges of the quad must not wrap to the other side of the texture in `textureAtlas`
+        vec2 inside = clamp(coord, 0.0, 0.99999);
+        sampled_mat.diffuse = textureAtlas(albedoAtlas, info.tex_atlas_info.x, inside, mat.diffuse_tex_id);
     } else if (dist < 42.0) {
         sampled_mat.diffuse = textureNoTile(albedoAtlas, info.tex_atlas_info.x, triplan_coord2, mat.diffuse_tex_id);
     } else {

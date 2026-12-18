@@ -17,6 +17,14 @@ fn main() {
         .and_then(|p| p.parent())
         .expect("failed to locate cargo profile directory from OUT_DIR");
 
+    // Constants shared by the shaders and the client
+    bindgen::Builder::default()
+        .header("src/rendering/shaders/vertex_packing.h")
+        .generate()
+        .expect("failed to read vertex_packing.h")
+        .write_to_file(out_dir.join("vertex_packing.rs"))
+        .unwrap();
+
     common::shader_compiler::compile_shader_bundles(
         Path::new("src/rendering/shaders"),
         Path::new("res/shaders"),

@@ -13,7 +13,7 @@
 //! ```
 
 use common::types::HashMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Mul, Sub};
 use std::sync::Arc;
 
@@ -51,6 +51,16 @@ pub enum CellOutput {
     BorderDistance,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum LumpOutput {
+    /// Shaded tone steps: 1 highlight, 0 body, -1 shadow side, plus the lump's own offset of one
+    /// step at most; -1 in the gaps and at most -2 in the crevice below and left of a lump's
+    /// neighbour.
+    Tone,
+    /// A random value per lump in `[-0.5, 0.5]`, -1 in the gaps.
+    Id,
+}
+
 #[derive(Debug)]
 enum Node {
     // Sources covering every pixel
@@ -74,6 +84,10 @@ enum Node {
         vertical: bool,
         wobble: f32,
     },
+    Ripples {
+        count: u32,
+        wobble: f32,
+    },
     Rings {
         count: f32,
         wobble: f32,
@@ -85,6 +99,16 @@ enum Node {
         layout: u32,
         cells: (u32, u32),
         output: CellOutput,
+    },
+    Lumps {
+        layout: u32,
+        grid: u32,
+        size: (f32, f32),
+        output: LumpOutput,
+    },
+    Stones {
+        layout: u32,
+        count: u32,
     },
     // Sparse sources
     Scatter {
@@ -301,6 +325,14 @@ pub fn waves(count: u32, vertical: bool, wobble: f32) -> Tex {
     })
 }
 
+/// Ripples in `[-0.5, 0.5]`: patches of sine waves, `count` per tile, running in three directions
+/// a third of a turn apart; which direction shows changes across the tile, so no direction
+/// dominates. `wobble` shifts their phase by up to that many periods.
+pub fn ripples(count: u32, wobble: f32) -> Tex {
+    assert!(count >= 2);
+    Tex::new(Node::Ripples { count, wobble })
+}
+
 /// Concentric rings in `[-0.5, 0.5]` around the middle of the tile. Not periodic.
 pub fn rings(count: f32, wobble: f32) -> Tex {
     Tex::new(Node::Rings { count, wobble })
@@ -321,7 +353,34 @@ pub fn cells(layout: u32, cells: (u32, u32), output: CellOutput) -> Tex {
     })
 }
 
-/// Draws `per_256` stamps per 16x16 pixels at random positions. Sparse.
+/// Rounded, slightly irregular lumps lit from the top left, one per cell of a `grid` x `grid`
+/// raster at a random spot in it, so they spread evenly and the tiling shows no clusters or
+/// holes. Lumps are `size.0..=size.1` pixels wide, a little flatter than wide, and lie over each
+/// other in random order. Nodes with the same `layout`, grid and size share their lumps. Covers
+/// only the lumps, so small ones work as a sparse layer (nuggets, pebbles).
+pub fn lumps(layout: u32, grid: u32, size: (f32, f32), output: LumpOutput) -> Tex {
+    assert!(grid >= 1 && size.0 > 0.0 && size.0 <= size.1);
+    Tex::new(Node::Lumps {
+        layout,
+        grid,
+        size,
+        output,
+    })
+}
+
+/// Cobblestones, `count` x `count` per tile in staggered rows, packed without gaps. Each stone is
+/// a rounded square, turned by up to 40 degrees and of its own height, so joints run in changing
+/// directions, and bent by noise. A bevel is lit from the top left. Tone steps: -4 in the
+/// joints, 1..3 on the lit rim and -3 on the shadowed rim, 0..2 on the inner rim against -2, and
+/// -1..1 on the face; each stone is one of three brightnesses. Nodes with the same `layout` and
+/// count share their stones.
+pub fn stones(layout: u32, count: u32) -> Tex {
+    assert!(count >= 1);
+    Tex::new(Node::Stones { layout, count })
+}
+
+/// Draws `per_256` stamps per 16x16 pixels, spread evenly: each at a random spot in its own cell
+/// of a raster, so there are no clusters or empty stretches that would show the tiling. Sparse.
 pub fn scatter(per_256: f32, stamp: Stamp) -> Tex {
     Tex::new(Node::Scatter { per_256, stamp })
 }
@@ -361,8 +420,9 @@ pub fn disc(center: (f32, f32), radius: f32, petals: u32) -> Tex {
 /// A spray of `count` separate leaves radiating from the middle of the tile, denser towards the
 /// middle and ragged at the rim; the corners of the tile stay empty. Leaves are round-ended,
 /// `length` pixels long and `slenderness` times as wide (0.45: broad leaves, 0.2: needles). `spread` is the radius
-/// of the spray as a fraction of half the tile. Each leaf has its own tone with a darker lower
-/// half; later leaves lie over earlier ones. Sparse, not periodic.
+/// of the spray as a fraction of half the tile; no leaf reaches past it. Each leaf has its own tone, lit from the top left:
+/// a light edge on that side, a dark one on the other; later leaves lie over earlier ones.
+/// Sparse, not periodic.
 pub fn leaves(count: u32, length: (f32, f32), slenderness: f32, spread: f32) -> Tex {
     assert!(length.0 > 0.0 && length.0 <= length.1 && slenderness > 0.0);
     Tex::new(Node::Leaves {
@@ -455,7 +515,8 @@ pub(crate) fn mix(seed: u64, value: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn unit(h: u64) -> f32 {
+/// A hash as a number in `[0, 1)`.
+pub(super) fn unit(h: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
@@ -555,6 +616,164 @@ fn cell_field(n: usize, cells: (u32, u32), output: CellOutput, seed: u64) -> Fie
     })
 }
 
+/// See [`stones`].
+fn stone_field(n: usize, count: u32, seed: u64) -> Field {
+    // Lengths are given for 32 pixels per tile
+    let (nf, px) = (n as f32, n as f32 / 32.0);
+    let mut rng = Rng(seed);
+    let cell = nf / count as f32;
+    let mut stones = Vec::with_capacity((count * count) as usize);
+    for j in 0..count {
+        for i in 0..count {
+            // Every other row is shifted, so joints do not line up into a grid
+            let x = (i as f32 + 0.8 * rng.unit() + 0.45 * (j % 2) as f32) * cell;
+            let y = (j as f32 + 0.75 * rng.unit()) * cell;
+            let brightness = rng.int(0, 2) as f32;
+            let turn = rng.range(-1.0, 1.0) * 40f32.to_radians();
+            // A little flatter than wide, each stone by its own amount
+            let flat = 1.16 * rng.range(0.8, 1.2);
+            stones.push((x, y, brightness, turn.sin_cos(), flat));
+        }
+    }
+
+    // Two periodic noises each, fine and coarse, bend the outlines; a finer one breaks up the
+    // straight stretches that are left
+    const COARSE: f32 = 0.38;
+    let gain = 1.0 / COARSE.hypot(1.0 - COARSE);
+    let (bend_x, bend_y, wobble_x, wobble_y) = (mix(seed, 1), mix(seed, 2), mix(seed, 3), mix(seed, 4));
+    let wobble = |u: f32, v: f32, seed: u64| (value_noise(u, v, 8, 8, seed) * 2.0 - 1.0) * px;
+    let bend = |u: f32, v: f32, fine: u32, coarse: u32, seed: u64| {
+        let fine = value_noise(u, v, fine, fine, seed) * 2.0 - 1.0;
+        let coarse = value_noise(u, v, coarse, coarse, mix(seed, 1)) * 2.0 - 1.0;
+        gain * ((1.0 - COARSE) * fine + COARSE * coarse)
+    };
+    // Shortest offset around the tile
+    let wrap = |d: f32| (d + nf * 0.5).rem_euclid(nf) - nf * 0.5;
+
+    Field::full(n, |x, y| {
+        let (u, v) = (x as f32 / nf, y as f32 / nf);
+        let sx = x as f32 + bend(u, v, 5, 2, bend_x) * 1.8 * px + wobble(u, v, wobble_x);
+        let sy = y as f32 + bend(u, v, 10, 4, bend_y) * 1.25 * px + wobble(u, v, wobble_y);
+        // Nearest stone: (distance, brightness, offset from its middle); distance to the next one
+        let (mut first, mut next) = ((f32::MAX, 0.0, 0.0, 0.0), f32::MAX);
+        for &(cx, cy, brightness, (sin, cos), flat) in &stones {
+            let (dx, dy) = (wrap(sx - cx), wrap(sy - cy));
+            // Between a square and a circle, in the stone's own turn
+            let (a, b) = ((dx * cos + dy * sin).abs(), (dy * cos - dx * sin).abs() * flat);
+            let d = a.max(b) * 0.58 + a.hypot(b) * 0.42;
+            if d < first.0 {
+                next = first.0;
+                first = (d, brightness, dx, dy);
+            } else if d < next {
+                next = d;
+            }
+        }
+
+        let (_, brightness, dx, dy) = first;
+        let rim = (next - first.0) / px;
+        let lit = dy + dx * 0.5 < 0.0;
+        let step = if rim < 0.65 {
+            0.0
+        } else if rim < 1.6 {
+            if lit { 5.0 + brightness } else { 1.0 }
+        } else if rim < 2.6 {
+            if lit { 4.0 + brightness } else { 2.0 }
+        } else {
+            3.0 + brightness
+        };
+        step - 4.0
+    })
+}
+
+/// See [`lumps`].
+fn lump_field(n: usize, grid: u32, size: (f32, f32), output: LumpOutput, seed: u64) -> Field {
+    const NO_LUMP: usize = usize::MAX;
+    let light = {
+        let (x, y, z) = (-1.0f32, -1.0f32, 1.3f32);
+        let len = (x * x + y * y + z * z).sqrt();
+        (x / len, y / len, z / len)
+    };
+    let mut rng = Rng(seed);
+    let cell = n as f32 / grid as f32;
+
+    // Random drawing order, so no direction of overlap repeats
+    let count = (grid * grid) as usize;
+    let mut order: Vec<usize> = (0..count).collect();
+    for i in (1..count).rev() {
+        order.swap(i, rng.int(0, i as u32) as usize);
+    }
+
+    let mut owner = vec![NO_LUMP; n * n];
+    let mut shade = vec![-1.0f32; n * n];
+    let mut ids = vec![0.0f32; count];
+    for (lump, c) in order.into_iter().enumerate() {
+        let (gx, gy) = ((c as u32 % grid) as f32, (c as u32 / grid) as f32);
+        let (cx, cy) = ((gx + rng.unit()) * cell, (gy + rng.unit()) * cell);
+        let radius = rng.range(size.0, size.1) * 0.5;
+        let (rx, ry) = (radius * rng.range(1.0, 1.3), radius * rng.range(0.75, 0.95));
+        let (phase_2, phase_3) = (rng.range(0.0, TAU), rng.range(0.0, TAU));
+        let wobble = rng.range(0.05, 0.2);
+        // Most lumps keep the middle tone, a few lie a step lower or higher; more would stand out
+        // as landmarks that show the tiling
+        let offset = [-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0][rng.int(0, 7) as usize];
+        ids[lump] = rng.unit() - 0.5;
+
+        let reach = (rx * 1.3).ceil() as i64 + 2;
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let (x, y) = (cx.floor() as i64 + dx, cy.floor() as i64 + dy);
+                let (ox, oy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let angle = oy.atan2(ox);
+                let edge =
+                    1.0 + wobble * ((2.0 * angle + phase_2).sin() + 0.6 * (3.0 * angle + phase_3).sin());
+                let (u, v) = (ox / rx / edge, oy / ry / edge);
+                let d2 = u * u + v * v;
+                if d2 > 1.0 {
+                    continue;
+                }
+                // Normal of a dome over the lump
+                let (nx, ny, nz) = (u, v, (1.0 - d2).sqrt() * 1.6);
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                let lit = (nx * light.0 + ny * light.1 + nz * light.2) / len;
+                let step = if lit > 0.86 {
+                    1.0
+                } else if lit > 0.45 {
+                    0.0
+                } else {
+                    -1.0
+                };
+                let i = y.rem_euclid(n as i64) as usize * n + x.rem_euclid(n as i64) as usize;
+                owner[i] = lump;
+                shade[i] = step + offset;
+            }
+        }
+    }
+
+    let mut field = Field::full(n, |x, y| {
+        let i = y * n + x;
+        let above = owner[(y + n - 1) % n * n + x];
+        let left = owner[y * n + (x + n - 1) % n];
+        match output {
+            LumpOutput::Id if owner[i] == NO_LUMP => -1.0,
+            LumpOutput::Id => ids[owner[i]],
+            LumpOutput::Tone => {
+                // A neighbouring lump above or to the left casts a crevice
+                let crevice = (above != NO_LUMP && above != owner[i])
+                    || (left != NO_LUMP && left != owner[i] && above != owner[i]);
+                if crevice {
+                    (shade[i] - 1.0).min(-2.0)
+                } else {
+                    shade[i]
+                }
+            }
+        }
+    });
+    for (coverage, owner) in field.coverage.iter_mut().zip(&owner) {
+        *coverage = (*owner != NO_LUMP) as u8 as f32;
+    }
+    field
+}
+
 /// Evaluates the nodes of one texture. Shared nodes are evaluated once.
 pub(super) struct Evaluator {
     n: usize,
@@ -646,6 +865,29 @@ impl Evaluator {
                     0.5 * ((across * *count as f32 + phase) * TAU).sin()
                 })
             }
+            Node::Ripples { count, wobble } => {
+                let seed = self.next_seed();
+                let first = Rng(seed).range(0.0, PI);
+                // Whole wave numbers on both axes keep the waves periodic
+                let trains = [0.0, 1.0, 2.0].map(|i| {
+                    let (sin, cos) = (first + i * PI / 3.0).sin_cos();
+                    ((cos * *count as f32).round(), (sin * *count as f32).round())
+                });
+                Field::full(n, |x, y| {
+                    let (u, v) = uv(x, y);
+                    let phase = (fractal_noise(u, v, (3, 3), 1, seed) - 0.5) * 2.0 * wobble;
+                    // Each direction holds a patch where its own noise is highest
+                    let weights =
+                        [0u64, 1, 2].map(|i| (value_noise(u, v, 4, 4, mix(seed, 10 + i)) * 40.0).exp());
+                    let total: f32 = weights.iter().sum();
+                    let wave: f32 = trains
+                        .iter()
+                        .zip(weights)
+                        .map(|(&(kx, ky), w)| w * ((kx * u + ky * v + phase) * TAU).sin())
+                        .sum();
+                    0.5 * wave / total
+                })
+            }
             Node::Rings { count, wobble } => {
                 let seed = self.next_seed();
                 Field::full(n, |x, y| {
@@ -667,12 +909,36 @@ impl Evaluator {
                 let seed = mix(mix(self.seed, 0xce11), *layout as u64);
                 cell_field(n, *cells, *output, seed)
             }
+            Node::Lumps {
+                layout,
+                grid,
+                size,
+                output,
+            } => {
+                let seed = mix(mix(self.seed, 0x1a3b), *layout as u64);
+                lump_field(n, *grid, *size, *output, seed)
+            }
+            Node::Stones { layout, count } => {
+                let seed = mix(mix(self.seed, 0x5701), *layout as u64);
+                stone_field(n, *count, seed)
+            }
             Node::Scatter { per_256, stamp } => {
                 let mut rng = Rng(self.next_seed());
                 let mut field = Field::empty(n);
                 let count = (per_256 * (n * n) as f32 / 256.0).round() as u32;
-                for _ in 0..count {
-                    let (x, y) = (rng.int(0, n as u32 - 1) as i64, rng.int(0, n as u32 - 1) as i64);
+                // Raster with at least `count` cells; the stamps take random ones of them
+                let side = (count as f32).sqrt().ceil().max(1.0) as u32;
+                let mut cells: Vec<u32> = (0..side * side).collect();
+                for i in (1..cells.len()).rev() {
+                    cells.swap(i, rng.int(0, i as u32) as usize);
+                }
+                let cell = n as f32 / side as f32;
+                for &c in cells.iter().take(count as usize) {
+                    let (gx, gy) = ((c % side) as f32, (c / side) as f32);
+                    let (x, y) = (
+                        ((gx + rng.unit()) * cell).floor() as i64,
+                        ((gy + rng.unit()) * cell).floor() as i64,
+                    );
                     match stamp {
                         Stamp::Pixels(pixels) => {
                             for (dx, dy, value, chance) in pixels {
@@ -790,8 +1056,9 @@ impl Evaluator {
                 let mut rng = Rng(self.next_seed());
                 let mut field = Field::empty(n);
                 for _ in 0..*count {
-                    // The exponent crowds the leaves towards the middle
-                    let distance = rng.unit().powf(0.75) * spread * nf * 0.5;
+                    let half_length = rng.range(length.0, length.1) * 0.5;
+                    // The exponent crowds the leaves towards the middle; whole leaves stay inside
+                    let distance = rng.unit().powf(0.75) * (spread * nf * 0.5 - half_length).max(0.0);
                     let direction = rng.range(0.0, TAU);
                     let (cx, cy) = (
                         nf * 0.5 + distance * direction.cos(),
@@ -799,7 +1066,6 @@ impl Evaluator {
                     );
                     // Leaves point outwards, give or take
                     let angle = direction + rng.range(-0.9, 0.9);
-                    let half_length = rng.range(length.0, length.1) * 0.5;
                     let half_width = (half_length * slenderness).max(0.6);
                     let tone = rng.range(-1.4, 1.4).round();
 
@@ -814,7 +1080,21 @@ impl Evaluator {
                             if along.abs() > 1.0 || across.abs() > half_width * (1.0 - along * along).sqrt() {
                                 continue;
                             }
-                            let shade = if across > half_width * 0.15 { -1.0 } else { 0.0 };
+                            // Lit from the top left like a slightly curved blade: normal across
+                            // the leaf, turned into the tile
+                            let (nu, nv) = (along * 0.4, across / half_width);
+                            let (nx, ny) = (
+                                nu * angle.cos() - nv * angle.sin(),
+                                nu * angle.sin() + nv * angle.cos(),
+                            );
+                            let lit = -(nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
+                            let shade = if lit > 0.5 {
+                                1.0
+                            } else if lit < -0.25 {
+                                -1.0
+                            } else {
+                                0.0
+                            };
                             field.set_clipped(n, x, y, tone + shade);
                         }
                     }

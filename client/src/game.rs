@@ -389,7 +389,7 @@ impl MainApp {
                                 threshold: main_renderer::CUTOUT_ALPHA_THRESHOLD,
                             }
                         } else {
-                            Mipmaps::Filtered
+                            Mipmaps::Box
                         };
                         // Generated images are sRGB, the atlases hold linear values
                         let rgba = if ty.is_srgb() {

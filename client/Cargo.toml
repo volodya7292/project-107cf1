@@ -25,5 +25,6 @@ serde = { workspace = true }
 serde_yaml = { workspace = true }
 
 [build-dependencies]
+bindgen = { workspace = true }
 common = { path = "../common" }
 shader_ids = { path = "engine/shader_ids" }

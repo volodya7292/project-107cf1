@@ -8,8 +8,13 @@
 
 mod finish;
 pub mod graph;
+#[cfg(test)]
+pub(crate) mod perception;
 
 use graph::{Evaluator, Tex};
+
+/// Texture pixels along one block: every surface in the world shows pixels of the same size.
+pub const TEXELS_PER_BLOCK: u32 = 32;
 
 /// How a texture may be turned on a block face. Random orientations hide the tiling.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -153,6 +158,8 @@ pub struct TextureRecipe {
     resolution: u32,
     palette: Palette,
     tone: Tex,
+    /// Other palettes for the same tones where their mask covers; later ones win.
+    tints: Vec<(Palette, Tex)>,
     /// Opaque only where all of these cover.
     visible: Vec<Tex>,
     /// Transparent where any of these covers.
@@ -163,6 +170,8 @@ pub struct TextureRecipe {
     shadow_edges: Option<Tex>,
     /// Whether the outline is smoothed; see [`TextureRecipe::smooth_outline`].
     smooth_outline: bool,
+    /// Amount of grain and whether it only lightens; see [`TextureRecipe::grained`].
+    grain: (f32, bool),
 }
 
 impl TextureRecipe {
@@ -174,17 +183,27 @@ impl TextureRecipe {
             resolution,
             palette,
             tone: tone.into(),
+            tints: Vec::new(),
             visible: Vec::new(),
             hidden: Vec::new(),
             overlays: Vec::new(),
             orientation: Orientation::Fixed,
             shadow_edges: None,
             smooth_outline: false,
+            grain: (0.0, false),
         }
     }
 
     pub fn resolution(&self) -> u32 {
         self.resolution
+    }
+
+    /// Draws the tones with `palette` instead where `mask` covers: color variation within one
+    /// layer, along shapes of the tone graph. Pass nodes of the tone graph to line up with its
+    /// shapes; overlays have graphs of their own. Later tints win.
+    pub fn tinted(mut self, palette: Palette, mask: impl Into<Tex>) -> Self {
+        self.tints.push((palette, mask.into()));
+        self
     }
 
     /// Makes every pixel transparent that `mask` does not cover (sprites, overlays).
@@ -234,8 +253,22 @@ impl TextureRecipe {
         self
     }
 
+    /// Adds fine grain over the finished texture, like Pixelhain's "Körnung" at `amount`
+    /// (0.1 is 10 %). Only the recipe that is rendered counts, not its overlays.
+    pub fn grained(mut self, amount: f32) -> Self {
+        self.grain = (amount, false);
+        self
+    }
+
+    /// Grain like [`TextureRecipe::grained`] that only lightens: sparkle on bright materials,
+    /// where darker grain looks like dirt.
+    pub fn lightly_grained(mut self, amount: f32) -> Self {
+        self.grain = (amount, true);
+        self
+    }
+
     /// Renders at the recipe's resolution. `seed` varies the details, not the look.
-    /// The result has no lone pixels; see [`finish`].
+    /// The result has no lone pixels apart from grain; see [`finish`].
     pub fn render(&self, seed: u64) -> TextureImage {
         let mut evaluator = Evaluator::new(self.resolution, seed);
         let mut image = self.render_layers(&mut evaluator, seed);
@@ -246,6 +279,9 @@ impl TextureRecipe {
         if let Some(mask) = &self.shadow_edges {
             let covered: Vec<bool> = evaluator.eval(mask).coverage.iter().map(|c| *c > 0.5).collect();
             finish::shadow_edges(&mut image, &covered);
+        }
+        if self.grain.0 > 0.0 {
+            finish::grain(&mut image, self.grain.0, self.grain.1, graph::mix(seed, 0x6a41));
         }
         image
     }
@@ -269,9 +305,19 @@ impl TextureRecipe {
             }
         }
 
+        let mut palette = vec![&self.palette; n * n];
+        for (tint, mask) in &self.tints {
+            let field = evaluator.eval(mask);
+            for i in 0..n * n {
+                if field.coverage[i] > 0.5 {
+                    palette[i] = tint;
+                }
+            }
+        }
+
         let mut rgba = Vec::with_capacity(n * n * 4);
         for i in 0..n * n {
-            rgba.extend_from_slice(&self.palette.color(tone.value[i]));
+            rgba.extend_from_slice(&palette[i].color(tone.value[i]));
             rgba.push(if opaque[i] { 255 } else { 0 });
         }
 
@@ -320,6 +366,10 @@ mod tests {
                 "cell borders",
                 t::cells(0, (4, 4), t::CellOutput::BorderDistance) * 0.1,
             ),
+            ("lumps", t::lumps(0, 5, (7.0, 11.0), t::LumpOutput::Tone) * 0.15),
+            ("lump ids", t::lumps(0, 5, (7.0, 11.0), t::LumpOutput::Id)),
+            ("stones", t::stones(0, 4) * 0.1),
+            ("ripples", t::ripples(5, 0.3)),
             ("pixels", t::scatter(20.0, t::Stamp::pixel(0.5))),
             ("lines", t::scatter(6.0, line)),
             (
@@ -367,6 +417,22 @@ mod tests {
 
         let different = gray(t::grain() - t::grain()).render(1);
         assert!(different.rgba.chunks_exact(4).any(|p| p[0] != different.rgba[0]));
+    }
+
+    #[test]
+    fn tints_recolor_the_same_tones_where_their_mask_covers() {
+        let base = Palette::colors(&[0x000000, 0x404040, 0x808080]);
+        let tint = Palette::colors(&[0x400000, 0x804040, 0xc08080]);
+        let tone = t::ramp(false) * 2.0;
+        let img = TextureRecipe::new(8, base.clone(), tone.clone())
+            .tinted(tint.clone(), t::ramp(true).above(0.0))
+            .render(0);
+        let px = |x: usize, y: usize| img.rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
+        for x in 0..8 {
+            let t = (((x as f32 + 0.5) / 8.0 - 0.5) * 2.0).round();
+            assert_eq!(px(x, 0), base.color(t).to_vec(), "upper half keeps the palette");
+            assert_eq!(px(x, 7), tint.color(t).to_vec(), "lower half is tinted");
+        }
     }
 
     #[test]

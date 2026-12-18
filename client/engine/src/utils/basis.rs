@@ -5,8 +5,10 @@ use basis_universal::{BasisTextureFormat, ColorSpace, Compressor, CompressorPara
 /// How the mip chain of an encoded texture is made.
 #[derive(Copy, Clone, Debug)]
 pub enum Mipmaps {
-    /// The encoder's own filter.
-    Filtered,
+    /// 2x2 box filter of the stored values. Exact for pixel art upscaled by a power of two: every
+    /// texel stays one color down to its own size. (The encoder's own filter, Kaiser, rings around
+    /// the texel edges.)
+    Box,
     /// For alpha-tested textures, which otherwise thin out with distance: 2x2 box filter of the
     /// stored values, colors weighted by alpha, and each level's alpha scaled so that the share of
     /// texels reaching `threshold` (in 0..=1) stays that of the full-size image.
@@ -31,9 +33,13 @@ pub fn encode_rgba_to_basis(size: u32, rgba: &[u8], srgb: bool, mipmaps: Mipmaps
     });
     params.source_image_mut(0).init(rgba, size, size, 4);
     match mipmaps {
-        Mipmaps::Filtered => {
-            params.set_generate_mipmaps(true);
-            params.set_mipmap_smallest_dimension(1);
+        Mipmaps::Box => {
+            // Source mipmap images start at level 1
+            for (i, (level_size, level)) in box_mips(size, rgba).iter().enumerate() {
+                params
+                    .source_mipmap_image_mut(0, i as u32)
+                    .init(level, *level_size, *level_size, 4);
+            }
         }
         Mipmaps::PreserveAlphaCoverage { threshold } => {
             // Source mipmap images start at level 1
@@ -53,6 +59,31 @@ pub fn encode_rgba_to_basis(size: u32, rgba: &[u8], srgb: bool, mipmaps: Mipmaps
         compressor.process().unwrap();
     }
     compressor.basis_file().to_vec()
+}
+
+/// Mip levels 1.. (down to 1x1) of a square RGBA8 image as `(size, rgba)`, see [`Mipmaps::Box`].
+fn box_mips(size: u32, rgba: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut levels: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut n = size as usize;
+    while n > 1 {
+        let src = levels.last().map_or(rgba, |(_, level)| level.as_slice());
+        let half = n / 2;
+        let mut level = Vec::with_capacity(half * half * 4);
+        for y in 0..half {
+            for x in 0..half {
+                for c in 0..4 {
+                    let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                        .iter()
+                        .map(|(dx, dy)| src[((2 * y + dy) * n + 2 * x + dx) * 4 + c] as u32)
+                        .sum();
+                    level.push(((sum + 2) / 4) as u8);
+                }
+            }
+        }
+        levels.push((half as u32, level));
+        n = half;
+    }
+    levels
 }
 
 /// Mip levels 1.. (down to 1x1) of a square RGBA8 image as `(size, rgba)`, see
@@ -149,10 +180,7 @@ mod tests {
             .flat_map(|i| [(i % size) as u8, (i / size) as u8, 128, (i % 251) as u8])
             .collect();
 
-        for mipmaps in [
-            Mipmaps::Filtered,
-            Mipmaps::PreserveAlphaCoverage { threshold: 0.5 },
-        ] {
+        for mipmaps in [Mipmaps::Box, Mipmaps::PreserveAlphaCoverage { threshold: 0.5 }] {
             let basis = encode_rgba_to_basis(size, &rgba, true, mipmaps);
 
             let mut t = Transcoder::new();
@@ -180,6 +208,36 @@ mod tests {
                 assert!(data.len() >= blocks * 16, "{mipmaps:?} level {level}");
             }
             t.end_transcoding();
+        }
+    }
+
+    #[test]
+    fn box_mips_keep_upscaled_pixels_exact() {
+        // 4x4 pixels of random colors, upscaled 8 times
+        let mut seed = 777u32;
+        let pixels: Vec<[u8; 4]> = (0..16)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255]
+            })
+            .collect();
+        let size = 32usize;
+        let rgba: Vec<u8> = (0..size * size)
+            .flat_map(|i| pixels[(i / size / 8) * 4 + i % size / 8])
+            .collect();
+        for (level_size, level) in box_mips(size as u32, &rgba) {
+            if level_size < 4 {
+                break;
+            }
+            let factor = level_size as usize / 4;
+            for (i, px) in level.chunks_exact(4).enumerate() {
+                let (x, y) = (i % level_size as usize, i / level_size as usize);
+                assert_eq!(
+                    px,
+                    pixels[(y / factor) * 4 + x / factor],
+                    "level {level_size}, ({x}, {y})"
+                );
+            }
         }
     }
 

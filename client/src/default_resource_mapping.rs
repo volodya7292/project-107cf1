@@ -6,6 +6,7 @@ use crate::rendering::ui::image::ImageSource;
 use crate::resource_mapping::ResourceMapping;
 use base::main_registry::MainRegistry;
 use base::overworld::facing::Facing;
+use base::procedural_texture::TEXELS_PER_BLOCK;
 use base::registry::Registry;
 use common::glm::Vec4;
 use common::resource_file::BufferedResourceReader;
@@ -72,9 +73,13 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
         }
 
         // Blocks with holes keep the faces between each other, otherwise they look hollow
-        let scatter = appearance.scatter.map(|layout| TexturedScatter {
-            layout,
-            material_id: materials[appearance.texture_index(None)] as u32,
+        let scatter = appearance.scatter.map(|layout| {
+            let inner = appearance.texture_index(None);
+            TexturedScatter {
+                layout,
+                material_id: materials[inner] as u32,
+                uv_per_block: TEXELS_PER_BLOCK as f32 / appearance.textures()[inner].resolution() as f32,
+            }
         });
         let textured_model = TexturedBlockModel::new(model, &quad_materials, map)
             .with_merge(!has_holes)

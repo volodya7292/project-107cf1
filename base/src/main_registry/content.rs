@@ -2,12 +2,16 @@
 
 use crate::overworld::block::BlockBuilder;
 use crate::overworld::block_appearance::{BlockAppearance, QuadScatter};
-use crate::procedural_texture::graph::{self as t, CellOutput, Stamp, Tex};
-use crate::procedural_texture::{Orientation, Palette, TextureRecipe};
+use crate::procedural_texture::graph::{self as t, CellOutput, LumpOutput, Stamp, Tex};
+use crate::procedural_texture::{Orientation, Palette, TEXELS_PER_BLOCK, TextureRecipe};
 use crate::registry::{Registry, StatelessBlock};
 
-/// Pixel grid of terrain textures.
-const RES: u32 = 32;
+/// Pixel grid of terrain textures: one block.
+const RES: u32 = TEXELS_PER_BLOCK;
+/// Pixel grid of leaf sprays: their quads are larger than a block.
+const SPRAY_RES: u32 = 2 * TEXELS_PER_BLOCK;
+/// Fine grain over every texture, as Pixelhain's "Körnung".
+const GRAIN: f32 = 0.1;
 /// Tones per material. Most pixels use the middle three; the outer ones are for accents.
 const TONES: u32 = 7;
 
@@ -24,8 +28,18 @@ fn dirt_palette() -> Palette {
     ramp(0x7d5c3c, -0.025)
 }
 
+/// Nine tones for [`t::stones`]: a warm gray, steeper towards the light.
 fn stone_palette() -> Palette {
-    ramp(0x7c7f83, 0.04)
+    Palette::colors(&[
+        0x5f5556, 0x6b6263, 0x776d70, 0x82797d, 0x918a90, 0xa7a0a2, 0xb9b5b9, 0xc7c2c3, 0xdce2ee,
+    ])
+}
+
+/// White with light blue shadows; most pixels use the lighter half.
+fn snow_palette() -> Palette {
+    Palette::colors(&[
+        0xbfcfe9, 0xcddcf3, 0xdce9f9, 0xecf3fc, 0xf6f9fe, 0xfcfdff, 0xffffff,
+    ])
 }
 
 fn bark_palette() -> Palette {
@@ -33,7 +47,15 @@ fn bark_palette() -> Palette {
 }
 
 fn texture(palette: Palette, tone: Tex) -> TextureRecipe {
-    TextureRecipe::new(RES, palette, tone)
+    TextureRecipe::new(RES, palette, tone).grained(GRAIN)
+}
+
+/// Pulls each pixel `amount` of the way to the mean of itself (counted twice) and its four
+/// neighbours, in whole steps: rounder shapes and softer bevels.
+fn soften(tone: &Tex, amount: f32) -> Tex {
+    let mean = (tone.shift(1, 0) + tone.shift(-1, 0) + tone.shift(0, 1) + tone.shift(0, -1) + tone * 2.0)
+        * (1.0 / 6.0);
+    (tone + (mean - tone) * amount).round()
 }
 
 /// Single pixels one tone lighter or darker.
@@ -44,43 +66,92 @@ fn flecks(per_256: f32, tone: f32) -> Tex {
 // Tone graphs: every material has its own
 // --------------------------------------------------------------------------------------------------------
 
-/// Soft clumps with small light tufts.
-fn grass_tone() -> Tex {
-    let tufts = t::scatter(22.0, Stamp::pixels(&[(0, 0, 1.0, 1.0), (0, -1, 2.0, 0.5)]));
-    (t::clusters(3.0) * 2.2).round() + tufts + flecks(12.0, -1.0)
+/// Lumps of one layout: their shaded tones and a random value per lump (for tints).
+fn lumps(layout: u32, grid: u32, size: (f32, f32)) -> (Tex, Tex) {
+    (
+        t::lumps(layout, grid, size, LumpOutput::Tone),
+        t::lumps(layout, grid, size, LumpOutput::Id),
+    )
 }
 
-/// Crumbly soil with a few pebbles (light on top, dark below).
-fn dirt_tone() -> Tex {
-    let pebbles = t::scatter(
-        2.2,
-        Stamp::pixels(&[
-            (0, 0, 2.0, 1.0),
-            (1, 0, 2.0, 1.0),
-            (0, 1, 1.0, 1.0),
-            (1, 1, 0.0, 1.0),
-        ]),
+/// Hand-drawn tufts of grass seen from above: `b` a light blade tip, `c` a blade, `d` the shadow
+/// at the root.
+const GRASS_TUFTS: [&[&str]; 4] = [
+    &["b.b", "c.c", ".c."],
+    &["b...b", "c.b.c", ".ccc.", "..d.."],
+    &[".b..", "bc.b", "c.cc", ".cc.", "..d."],
+    &["b..", "cb.", "c.b", ".cc", ".d."],
+];
+
+/// [`GRASS_TUFTS`], each also mirrored, `per_256` per 16x16 pixels in all.
+fn grass_tufts(per_256: f32) -> Tex {
+    let stamps = GRASS_TUFTS.iter().flat_map(|rows| {
+        [false, true].map(|mirror| {
+            let mut pixels = Vec::new();
+            for (y, row) in rows.iter().enumerate() {
+                for (x, c) in row.chars().enumerate() {
+                    let tone = match c {
+                        'b' => 1.0,
+                        'c' => -1.0,
+                        'd' => -2.0,
+                        _ => continue,
+                    };
+                    let x = if mirror { -(x as i32) } else { x as i32 };
+                    pixels.push((x, y as i32, tone, 1.0));
+                }
+            }
+            t::scatter(per_256 / (2 * GRASS_TUFTS.len()) as f32, Stamp::pixels(&pixels))
+        })
+    });
+    stamps.reduce(|all, s| all.over(s)).unwrap()
+}
+
+/// Pairs of pixels `tone` steps off, lying or standing, `per_256` per 16x16 pixels.
+fn specks(per_256: f32, tone: f32) -> Tex {
+    let lying = t::scatter(
+        per_256 / 2.0,
+        Stamp::pixels(&[(0, 0, tone, 1.0), (1, 0, tone, 1.0)]),
     );
-    ((t::clusters(3.0) * 2.4).round() + flecks(14.0, -1.0) + flecks(8.0, 1.0)).over(pebbles)
-}
-
-/// Short horizontal strata with hairline cracks.
-fn stone_tone() -> Tex {
-    let cracks = t::scatter(
-        2.0,
-        Stamp::Line {
-            length: (2, 4),
-            vertical: false,
-            value: -2.0,
-            jog: 0.5,
-        },
+    let standing = t::scatter(
+        per_256 / 2.0,
+        Stamp::pixels(&[(0, 0, tone, 1.0), (0, 1, tone, 1.0)]),
     );
-    (t::clusters_stretched(2.5, (2.4, 1.0)) * 2.6).round() + cracks + flecks(6.0, 1.0)
+    lying.over(standing)
 }
 
-/// Nearly even, with drifts a little wider than tall and loose grains.
-fn sand_tone() -> Tex {
-    (t::clusters_stretched(4.0, (1.6, 1.0)) * 1.5).round() + flecks(9.0, 1.0) + flecks(6.0, -1.0)
+/// A mask covering where `field` lies in `lo..hi`. For cell tones (uniform in `[-0.5, 0.5]`):
+/// a random share `hi - lo` of the cells.
+fn band(field: &Tex, lo: f32, hi: f32) -> Tex {
+    field.select(lo, 0.0, field.select(hi, 1.0, 0.0)).above(0.5)
+}
+
+/// Crumbly soil: small packed clods lit from the top left, a few grey pebbles. Some clods are
+/// redder, some greyer.
+fn dirt() -> TextureRecipe {
+    let (clods, ids) = lumps(1, 7, (4.0, 7.0));
+    let (pebbles, _) = lumps(4, 2, (3.5, 5.0));
+    texture(dirt_palette(), clods)
+        .tinted(ramp(0x815a3b, -0.025), band(&ids, 0.05, 0.3))
+        .tinted(ramp(0x76593e, -0.02), band(&ids, -0.45, -0.25))
+        .overlay(texture(ramp(0x80705f, 0.0), pebbles.clone()).visible_where(pebbles))
+        .oriented(Orientation::Fixed)
+}
+
+/// Cobblestones with a soft bevel, lit from the top left.
+fn stone() -> TextureRecipe {
+    texture(stone_palette(), soften(&t::stones(0, 4), 0.85)).oriented(Orientation::Fixed)
+}
+
+/// Wind ripples in patches of changing direction, a light crest with a dark lee side below and
+/// right of it, and evenly spread grains, some of them warmer.
+fn sand() -> TextureRecipe {
+    let crest = t::ripples(5, 0.3).select(0.3, 0.0, 1.0);
+    let lee = (crest.shift(1, 1) - &crest).max(0.0);
+    let warm = specks(2.0, 1.0);
+    let tone = &crest - lee + specks(2.5, -1.0) + &warm;
+    texture(ramp(0xdaca97, -0.02), tone)
+        .tinted(ramp(0xdfc990, -0.02), warm)
+        .oriented(Orientation::Fixed)
 }
 
 /// Rounded stones of mixed tones, packed tightly.
@@ -90,8 +161,8 @@ fn gravel_tone() -> Tex {
     gaps.select(0.5, t::constant(-2.0), stones) + flecks(8.0, 1.0)
 }
 
-/// Clear ice: long faint streaks, white cracks and trapped bubbles.
-fn ice_tone() -> Tex {
+/// Clear ice: flat plates that differ only a little in color, and loose white cracks.
+fn ice() -> TextureRecipe {
     let cracks = t::scatter(
         1.4,
         Stamp::Line {
@@ -101,13 +172,24 @@ fn ice_tone() -> Tex {
             jog: 0.4,
         },
     );
-    let streaks = t::clusters_stretched(2.5, (3.0, 1.0)) * 1.3;
-    (streaks.round() + flecks(4.0, -1.0)).over(cracks) + flecks(3.0, 2.0)
+    let (_, ids) = lumps(3, 3, (13.0, 17.0));
+    texture(
+        Palette::ramp(0xa9cde8, TONES, 0.09, 0.02),
+        t::constant(0.0).over(cracks),
+    )
+    .tinted(Palette::ramp(0x9dc6e7, TONES, 0.09, 0.02), band(&ids, -0.5, -0.2))
+    .tinted(Palette::ramp(0xb2d2e9, TONES, 0.09, 0.02), band(&ids, 0.25, 0.5))
+    .oriented(Orientation::Fixed)
 }
 
-/// Smooth drifts with single glints.
-fn snow_tone() -> Tex {
-    (t::clusters_stretched(5.0, (1.5, 1.0)) * 1.6).round() + flecks(5.0, 2.0)
+/// Powder snow: many small clumps lit from the top left, a few sparkles. White with light blue
+/// shadows; the grain only lightens, or the snow looks dirty.
+fn snow() -> TextureRecipe {
+    let (clumps, _) = lumps(3, 6, (4.0, 7.0));
+    let sparkles = t::scatter(1.0, Stamp::pixels(&[(0, 0, 2.0, 1.0), (1, 0, 1.0, 1.0)]));
+    texture(snow_palette(), soften(&(clumps * 0.35 + 0.8), 0.7) + sparkles)
+        .lightly_grained(GRAIN)
+        .oriented(Orientation::Fixed)
 }
 
 /// Narrow vertical streaks with dark furrows.
@@ -143,42 +225,41 @@ fn log_end_tone() -> Tex {
 // Textures
 // --------------------------------------------------------------------------------------------------------
 
-fn stone() -> TextureRecipe {
-    texture(stone_palette(), stone_tone()).oriented(Orientation::Mirror)
-}
-
-fn dirt() -> TextureRecipe {
-    texture(dirt_palette(), dirt_tone()).oriented(Orientation::Free)
-}
-
+/// A calm meadow: soft clumps lit from the top left, tufts of blades scattered over it.
 fn grass_top() -> TextureRecipe {
-    texture(grass_palette(), grass_tone()).oriented(Orientation::Free)
+    let (clumps, _) = lumps(5, 6, (4.0, 8.0));
+    let tufts = grass_tufts(5.0);
+    texture(grass_palette(), soften(&(clumps * 0.4), 0.7))
+        .overlay(texture(grass_palette(), tufts.clone()).visible_where(tufts))
+        .oriented(Orientation::Fixed)
 }
 
-/// Dirt with grass hanging over the top edge.
+/// Dirt with grass hanging over the top third, darker at its lower end, and a thin shadow below.
 fn grass_side() -> TextureRecipe {
-    let fringe = t::fringe((3, 7));
-    // Darker towards the lower end of the overhang
-    let shaded = grass_tone() + (t::ramp(true) + 0.36).select(0.0, t::constant(0.0), t::constant(-1.0));
-    texture(dirt_palette(), dirt_tone())
-        .overlay(texture(grass_palette(), shaded).visible_where(fringe))
-        .oriented(Orientation::MirrorX)
-}
-
-fn sand() -> TextureRecipe {
-    texture(ramp(0xdaca97, -0.02), sand_tone()).oriented(Orientation::Free)
+    let fringe = t::fringe((8, 13));
+    let (clumps, _) = lumps(5, 6, (4.0, 8.0));
+    let blades = t::scatter(
+        6.0,
+        Stamp::Line {
+            length: (2, 3),
+            vertical: true,
+            value: 1.0,
+            jog: 0.0,
+        },
+    );
+    let lower = (&fringe - fringe.shift(0, -2)).max(0.0);
+    let grass = soften(&(clumps * 0.4), 0.7) + blades - lower;
+    // One row of shadow below the overhang
+    let shadow = (fringe.shift(0, 1) - &fringe).max(0.0);
+    let tone = shadow.select(0.5, grass, t::constant(0.0));
+    let overhang = texture(grass_palette(), tone)
+        .tinted(ramp(0x5c4430, -0.02), shadow.above(0.5))
+        .visible_where((&fringe + fringe.shift(0, 1)).above(0.5));
+    dirt().overlay(overhang)
 }
 
 fn gravel() -> TextureRecipe {
     texture(ramp(0x7f7b76, 0.03), gravel_tone()).oriented(Orientation::Free)
-}
-
-fn snow() -> TextureRecipe {
-    texture(Palette::ramp(0xe6edf3, TONES, 0.06, 0.03), snow_tone()).oriented(Orientation::Free)
-}
-
-fn ice() -> TextureRecipe {
-    texture(Palette::ramp(0xa9cde8, TONES, 0.09, 0.02), ice_tone()).oriented(Orientation::Free)
 }
 
 fn bark() -> TextureRecipe {
@@ -191,21 +272,22 @@ fn log_end() -> TextureRecipe {
         .oriented(Orientation::Free)
 }
 
-/// Foliage has no cube: every block is a few large leaf sprays that move in the wind. Turned
-/// in their plane, so the crown does not show the block grid; large and close to the middle, so
-/// neighbouring blocks still overlap.
+/// Foliage has no cube: every block is a few large leaf sprays that move in the wind. Large and
+/// close to the middle, so neighbouring blocks still overlap. Not turned in their plane: their
+/// pixels stay upright like those of the blocks.
 fn leaf_sprays() -> QuadScatter {
     QuadScatter {
         count: 4,
         size: (1.25, 1.55),
         spread: 0.18,
         tilt: 0.8,
-        roll: true,
+        roll: false,
         sway: true,
     }
 }
 
-/// One layer of a leaf spray: `count` leaves `length` pixels long, scattered over `spread` of the tile.
+/// One layer of a leaf spray: `count` leaves `length` pixels long, scattered over `spread` of the
+/// tile. Leaves and spread must stay inside the smallest quad of [`leaf_sprays`].
 struct LeafLayer {
     palette: Palette,
     count: u32,
@@ -215,37 +297,26 @@ struct LeafLayer {
 }
 
 /// A bushy spray for the loose quads of foliage blocks: a dense, darker core closes the gaps,
-/// lighter leaves on top reach further out and keep the outline leafy. Patches of the outline
-/// have a shadow edge.
-fn leaf_spray(core: LeafLayer, outer: LeafLayer) -> TextureRecipe {
+/// lighter leaves on top reach further out and keep the outline leafy, a few light accent leaves
+/// lie on top. Patches of the outline have a shadow edge.
+fn leaf_spray(core: LeafLayer, outer: LeafLayer, accent: LeafLayer) -> TextureRecipe {
     let layer = |l: LeafLayer| {
         let leaves = t::leaves(l.count, l.length, l.slenderness, l.spread);
-        texture(l.palette, leaves.clone()).visible_where(leaves)
+        TextureRecipe::new(SPRAY_RES, l.palette, leaves.clone()).visible_where(leaves)
     };
     layer(core)
         .overlay(layer(outer))
+        .overlay(layer(accent))
         .smooth_outline()
-        .shadow_edges(t::noise((4, 4), 2).above(-0.08))
-        .oriented(Orientation::Free)
+        .shadow_edges(t::noise((8, 8), 2).above(-0.08))
+        .grained(GRAIN)
+        .oriented(Orientation::MirrorX)
 }
 
 /// Stone with nuggets of the given palette.
 fn ore(nuggets: Palette) -> TextureRecipe {
-    let spots = t::scatter(
-        2.6,
-        Stamp::pixels(&[
-            (0, 0, 1.0, 1.0),
-            (1, 0, 2.0, 1.0),
-            (0, 1, -1.0, 1.0),
-            (1, 1, 0.0, 1.0),
-            (2, 0, 0.0, 0.5),
-            (-1, 1, -1.0, 0.5),
-            (1, -1, 1.0, 0.4),
-        ]),
-    );
-    texture(stone_palette(), stone_tone())
-        .overlay(texture(nuggets, spots.clone()).visible_where(spots))
-        .oriented(Orientation::Mirror)
+    let (spots, _) = lumps(6, 3, (4.0, 6.0));
+    stone().overlay(texture(nuggets, spots.clone()).visible_where(spots))
 }
 
 fn tall_grass() -> TextureRecipe {
@@ -317,16 +388,23 @@ pub fn terrain_blocks() -> Vec<BlockDef> {
                 LeafLayer {
                     palette: ramp(0x3a6430, -0.06),
                     count: 120,
-                    length: (6.0, 9.0),
+                    length: (8.0, 12.0),
                     slenderness: 0.5,
-                    spread: 0.66,
+                    spread: 0.55,
                 },
                 LeafLayer {
                     palette: ramp(0x457632, -0.06),
                     count: 40,
-                    length: (6.0, 10.0),
+                    length: (8.0, 12.0),
                     slenderness: 0.42,
-                    spread: 0.86,
+                    spread: 0.62,
+                },
+                LeafLayer {
+                    palette: ramp(0x55863a, -0.06),
+                    count: 10,
+                    length: (8.0, 12.0),
+                    slenderness: 0.45,
+                    spread: 0.58,
                 },
             ))
             .with_scatter(leaf_sprays()),
@@ -338,16 +416,23 @@ pub fn terrain_blocks() -> Vec<BlockDef> {
                 LeafLayer {
                     palette: ramp(0x244b36, -0.03),
                     count: 170,
-                    length: (5.0, 8.0),
+                    length: (7.0, 11.0),
                     slenderness: 0.32,
-                    spread: 0.66,
+                    spread: 0.55,
                 },
                 LeafLayer {
                     palette: ramp(0x2c5a40, -0.03),
                     count: 55,
-                    length: (5.0, 8.0),
+                    length: (7.0, 11.0),
                     slenderness: 0.3,
-                    spread: 0.8,
+                    spread: 0.62,
+                },
+                LeafLayer {
+                    palette: ramp(0x376b4b, -0.03),
+                    count: 14,
+                    length: (7.0, 10.0),
+                    slenderness: 0.3,
+                    spread: 0.58,
                 },
             ))
             .with_scatter(leaf_sprays()),
@@ -355,7 +440,7 @@ pub fn terrain_blocks() -> Vec<BlockDef> {
         def(
             "coal_ore",
             Solid,
-            A::all(ore(Palette::ramp(0x2b2b31, 5, 0.3, 0.0))),
+            A::all(ore(Palette::ramp(0x34343c, 5, 0.45, 0.0))),
         ),
         def(
             "iron_ore",
@@ -416,8 +501,96 @@ pub fn register_terrain_blocks(reg: &mut Registry, models: &TerrainModels) {
 mod tests {
     use super::*;
 
-    /// Writes all terrain textures into one sheet, for visual inspection. Each texture is tiled 4x4
-    /// with a random orientation per tile, as block faces show it:
+    /// The rules of STIL.md, measured on every opaque terrain texture over 16 seeds: lines have
+    /// no common direction (rows) and joints no long straight stretches. Prints all measures:
+    /// `cargo test -p base terrain_textures_follow_perception_rules -- --nocapture`
+    #[test]
+    fn terrain_textures_follow_perception_rules() {
+        use crate::procedural_texture::perception::{direction, lightness, pattern, straightness};
+
+        /// Mean coherence of line directions; random blobs give about 0.2, clear rows from 0.5.
+        const MAX_DIRECTION: f32 = 0.4;
+        /// Straightness of the dark lines; on stones 0.655 is about 30 % straight joints.
+        const MAX_STRAIGHTNESS: f32 = 0.655;
+        // Texture (block, index in its textures), measure, why the material has it
+        let allowed = [
+            ("grass", 1, "Richtung", "the grass hangs from the top edge"),
+            ("log", 1, "Richtung", "bark grows along the trunk"),
+            ("log", 1, "Gerade", "bark grows along the trunk"),
+            ("log", 0, "Gerade", "the bark ring follows the block edges"),
+            ("log", 2, "Gerade", "the bark ring follows the block edges"),
+        ];
+        let is_allowed = |block: &str, i: usize, measure: &str| {
+            allowed
+                .iter()
+                .any(|&(b, j, m, _)| b == block && j == i && m == measure)
+        };
+
+        println!(
+            "{:20} {:>9} {:>7} {:>7} {:>14}",
+            "Textur", "Richtung", "Gitter", "Gerade", "Muster m/w ΔL*"
+        );
+        let mut failures = Vec::new();
+        for block in terrain_blocks() {
+            for (i, recipe) in block.appearance.textures().into_iter().enumerate() {
+                let n = recipe.resolution() as usize;
+                let tiles: Option<Vec<Vec<f32>>> =
+                    (0..16).map(|seed| lightness(&recipe.render(seed))).collect();
+                let Some(tiles) = tiles else {
+                    continue; // cut-out textures (plants, leaves) are not tiled
+                };
+                let mean =
+                    |f: &dyn Fn(&[f32]) -> f32| tiles.iter().map(|t| f(t)).sum::<f32>() / tiles.len() as f32;
+                let coherence = mean(&|t| direction(t, n).coherence);
+                let grid = mean(&|t| direction(t, n).grid);
+                let straight = mean(&|t| straightness(t, n));
+                let (middle, far) = (mean(&|t| pattern(t, n, 16.0)), mean(&|t| pattern(t, n, 8.0)));
+                let name = format!("{}#{i}", block.name);
+                println!("{name:20} {coherence:>9.2} {grid:>7.2} {straight:>7.3} {middle:>8.2}/{far:.2}");
+
+                if coherence > MAX_DIRECTION && !is_allowed(block.name, i, "Richtung") {
+                    failures.push(format!(
+                        "{name}: lines share a direction ({coherence:.2} > {MAX_DIRECTION})"
+                    ));
+                }
+                if straight > MAX_STRAIGHTNESS && !is_allowed(block.name, i, "Gerade") {
+                    failures.push(format!(
+                        "{name}: straight joints ({straight:.3} > {MAX_STRAIGHTNESS})"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Scattered quads show the middle of their texture, as much as fits; nothing may be cut off
+    /// at the edge of the smallest quad.
+    #[test]
+    fn scattered_textures_fit_the_smallest_quad() {
+        for block in terrain_blocks() {
+            let Some(scatter) = block.appearance.scatter else {
+                continue;
+            };
+            let recipe = block.appearance.textures()[block.appearance.texture_index(None)];
+            let res = recipe.resolution() as f32;
+            let reach = scatter.size.0 * TEXELS_PER_BLOCK as f32 * 0.5;
+            for seed in 0..64 {
+                let img = recipe.render(seed);
+                for (i, px) in img.rgba.chunks_exact(4).enumerate() {
+                    let (x, y) = ((i as u32 % img.size) as f32, (i as u32 / img.size) as f32);
+                    let outside = (x + 0.5 - res * 0.5).abs() > reach || (y + 0.5 - res * 0.5).abs() > reach;
+                    assert!(
+                        px[3] == 0 || !outside,
+                        "{}: pixel ({x}, {y}) lies outside the smallest quad",
+                        block.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// Writes all terrain textures into one sheet, for visual inspection. Each texture is tiled at
+    /// the same pixel size with a random orientation per tile, as block faces show it:
     /// `TEXTURE_PREVIEW=/path/sheet.png cargo test -p base -- --ignored render_terrain_texture_sheet`
     #[test]
     #[ignore]
@@ -436,15 +609,20 @@ mod tests {
             })
             .collect();
 
-        let (res, scale, repeat, columns) = (RES as usize, 2usize, 4usize, 7usize);
-        let tile = res * scale * repeat;
+        let (scale, columns) = (2usize, 7usize);
+        let tile = RES as usize * scale * 4;
         let (cell, rows) = (tile + 8, textures.len().div_ceil(columns));
         let (width, height) = (columns * cell + 8, rows * cell + 8);
         let mut sheet = vec![40u8; width * height * 3];
 
         for (i, (name, recipe)) in textures.iter().enumerate() {
-            let seed = name.bytes().fold(i as u64, |h, b| h * 31 + b as u64);
+            let seed = name
+                .bytes()
+                .fold(i as u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
             let img = recipe.render(seed);
+            // Same pixel size for every texture: larger ones repeat less often
+            let res = recipe.resolution() as usize;
+            let repeat = tile / (res * scale);
             let (ox, oy) = (8 + (i % columns) * cell, 8 + (i / columns) * cell);
             for y in 0..tile {
                 for x in 0..tile {

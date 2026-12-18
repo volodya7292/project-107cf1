@@ -1,3 +1,4 @@
+use crate::rendering::vertex_packing::{POSITION_MARGIN, POSITION_STEPS_PER_BLOCK, TEX_UV_STEPS_PER_UNIT};
 use crate::resource_mapping::ResourceMapping;
 use base::overworld::block_appearance::QuadScatter;
 use base::overworld::block_model;
@@ -23,14 +24,13 @@ pub struct PackedVertex {
 }
 attributes_impl!(PackedVertex, pack1, pack2);
 
-/// Packed positions cover the cluster plus this margin on every side, so block models may reach
-/// outside their block. Mirrored by `POSITION_MARGIN` in `cluster.vert`.
-const POSITION_MARGIN: f32 = MAX_MODEL_OVERHANG;
 const POSITION_RANGE: f32 = RawCluster::SIZE as f32 + 2.0 * POSITION_MARGIN;
+const _: () = assert!(POSITION_MARGIN == MAX_MODEL_OVERHANG);
+const _: () = assert!(POSITION_RANGE * POSITION_STEPS_PER_BLOCK <= 65535.0);
 
 impl VertexPositionImpl for PackedVertex {
     fn position(&self) -> Vec3 {
-        let unpack = |v: u32| (v & 0xffff) as f32 / 65535.0 * POSITION_RANGE - POSITION_MARGIN;
+        let unpack = |v: u32| (v & 0xffff) as f32 / POSITION_STEPS_PER_BLOCK - POSITION_MARGIN;
         Vec3::new(
             unpack(self.pack1[0] >> 16),
             unpack(self.pack1[0]),
@@ -57,7 +57,7 @@ pub struct Vertex {
 impl Vertex {
     pub fn pack(&self) -> PackedVertex {
         let enc_pos: U32Vec3 = glm::convert_unchecked(
-            (self.position.add_scalar(POSITION_MARGIN) / POSITION_RANGE * 65535.0).map(f32::round),
+            (self.position.add_scalar(POSITION_MARGIN) * POSITION_STEPS_PER_BLOCK).map(f32::round),
         );
         // 254 (instead of 255) for proper precision of zeros
         let enc_normal: U32Vec3 = glm::convert_unchecked(glm::clamp(
@@ -65,7 +65,7 @@ impl Vertex {
             0.0,
             254.0,
         ));
-        let enc_tex_uv: U32Vec2 = glm::convert_unchecked(self.tex_uv / 64.0 * 65535.0);
+        let enc_tex_uv: U32Vec2 = glm::convert_unchecked((self.tex_uv * TEX_UV_STEPS_PER_UNIT).map(f32::round));
 
         let pack1_0 = ((enc_pos[0] & 0xffff) << 16) | (enc_pos[1] & 0xffff);
         let pack1_1 = ((enc_pos[2] & 0xffff) << 16) | ((enc_normal[0] & 0xff) << 8) | (enc_normal[1] & 0xff);
@@ -93,13 +93,13 @@ impl PackedVertex {
     pub fn unpack(&self) -> Vertex {
         let [p0, p1, p2, p3] = [self.pack1.x, self.pack1.y, self.pack1.z, self.pack1.w];
         let position =
-            Vec3::new((p0 >> 16) as f32, (p0 & 0xffff) as f32, (p1 >> 16) as f32) / 65535.0 * POSITION_RANGE;
+            Vec3::new((p0 >> 16) as f32, (p0 & 0xffff) as f32, (p1 >> 16) as f32) / POSITION_STEPS_PER_BLOCK;
         let normal =
             Vec3::new(((p1 >> 8) & 0xff) as f32, (p1 & 0xff) as f32, (p2 >> 24) as f32) / 254.0 * 2.0;
         Vertex {
             position: position.add_scalar(-POSITION_MARGIN),
             normal: normal.add_scalar(-1.0),
-            tex_uv: Vec2::new((p3 >> 16) as f32, (p3 & 0xffff) as f32) / 65535.0 * 64.0,
+            tex_uv: Vec2::new((p3 >> 16) as f32, (p3 & 0xffff) as f32) / TEX_UV_STEPS_PER_UNIT,
             ao: ((p2 >> 16) & 0xff) as u8,
             lighting: (self.pack2 & 0x7fff) as u16,
             sky_lighting: ((self.pack2 >> 16) & 0x7fff) as u16,
@@ -216,6 +216,8 @@ impl QuadMaterial {
 pub struct TexturedScatter {
     pub layout: QuadScatter,
     pub material_id: u32,
+    /// Texture coordinates along one block: quads show pixels as large as those of the blocks.
+    pub uv_per_block: f32,
 }
 
 pub struct TexturedBlockModel {
@@ -500,6 +502,39 @@ mod tests {
                 (unpacked - position).norm() < 1e-3,
                 "{position:?} -> {unpacked:?}"
             );
+        }
+    }
+
+    #[test]
+    fn block_corners_pack_exactly() {
+        // The far border of one cluster and the near border of the next must meet without a gap
+        let size = RawCluster::SIZE as i32;
+        for coord in -1..=size + 1 {
+            for frac in [0.0, 0.125, 0.5, 0.875] {
+                let c = coord as f32 + frac;
+                if c > size as f32 + POSITION_MARGIN {
+                    continue;
+                }
+                let position = Vec3::new(c, c, c);
+                let vertex = Vertex {
+                    position,
+                    ..Default::default()
+                };
+                assert_eq!(vertex.pack().position(), position);
+                assert_eq!(vertex.pack().unpack().position, position);
+            }
+        }
+    }
+
+    #[test]
+    fn texel_borders_pack_exactly() {
+        for texel in 0..=64 {
+            let uv = Vec2::new(texel as f32 / 64.0, 1.0 - texel as f32 / 64.0);
+            let vertex = Vertex {
+                tex_uv: uv,
+                ..Default::default()
+            };
+            assert_eq!(vertex.pack().unpack().tex_uv, uv);
         }
     }
 }
