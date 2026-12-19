@@ -1,7 +1,7 @@
 //! The sky of `sky.glsl` on the CPU. The light on the terrain is derived from it, so its colors
 //! follow the sky above: blue shadows at noon, a warm sun and violet shadows at sunset, moonlight at night.
 
-use common::glm::{DVec2, DVec3, Vec3};
+use common::glm::{DVec2, DVec3, Vec2, Vec3};
 
 // The model and constants of `sky.glsl`
 const BETA_R: DVec3 = DVec3::new(5.5e-6, 13.0e-6, 22.4e-6);
@@ -36,6 +36,14 @@ const NIGHT_SKY_LIGHT: DVec3 = DVec3::new(0.045, 0.06, 0.11);
 const NIGHT_HORIZON: DVec3 = DVec3::new(0.022, 0.03, 0.055);
 /// Added to the scattered sky, which is black at night.
 const NIGHT_SKY: DVec3 = DVec3::new(0.012, 0.018, 0.04);
+/// The night light is bright enough to play in; the clouds belong to the dark night sky and get
+/// only this much of it.
+const NIGHT_CLOUD_LIGHT: f64 = 0.3;
+
+/// Density of the haze of a clear day at sea level, per block.
+pub const CLEAR_HAZE_DENSITY: f32 = 2.5e-4;
+/// Height over which the haze thins by a factor of e, in blocks.
+pub const HAZE_HEIGHT: f32 = 200.0;
 
 /// Light of the scene for a position of the sun. All colors are linear.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -55,6 +63,10 @@ pub struct SkyLighting {
     pub night_sky: Vec3,
     /// How visible the moon disc is.
     pub moon: f32,
+    /// Sky light on the top of the clouds.
+    pub cloud_sky_light: Vec3,
+    /// Share of the direct light the clouds get.
+    pub cloud_direct_light: f32,
 }
 
 impl SkyLighting {
@@ -91,6 +103,7 @@ impl SkyLighting {
         let moon_dir = -sun;
         let moon = smoothstep(-0.02, 0.2, moon_dir.y);
         let night = 1.0 - smoothstep(-0.25, 0.05, sun.y);
+        let cloud_light = 1.0 - (1.0 - NIGHT_CLOUD_LIGHT) * night;
 
         let (light_dir, light) = if sun.y >= 0.0 {
             (sun, sunlight)
@@ -107,12 +120,14 @@ impl SkyLighting {
             sun_tint: to_f32(sun_tint),
             night_sky: to_f32(NIGHT_SKY * night),
             moon: (moon * night) as f32,
+            cloud_sky_light: to_f32(ambient * cloud_light),
+            cloud_direct_light: cloud_light as f32,
         }
     }
 }
 
-/// Clouds and lightning: what the weather shows in the sky and does to the light.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+/// Clouds, haze and lightning: what the weather shows in the sky and does to the light.
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SkyWeather {
     /// How much of the sky the clouds cover, `0..=1`.
     pub cloud_cover: f32,
@@ -125,6 +140,23 @@ pub struct SkyWeather {
     /// Brightness of a lightning flash, `0` without one.
     pub flash: f32,
     pub bolt: Option<LightningBolt>,
+    /// Haze at the camera: `.x` its density per block, `.y` how fast it thins upwards, per block.
+    /// It hides the far terrain and clouds, little on a clear day, much in rain.
+    pub haze: Vec2,
+}
+
+impl Default for SkyWeather {
+    fn default() -> Self {
+        Self {
+            cloud_cover: 0.0,
+            cloud_darkness: 0.0,
+            cloud_offset: DVec2::zeros(),
+            cloud_height: 0.0,
+            flash: 0.0,
+            bolt: None,
+            haze: Vec2::new(CLEAR_HAZE_DENSITY, 1.0 / HAZE_HEIGHT),
+        }
+    }
 }
 
 /// A lightning bolt in the sky, from the clouds down to the horizon.
@@ -168,6 +200,10 @@ impl SkyLighting {
             ambient_color: self
                 .ambient_color
                 .lerp(&(OVERCAST_TINT * grey_sky), overcast)
+                + flash,
+            cloud_sky_light: self
+                .cloud_sky_light
+                .lerp(&(OVERCAST_TINT * grey_sky * self.cloud_direct_light), overcast)
                 + flash,
             horizon_color: self
                 .horizon_color
@@ -363,6 +399,12 @@ mod tests {
         assert!(night.light_color.z > night.light_color.x);
         assert!(night.light_color.y < 0.25 * noon.light_color.y);
         assert!(night.horizon_color.y < 0.1 * noon.horizon_color.y);
+
+        // The clouds stay as dark as the night sky, while the terrain gets the brightened night light
+        assert_eq!(noon.cloud_direct_light, 1.0);
+        assert_eq!(noon.cloud_sky_light, noon.ambient_color);
+        assert!(night.cloud_direct_light < 0.5);
+        assert!(night.cloud_sky_light.y < 0.5 * night.ambient_color.y);
     }
 
     #[test]

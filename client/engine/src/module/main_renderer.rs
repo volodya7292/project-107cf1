@@ -738,6 +738,8 @@ impl MainRenderer {
                 cloud_offset.y as f32,
             ),
             lightning: Vec4::new(weather.flash, bolt.y, bolt.z, bolt.w),
+            cloud_light: light.cloud_sky_light.push(light.cloud_direct_light),
+            haze: Vec4::new(weather.haze.x, weather.haze.y, 0.0, 0.0),
         }
     }
 

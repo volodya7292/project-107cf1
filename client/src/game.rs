@@ -1824,7 +1824,6 @@ impl EngineModule for MainApp {
                 )
             });
             let (fog_start, fog_end) = fog_range_for_render_distance(self.settings.render_distance);
-            let visibility = self.weather_effects.visibility();
 
             let mut renderer = ctx.module_mut::<MainRenderer>();
             renderer.set_sun_direction(
@@ -1832,7 +1831,7 @@ impl EngineModule for MainApp {
                 day_cycle::sun_path_axis(),
             );
             renderer.set_weather(sky_weather.unwrap_or_default());
-            renderer.set_fog_distance(fog_start * visibility, fog_end * visibility);
+            renderer.set_fog_distance(fog_start, fog_end);
         } else {
             ctx.module_mut::<MainRenderer>().set_weather(Default::default());
         }

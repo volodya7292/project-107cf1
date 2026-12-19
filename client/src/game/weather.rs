@@ -6,6 +6,7 @@ use base::overworld::Overworld;
 use base::overworld::position::BlockPos;
 use base::overworld::weather::{LocalClimate, LocalPrecipitation, WeatherLevels};
 use common::glm::{DVec2, DVec3, I64Vec3, Vec2};
+use engine::module::main_renderer::sky::{CLEAR_HAZE_DENSITY, HAZE_HEIGHT};
 use common::parking_lot::Mutex;
 use common::threading::SafeThreadPool;
 use engine::module::main_renderer::sky::{LightningBolt, SkyWeather};
@@ -18,7 +19,7 @@ const CLIMATE_INTERVAL: f64 = 0.5;
 /// Seconds the precipitation takes to change to that of another climate, while walking.
 const CLIMATE_TRANSITION: f32 = 2.5;
 /// Height of the clouds above the sea, in blocks.
-const CLOUD_ALTITUDE: f64 = 200.0;
+const CLOUD_ALTITUDE: f64 = 300.0;
 /// Seconds between scans of the height map that keeps precipitation from under roofs.
 const HEIGHT_MAP_INTERVAL: f64 = 0.5;
 
@@ -33,9 +34,11 @@ const STRIKES_PER_SECOND: f64 = 0.12;
 /// A strike flashes this long, in seconds.
 const STRIKE_DURATION: f64 = 0.9;
 
-/// Visibility in the heaviest rain and snow, as a fraction of the clear view distance.
-const RAIN_VISIBILITY: f32 = 0.55;
-const SNOW_VISIBILITY: f32 = 0.4;
+/// Density of the haze at sea level in the heaviest rain and snow, and added by a full overcast,
+/// per block: the haze of a clear day is `CLEAR_HAZE_DENSITY`.
+const RAIN_HAZE_DENSITY: f32 = 0.01;
+const SNOW_HAZE_DENSITY: f32 = 0.016;
+const OVERCAST_HAZE_DENSITY: f32 = 5e-4;
 
 struct Strike {
     age: f64,
@@ -108,11 +111,6 @@ impl WeatherEffects {
         self.local
     }
 
-    /// How far the view reaches in the precipitation, as a fraction of the clear view.
-    pub fn visibility(&self) -> f32 {
-        1.0 - (1.0 - RAIN_VISIBILITY) * self.local.rain - (1.0 - SNOW_VISIBILITY) * self.local.snow
-    }
-
     /// Advances the effects by `dt` seconds of `levels` at the player's `position` and returns
     /// the sky for the renderer.
     pub fn update(
@@ -174,13 +172,25 @@ impl WeatherEffects {
             .store(self.local.rain + self.local.snow > 0.005, Ordering::Relaxed);
 
         let (flash, bolt) = self.update_lightning(dt, levels.storm);
+        let sea_level = self.sea_level.unwrap_or(block.0.y) as f64;
+
+        // Haze: thin on a clear day, so the clouds are seen far; thick in rain and snow. It is
+        // densest at sea level and thins upwards.
+        let sea_level_haze = CLEAR_HAZE_DENSITY
+            + OVERCAST_HAZE_DENSITY * levels.clouds
+            + RAIN_HAZE_DENSITY * self.local.rain
+            + SNOW_HAZE_DENSITY * self.local.snow;
+        let height = ((position.y - sea_level) as f32).clamp(-HAZE_HEIGHT, 4.0 * HAZE_HEIGHT);
+        let haze = sea_level_haze * (-height / HAZE_HEIGHT).exp();
+
         SkyWeather {
             cloud_cover: levels.clouds,
             cloud_darkness: (0.5 * levels.precipitation + 0.45 * levels.storm).min(1.0),
             cloud_offset: self.cloud_offset,
-            cloud_height: self.sea_level.unwrap_or(block.0.y) as f64 + CLOUD_ALTITUDE,
+            cloud_height: sea_level + CLOUD_ALTITUDE,
             flash,
             bolt,
+            haze: Vec2::new(haze, 1.0 / HAZE_HEIGHT),
         }
     }
 

@@ -56,6 +56,10 @@ pub(crate) struct FrameInfo {
     pub(crate) clouds: Vec4,
     /// Flash, and azimuth, seed and brightness of the bolt.
     pub(crate) lightning: Vec4,
+    /// `.rgb`: sky light on the clouds, `.a`: share of the direct light they get.
+    pub(crate) cloud_light: Vec4,
+    /// `.x`: density of the haze at the camera per block, `.y`: how fast it thins upwards per block.
+    pub(crate) haze: Vec4,
 }
 
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the

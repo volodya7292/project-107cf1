@@ -30,7 +30,7 @@ layout(location = 0) out vec4 outAlbedo;
 // Must not be enabled at solid depths stage to be able to use `discard`, unless the shader
 // defines ENGINE_PIXEL_SHADER_OPAQUE: it never removes fragments.
 layout(early_fragment_tests) in;
-#endif 
+#endif
 #if RENDER_DEPTH_ONLY == 0
 #if RENDER_GBUFFER_TRANSPARENCY == 1
 layout(location = 0) out vec4 outAlbedo;
@@ -72,99 +72,104 @@ layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_TRANSPARENCY_COLORS, rgba8
 #if !ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT && RENDER_DEPTH_ONLY == 0
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_SHADOW_MAPS) uniform sampler2D shadowMaps[SHADOW_CASCADES];
 
-/// Softness of shadow edges: an occluder this many blocks away from the receiving surface gives an edge
-/// with a radius of this many blocks. Shadows are sharp where objects touch the surface.
-#define SHADOW_SPREAD 0.03
-/// Largest radius of a shadow edge, in blocks. Wider edges would show the single lookups as bands.
-#define SHADOW_MAX_RADIUS 0.3
-/// Smallest radius of a shadow edge, in shadow map texels. A texel of the map flips at once when the
-/// moving light carries an edge over it; spread over this many texels, each flip changes the light
-/// only a little, so edges move smoothly instead of a texel at a time.
-#define SHADOW_MIN_TEXELS 2.0
+/// Every texel near the lookup counts, with a weight that falls
+/// smoothly with its distance. The weights follow the lookup continuously, and a texel that flips while
+/// the light moves changes the result only by its small weight.
+/// Weights at 0, 1, 2, ... texels from the lookup, linear in between; the kernel is
+/// 2 * SHADOW_FILTER_RADIUS + 1 texels wide.
+#define SHADOW_FILTER_RADIUS 2
+#if SHADOW_FILTER_RADIUS == 2
+const float SHADOW_FILTER_WEIGHTS[SHADOW_FILTER_RADIUS + 2] = float[](4.0, 3.0, 1.0, 0.0);
+#define SHADOW_FILTER_SUM 12.0
+#else
+const float SHADOW_FILTER_WEIGHTS[SHADOW_FILTER_RADIUS + 2] = float[](16.0, 12.0, 5.0, 1.0, 0.0);
+#define SHADOW_FILTER_SUM 52.0
+#endif
+#define SHADOW_FILTER_TEXELS (2 * SHADOW_FILTER_RADIUS + 2)
+/// Part of a cascade, from its border inwards (in uv), over which the next cascade fades in
+#define SHADOW_CASCADE_BLEND 0.08
 
-/// Points spread evenly over the unit disc (a golden-angle spiral). The lookups that find the
-/// occluders and the lookups of the soft edge use the same points: where the first find nothing or
-/// only occluders, the second cannot find anything else, so no border shows inside the soft edge.
-#define SHADOW_TAP_COUNT 12
-const vec2 SHADOW_TAPS[SHADOW_TAP_COUNT] = vec2[](
-    vec2(0.204, 0.000), vec2(-0.261, 0.239), vec2(0.040, -0.455), vec2(0.329, 0.429),
-    vec2(-0.603, -0.107), vec2(0.571, -0.363), vec2(-0.191, 0.711), vec2(-0.364, -0.702),
-    vec2(0.791, 0.289), vec2(-0.822, 0.339), vec2(0.396, -0.847), vec2(0.293, 0.934)
-);
-
-/// Bilinear weights of the 4 texels that `textureGather` returns for `uv` of shadow map `cascade`.
-/// Weighted results change smoothly while the shadow map moves with the light.
-vec4 shadowGatherWeights(int cascade, vec2 uv) {
-    vec2 f = fract(uv * vec2(textureSize(shadowMaps[cascade], 0)) - 0.5);
-    // (0, 1), (1, 1), (1, 0), (0, 0) of the 4 texels
-    return vec4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));
+/// Filter weight of the texel `k` texels after the one at or before the lookup, which is `s` texels after it
+float shadowFilterWeight(int k, float s) {
+    return k >= 1 ? mix(SHADOW_FILTER_WEIGHTS[k - 1], SHADOW_FILTER_WEIGHTS[k], 1.0 - s)
+                  : mix(SHADOW_FILTER_WEIGHTS[-k], SHADOW_FILTER_WEIGHTS[1 - k], s);
 }
 
-/// Fraction of the 4 texels around `p.xy` of shadow map `cascade` that do not occlude depth `p.z`,
-/// blended like bilinear filtering. Reversed depth: larger is nearer to the light.
-float shadowMapLit(int cascade, vec3 p) {
-    vec4 occluders = textureGather(shadowMaps[cascade], p.xy, 0);
-    return dot(shadowGatherWeights(cascade, p.xy), step(occluders, vec4(p.z)));
+/// Filtered fraction of the light reaching `p` (shadow map uv and depth) in cascade `cascade`.
+/// `depthSlope` is the change of the receiver's depth per uv: each texel is compared with the depth
+/// the receiving surface has under it, so wide kernels do not shadow sloped surfaces themselves.
+float shadowFiltered(int cascade, vec3 p, vec2 depthSlope) {
+    vec2 size = vec2(textureSize(shadowMaps[cascade], 0));
+    // Texel coordinates with the texel centers on whole numbers
+    vec2 t = p.xy * size - 0.5;
+    vec2 base = floor(t);
+    vec2 s = t - base;
+
+    float wx[SHADOW_FILTER_TEXELS];
+    float wy[SHADOW_FILTER_TEXELS];
+    for (int k = 0; k < SHADOW_FILTER_TEXELS; k++) {
+        wx[k] = shadowFilterWeight(k - SHADOW_FILTER_RADIUS, s.x);
+        wy[k] = shadowFilterWeight(k - SHADOW_FILTER_RADIUS, s.y);
+    }
+    vec2 depthStep = depthSlope / size;
+
+    float lit = 0.0;
+    for (int j = 0; j < SHADOW_FILTER_TEXELS; j += 2) {
+        for (int i = 0; i < SHADOW_FILTER_TEXELS; i += 2) {
+            // Texels (i, j) to (i + 1, j + 1), gathered at the corner they share
+            vec2 texel = base + vec2(i - SHADOW_FILTER_RADIUS, j - SHADOW_FILTER_RADIUS);
+            vec4 depths = textureGather(shadowMaps[cascade], (texel + 1.0) / size, 0);
+            // Gathered as (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)
+            float receiver = p.z + dot(depthStep, texel - t);
+            vec4 receivers = receiver + vec4(depthStep.y, depthStep.x + depthStep.y, depthStep.x, 0.0);
+            vec4 weights = vec4(wx[i] * wy[j + 1], wx[i + 1] * wy[j + 1], wx[i + 1] * wy[j], wx[i] * wy[j]);
+            // Reversed depth: larger is nearer to the light
+            lit += dot(weights, step(depths, receivers));
+        }
+    }
+    return lit / (SHADOW_FILTER_SUM * SHADOW_FILTER_SUM);
 }
 
 /// How much of the direct light (`info.light_dir`) reaches `pos`: 0 in shadow, 1 lit, between at
 /// the soft edges. `normal` faces the light: the lookups move off the surface, so it does not shadow itself.
 float directLightVisibility(vec3 pos, vec3 normal) {
-    // The lookups spread over the receiving surface: on it, the edge has the same width at any angle
-    // of the light, and the surface cannot shadow itself
     vec3 helper = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 tangent = normalize(cross(normal, helper));
     vec3 bitangent = cross(normal, tangent);
 
-    for (int i = 0; i < SHADOW_CASCADES; i++) {
+    // Each cascade fades into the next one at its border, the last one into full light
+    float visibility = 0.0;
+    float remaining = 1.0;
+    for (int i = 0; i < SHADOW_CASCADES && remaining > 0.0; i++) {
         float texel = info.shadow_texel_sizes[i];
         vec3 p = pos + normal * (1.5 * texel) + info.light_dir.xyz * texel;
         mat4 toShadow = info.shadow_cascades[i];
         vec4 clip = toShadow * vec4(p, 1.0);
         // The viewport flips y
         vec2 uv = vec2(clip.x, -clip.y) * 0.5 + 0.5;
-        if (all(greaterThan(uv, vec2(0.01))) && all(lessThan(uv, vec2(0.99))) && clip.z > 0.0) {
-            // Shadow map offsets of one block along the surface
-            vec3 du = (toShadow * vec4(tangent, 0.0)).xyz * vec3(0.5, -0.5, 1.0);
-            vec3 dv = (toShadow * vec4(bitangent, 0.0)).xyz * vec3(0.5, -0.5, 1.0);
-            vec3 center = vec3(uv, clip.z);
-            float depthPerBlock = abs((toShadow * vec4(info.light_dir.xyz, 0.0)).z);
-            float minRadius = SHADOW_MIN_TEXELS * texel;
-            float maxRadius = max(SHADOW_MAX_RADIUS, minRadius);
-
-            // The widest edge: how much of it is occluded, and the mean distance of the occluders
-            float occluders = 0.0;
-            float occluderDepth = 0.0;
-            for (int t = 0; t < SHADOW_TAP_COUNT; t++) {
-                vec2 o = SHADOW_TAPS[t] * maxRadius;
-                vec3 q = center + du * o.x + dv * o.y;
-                vec4 depths = textureGather(shadowMaps[i], q.xy, 0);
-                vec4 occludes = shadowGatherWeights(i, q.xy) * vec4(greaterThan(depths, vec4(q.z)));
-                occluders += dot(occludes, vec4(1.0));
-                occluderDepth += dot(occludes, depths - q.z);
-            }
-            if (occluders < 1e-4) {
-                return 1.0;
-            }
-            if (occluders > float(SHADOW_TAP_COUNT) - 1e-4) {
-                return 0.0;
-            }
-            float occluderDist = occluderDepth / (occluders * depthPerBlock);
-            float radius = clamp(occluderDist * SHADOW_SPREAD, minRadius, maxRadius);
-            if (radius > 0.999 * maxRadius) {
-                // The lookups above are the ones of this edge
-                return 1.0 - occluders / float(SHADOW_TAP_COUNT);
-            }
-
-            float lit = 0.0;
-            for (int t = 0; t < SHADOW_TAP_COUNT; t++) {
-                lit += shadowMapLit(i, center + (du * SHADOW_TAPS[t].x + dv * SHADOW_TAPS[t].y) * radius);
-            }
-            return lit / float(SHADOW_TAP_COUNT);
+        vec2 border = min(uv, 1.0 - uv);
+        float inside = min(border.x, border.y);
+        if (inside <= 0.01 || clip.z <= 0.0) {
+            continue;
         }
+
+        // Shadow map offsets (uv, depth) of one block along the surface, and from them the change
+        // of the surface's depth per uv. Surfaces almost along the light get a limited slope:
+        // they receive almost no light anyway.
+        vec3 du = (toShadow * vec4(tangent, 0.0)).xyz * vec3(0.5, -0.5, 1.0);
+        vec3 dv = (toShadow * vec4(bitangent, 0.0)).xyz * vec3(0.5, -0.5, 1.0);
+        float uvPerBlock = 1.0 / (texel * float(textureSize(shadowMaps[i], 0).x));
+        float minDet = 0.1 * uvPerBlock * uvPerBlock;
+        float det = du.x * dv.y - dv.x * du.y;
+        det = det >= 0.0 ? max(det, minDet) : min(det, -minDet);
+        vec2 depthSlope = vec2(du.z * dv.y - dv.z * du.y, dv.z * du.x - du.z * dv.x) / det;
+
+        float weight = smoothstep(0.01, SHADOW_CASCADE_BLEND, inside);
+        visibility += remaining * weight * shadowFiltered(i, vec3(uv, clip.z), depthSlope);
+        remaining *= 1.0 - weight;
     }
     // Outside of all cascades
-    return 1.0;
+    return visibility + remaining;
 }
 #else
 float directLightVisibility(vec3 pos, vec3 normal) {

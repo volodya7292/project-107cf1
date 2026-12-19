@@ -76,7 +76,28 @@ struct FrameInfo {
     vec4 origin_offset; // .w: height of the clouds above `origin_block`
     vec4 clouds; // .x: cover, .y: darkness, .zw: wind offset in blocks (wraps at CLOUD_PERIOD)
     vec4 lightning; // .x: flash, .y: azimuth of the bolt, .z: seed of the bolt, .w: brightness of the bolt
+    vec4 cloud_light; // .rgb: sky light on the clouds, .a: share of the direct light they get
+    vec4 haze; // .x: density at the camera per block, .y: how fast it thins upwards per block
 };
+
+/// Optical depth of the haze along a ray from the camera over `dist` blocks; `dirY` is the Y of the
+/// normalized ray direction. The haze is densest low and thins upwards (see `FrameInfo.haze`).
+float hazeDepth(vec4 haze, float dirY, float dist) {
+    // Change of height along the ray, in units of the thinning height
+    float x = max(dirY * dist * haze.y, -30.0);
+    float f = abs(x) < 1e-3 ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x;
+    return haze.x * dist * f;
+}
+
+/// How much of the light from `dist` blocks away along a ray gets through the haze.
+float hazeTransmittance(vec4 haze, float dirY, float dist) {
+    return exp(-hazeDepth(haze, dirY, dist));
+}
+
+/// How much of the light of the sky gets through the haze: none at and below the horizon.
+float hazeTransmittanceToSky(vec4 haze, float dirY) {
+    return dirY > 0.0 ? exp(-haze.x / (haze.y * dirY)) : 0.0;
+}
 
 vec2 normalToSphericalAngles(vec3 normal) {
     normal = normalize(normal);
