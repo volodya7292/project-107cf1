@@ -2,7 +2,7 @@ use crate::module::main_renderer::constants::{
     COMPUTE_LOCAL_THREADS_1D, COMPUTE_LOCAL_THREADS_2D, TEXTURE_ID_NONE,
 };
 use crate::module::ui::color::Color;
-use common::glm::{Mat4, U32Vec4, UVec2, Vec2, Vec4};
+use common::glm::{I32Vec4, Mat4, U32Vec4, UVec2, Vec2, Vec4};
 use lazy_static::lazy_static;
 use vk_wrapper::{
     BindingLoc, BindingType, DescriptorSet, ShaderBinding, ShaderBindingDescription, ShaderStageFlags,
@@ -48,6 +48,14 @@ pub(crate) struct FrameInfo {
     pub(crate) night_sky: Vec4,
     pub(crate) shadow_cascades: [Mat4; N_SHADOW_CASCADES],
     pub(crate) shadow_texel_sizes: Vec4,
+    /// The origin of the rendered coordinates in the world: the block it is in and its position in it.
+    pub(crate) origin_block: I32Vec4,
+    /// `.w`: height of the clouds above `origin_block`.
+    pub(crate) origin_offset: Vec4,
+    /// Cover, darkness and the wind offset of the clouds.
+    pub(crate) clouds: Vec4,
+    /// Flash, and azimuth, seed and brightness of the bolt.
+    pub(crate) lightning: Vec4,
 }
 
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the

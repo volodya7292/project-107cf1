@@ -1,6 +1,7 @@
 pub mod controls;
 pub(crate) mod day_cycle;
 mod ui;
+mod weather;
 
 use crate::default_resource_mapping::DefaultResourceMapping;
 use crate::dev_config::DevConfig;
@@ -9,7 +10,9 @@ use crate::game::controls::{Action, Binding, BindingCapture, CAPTURE_CANCEL_KEY,
 use crate::rendering::block_outline::BlockOutline;
 use crate::rendering::{self, material_pipelines};
 use crate::rendering::material_pipelines::MaterialPipelines;
+use crate::game::weather::WeatherEffects;
 use crate::rendering::overworld_renderer::OverworldRenderer;
+use crate::rendering::precipitation::PrecipitationUniforms;
 use crate::rendering::ui::register_ui_elements;
 use crate::resource_mapping::TextureSource;
 use approx::AbsDiffEq;
@@ -194,6 +197,7 @@ pub struct MainApp {
     selected_hotbar_slot: u32,
     post_distortions_uniforms: Arc<Mutex<PostProcessDistortionsUniforms>>,
     post_distortions_enabled: Arc<AtomicBool>,
+    weather_effects: WeatherEffects,
 
     cursor_grab: bool,
     binding_capture: Option<BindingCapture>,
@@ -315,12 +319,27 @@ impl MainApp {
 
         let post_distortions_uniforms = Arc::new(Mutex::new(PostProcessDistortionsUniforms::default()));
         let post_distortions_enabled = Arc::new(AtomicBool::new(false));
+        let precipitation_uniforms = Arc::new(Mutex::new(PrecipitationUniforms::default()));
+        let precipitation_enabled = Arc::new(AtomicBool::new(false));
         let renderer_post_processes = vec![
             PostProcess {
                 name: "sky".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_sky.frag.spv").to_vec(),
                 uniform_data: Arc::new(Mutex::new(())),
                 enabled: None,
+            },
+            PostProcess {
+                name: "god_rays".to_string(),
+                shader_code: include_bytes!("../res/shaders/post_process/post_god_rays.frag.spv").to_vec(),
+                uniform_data: Arc::new(Mutex::new(())),
+                enabled: None,
+            },
+            PostProcess {
+                name: "precipitation".to_string(),
+                shader_code: include_bytes!("../res/shaders/post_process/post_precipitation.frag.spv")
+                    .to_vec(),
+                uniform_data: precipitation_uniforms.clone(),
+                enabled: Some(precipitation_enabled.clone()),
             },
             PostProcess {
                 name: "liquid_distortions".to_string(),
@@ -456,6 +475,7 @@ impl MainApp {
             selected_hotbar_slot: 0,
             post_distortions_uniforms,
             post_distortions_enabled,
+            weather_effects: WeatherEffects::new(precipitation_uniforms, precipitation_enabled),
             cursor_grab: false,
             binding_capture: None,
             root_entity,
@@ -974,6 +994,7 @@ impl MainApp {
             Action::Jump
             | Action::ToggleFlying
             | Action::ToggleStreamPos
+            | Action::NextWeather
             | Action::PrintPosition
             | Action::PlaceBlock
             | Action::BreakBlock => {
@@ -985,6 +1006,12 @@ impl MainApp {
                     }
                     (Action::ToggleStreamPos, true) => {
                         curr_state.change_stream_pos = !curr_state.change_stream_pos;
+                    }
+                    (Action::NextWeather, true) => {
+                        curr_state.overworld.interface().update_persisted_state(&|state| {
+                            let next = state.weather.kind().cycled();
+                            state.weather.set_kind(next, state.seed);
+                        });
                     }
                     (Action::PrintPosition, true) => {
                         let player_state = curr_state.overworld.interface().persisted_state().player_state();
@@ -1742,6 +1769,17 @@ impl EngineModule for MainApp {
                 let selected_line = format!("Selected: {selected_name}");
                 let day_time = curr_state.overworld.interface().persisted_state().day_time;
                 let time_line = format!("Time: {}", day_cycle::clock_time(day_time));
+                let weather = curr_state.overworld.interface().persisted_state().weather;
+                let levels = weather.levels();
+                let local = self.weather_effects.local_precipitation();
+                let weather_line = format!(
+                    "Weather: {} (clouds {:.2}, rain {:.2}, snow {:.2}, storm {:.2})",
+                    weather.kind().name(),
+                    levels.clouds,
+                    local.rain,
+                    local.snow,
+                    levels.storm
+                );
 
                 let debug_info_state = reactor.root_state(&ui_root_states::DEBUG_INFO).unwrap();
                 debug_info_state.update(vec![
@@ -1751,6 +1789,7 @@ impl EngineModule for MainApp {
                     look_at_line,
                     selected_line,
                     time_line,
+                    weather_line,
                     format!("MainApp: {:.1} ms", app_time * 1000.0),
                     format!("Input: {:.1} ms", input_time * 1000.0),
                     format!("UIInteractionManager: {:.1} ms", ui_inter_manager_time * 1000.0),
@@ -1769,11 +1808,33 @@ impl EngineModule for MainApp {
             self.last_debug_text_update = now;
         }
 
-        // The sun follows the time of day of the world
+        // The sun follows the time of day of the world, the sky its weather
         if let Some(state) = &self.game_state {
-            let day_time = state.lock().overworld.interface().persisted_state().day_time;
-            ctx.module_mut::<MainRenderer>()
-                .set_sun_direction(day_cycle::sun_direction(day_time), day_cycle::sun_path_axis());
+            let (overworld, persisted) = {
+                let state = state.lock();
+                (Arc::clone(&state.overworld), state.overworld.interface().persisted_state())
+            };
+            let sky_weather = persisted.player_state().position().map(|position| {
+                self.weather_effects.update(
+                    delta_time,
+                    persisted.weather.levels(),
+                    position,
+                    &overworld,
+                    &self.default_queue,
+                )
+            });
+            let (fog_start, fog_end) = fog_range_for_render_distance(self.settings.render_distance);
+            let visibility = self.weather_effects.visibility();
+
+            let mut renderer = ctx.module_mut::<MainRenderer>();
+            renderer.set_sun_direction(
+                day_cycle::sun_direction(persisted.day_time),
+                day_cycle::sun_path_axis(),
+            );
+            renderer.set_weather(sky_weather.unwrap_or_default());
+            renderer.set_fog_distance(fog_start * visibility, fog_end * visibility);
+        } else {
+            ctx.module_mut::<MainRenderer>().set_weather(Default::default());
         }
 
         if self.is_menu_visible().unwrap_or(true) {
@@ -1905,6 +1966,7 @@ fn on_tick(main_state: Arc<Mutex<GameProcessState>>, overworld_renderer: Arc<Mut
         curr_state.overworld.interface().update_persisted_state(&|state| {
             state.tick_count = tick_count;
             state.advance_day_time(1.0 / DAY_LENGTH_TICKS as f64);
+            state.tick_weather();
         });
     }
 }

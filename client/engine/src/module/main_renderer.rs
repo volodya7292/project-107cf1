@@ -62,7 +62,7 @@ use crate::module::main_renderer::mesh_streamer::MeshStreamer;
 use crate::module::main_renderer::present::{Presenter, SurfaceStatus};
 use crate::module::main_renderer::resources::{MaterialPipelineParams, RendererResources};
 use crate::module::main_renderer::settings::scaled_render_size;
-use crate::module::main_renderer::sky::SkyLighting;
+use crate::module::main_renderer::sky::{SkyLighting, SkyWeather};
 use crate::module::main_renderer::stage::compose::ComposeStage;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
@@ -76,7 +76,7 @@ use crate::module::scene::{N_MAX_OBJECTS, Scene};
 use crate::utils::wsi::real_window_size;
 use camera::PerspectiveCamera;
 use common::glm;
-use common::glm::{DVec3, Mat4, U32Vec2, U32Vec4, Vec2, Vec3, Vec4};
+use common::glm::{DVec3, I32Vec3, Mat4, U32Vec2, U32Vec4, Vec2, Vec3, Vec4};
 use common::parking_lot::Mutex;
 use common::resource_file::ResourceRef;
 use common::scene::relation::Relation;
@@ -142,6 +142,7 @@ pub struct MainRenderer {
     update_handlers: Vec<Box<UpdateHandler>>,
     stage_manager: StageManager,
     lighting: SkyLighting,
+    weather: SkyWeather,
     /// The axis the sun turns around over the day.
     sun_path_axis: Vec3,
     fog_distance: Vec2,
@@ -292,6 +293,7 @@ impl MainRenderer {
             update_handlers: vec![],
             stage_manager,
             lighting: SkyLighting::new(Vec3::new(0.48, 0.72, 0.50)),
+            weather: SkyWeather::default(),
             sun_path_axis: Vec3::z(),
             fog_distance: Vec2::zeros(),
             last_timings: Default::default(),
@@ -329,8 +331,19 @@ impl MainRenderer {
         self.sun_path_axis = path_axis;
     }
 
+    /// The light of the sun's position, without the weather.
     pub fn lighting(&self) -> &SkyLighting {
         &self.lighting
+    }
+
+    /// Sets the clouds and lightning of the sky; they also change the light.
+    pub fn set_weather(&mut self, weather: SkyWeather) {
+        self.weather = weather;
+    }
+
+    /// The position the rendered coordinates are relative to; it moves when the camera gets far away.
+    pub fn camera_pos_pivot(&self) -> DVec3 {
+        self.camera_pos_pivot
     }
 
     pub fn settings(&self) -> &Settings {
@@ -676,7 +689,14 @@ impl MainRenderer {
         let cam_dir = camera.direction();
         let cam_proj = camera.projection();
         let cam_view: Mat4 = camera::create_view_matrix(&cam_pos, camera.rotation());
-        let light = &self.lighting;
+        let light = &self.lighting.with_weather(&self.weather);
+        let weather = &self.weather;
+        let origin_block = self.camera_pos_pivot.map(f64::floor);
+        let origin_offset: Vec3 = glm::convert(self.camera_pos_pivot - origin_block);
+        let cloud_offset = weather.cloud_offset.map(|v| v.rem_euclid(shader_ids::CLOUD_PERIOD as f64));
+        let bolt = weather.bolt.map_or(Vec4::zeros(), |bolt| {
+            Vec4::new(0.0, bolt.azimuth, bolt.seed, bolt.brightness)
+        });
         let (shadow_cascades, shadow_texel_sizes) =
             shadow::cascades(cam_pos, light.light_dir, self.sun_path_axis);
         let mut texel_sizes = Vec4::zeros();
@@ -709,6 +729,15 @@ impl MainRenderer {
             night_sky: light.night_sky.push(light.moon),
             shadow_cascades,
             shadow_texel_sizes: texel_sizes,
+            origin_block: glm::convert_unchecked::<_, I32Vec3>(origin_block).push(0),
+            origin_offset: origin_offset.push((weather.cloud_height - origin_block.y) as f32),
+            clouds: Vec4::new(
+                weather.cloud_cover,
+                weather.cloud_darkness,
+                cloud_offset.x as f32,
+                cloud_offset.y as f32,
+            ),
+            lightning: Vec4::new(weather.flash, bolt.y, bolt.z, bolt.w),
         }
     }
 

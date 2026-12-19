@@ -24,6 +24,7 @@ use crate::overworld::light_state::LightLevel;
 use crate::overworld::liquid_state::LiquidState;
 use crate::overworld::position::ClusterBlockPos;
 use crate::overworld::raw_cluster::{BlockDataImpl, RawCluster};
+use crate::overworld::weather::LocalClimate;
 use crate::registry::{Registry, StatelessBlock};
 use common::glm::{I64Vec2, I64Vec3};
 use common::types::{ConcurrentCache, ConcurrentCacheExt, HashMap};
@@ -77,6 +78,11 @@ struct RtBiome {
     terrain: NodeId,
     materials: MatId,
     map_color: [u8; 3],
+}
+
+struct WeatherClimate {
+    temperature: Option<usize>,
+    humidity: Option<usize>,
 }
 
 struct RtProp {
@@ -224,6 +230,8 @@ pub struct WorldGen {
     densities: CompiledDensities,
     materials: CompiledMaterials,
     climate: Vec<(NodeId, f32)>,
+    /// Indices into `climate` of the parameters the weather depends on.
+    weather_climate: WeatherClimate,
     biomes: Vec<RtBiome>,
     props: Vec<RtProp>,
     deposits: Vec<RtDeposit>,
@@ -368,6 +376,10 @@ impl WorldGen {
             materials,
             prop_reach,
             empty_fill_top,
+            weather_climate: WeatherClimate {
+                temperature: climate.iter().position(|p| p.name == "temperature"),
+                humidity: climate.iter().position(|p| p.name == "humidity"),
+            },
             climate: climate_ids,
             biomes: rt_biomes,
             props: rt_props,
@@ -445,6 +457,20 @@ impl WorldGen {
             .iter()
             .map(|(id, _)| self.densities.eval(*id, &p, &mut ctx))
             .collect()
+    }
+
+    /// Temperature and humidity at a block column, for the weather; 0 where the world has no such
+    /// climate parameter.
+    pub fn local_climate(&self, x: i64, z: i64) -> LocalClimate {
+        let mut ctx = self.densities.new_ctx();
+        let p = SamplePos::at_block(I64Vec3::new(x, 0, z));
+        let mut value = |param: Option<usize>| {
+            param.map_or(0.0, |i| self.densities.eval(self.climate[i].0, &p, &mut ctx))
+        };
+        LocalClimate {
+            temperature: value(self.weather_climate.temperature),
+            humidity: value(self.weather_climate.humidity),
+        }
     }
 
     /// The biome whose climate point is nearest to the climate at a position (no blending).

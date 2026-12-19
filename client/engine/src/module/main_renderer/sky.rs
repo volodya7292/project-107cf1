@@ -1,7 +1,7 @@
 //! The sky of `sky.glsl` on the CPU. The light on the terrain is derived from it, so its colors
 //! follow the sky above: blue shadows at noon, a warm sun and violet shadows at sunset, moonlight at night.
 
-use common::glm::{DVec3, Vec3};
+use common::glm::{DVec2, DVec3, Vec3};
 
 // The model and constants of `sky.glsl`
 const BETA_R: DVec3 = DVec3::new(5.5e-6, 13.0e-6, 22.4e-6);
@@ -107,6 +107,73 @@ impl SkyLighting {
             sun_tint: to_f32(sun_tint),
             night_sky: to_f32(NIGHT_SKY * night),
             moon: (moon * night) as f32,
+        }
+    }
+}
+
+/// Clouds and lightning: what the weather shows in the sky and does to the light.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct SkyWeather {
+    /// How much of the sky the clouds cover, `0..=1`.
+    pub cloud_cover: f32,
+    /// How dark the clouds are, `0..=1`: rain clouds are grey, storm clouds nearly black.
+    pub cloud_darkness: f32,
+    /// How far the wind has carried the clouds, in blocks along X and Z.
+    pub cloud_offset: DVec2,
+    /// World Y of the clouds.
+    pub cloud_height: f64,
+    /// Brightness of a lightning flash, `0` without one.
+    pub flash: f32,
+    pub bolt: Option<LightningBolt>,
+}
+
+/// A lightning bolt in the sky, from the clouds down to the horizon.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LightningBolt {
+    /// Direction of the bolt around the viewer, in radians from +X towards +Z.
+    pub azimuth: f32,
+    /// Varies the shape of the bolt.
+    pub seed: f32,
+    /// How bright the bolt is, `0..=1`.
+    pub brightness: f32,
+}
+
+/// Clouds start to dim and grey the light from this cover on; isolated clouds do not.
+const OVERCAST_START: f32 = 0.3;
+/// Under a full overcast, the sky light keeps this much of the clear sky light and gains this much
+/// of the sunlight, which the clouds scatter.
+const OVERCAST_SKY_LIGHT: f32 = 0.75;
+const OVERCAST_SUNLIGHT: f32 = 0.45;
+/// How much darker the darkest clouds make the sky light.
+const STORM_DIMMING: f32 = 0.6;
+/// The cold tint of the light under clouds.
+const OVERCAST_TINT: Vec3 = Vec3::new(0.95, 1.0, 1.08);
+/// Color of the light of a lightning flash, per unit of flash.
+const FLASH_LIGHT: Vec3 = Vec3::new(1.2, 1.3, 1.6);
+
+impl SkyLighting {
+    /// The light under `weather`'s clouds and flash. The direct light is left as it is: the
+    /// shaders shadow it with the clouds where they are.
+    pub fn with_weather(&self, weather: &SkyWeather) -> Self {
+        let lum = |c: Vec3| c.dot(&Vec3::new(0.2126, 0.7152, 0.0722));
+        let overcast = smoothstep(OVERCAST_START as f64, 1.0, weather.cloud_cover as f64) as f32;
+        let dimming = 1.0 - STORM_DIMMING * weather.cloud_darkness;
+
+        let grey_sky = (lum(self.ambient_color) * OVERCAST_SKY_LIGHT + lum(self.light_color) * OVERCAST_SUNLIGHT)
+            * dimming;
+        let grey_horizon = lum(self.horizon_color) * 0.8 * dimming;
+        let flash = FLASH_LIGHT * weather.flash;
+
+        Self {
+            ambient_color: self
+                .ambient_color
+                .lerp(&(OVERCAST_TINT * grey_sky), overcast)
+                + flash,
+            horizon_color: self
+                .horizon_color
+                .lerp(&(OVERCAST_TINT * grey_horizon), overcast)
+                + flash * 0.3,
+            ..*self
         }
     }
 }
@@ -296,6 +363,32 @@ mod tests {
         assert!(night.light_color.z > night.light_color.x);
         assert!(night.light_color.y < 0.25 * noon.light_color.y);
         assert!(night.horizon_color.y < 0.1 * noon.horizon_color.y);
+    }
+
+    #[test]
+    fn overcast_light_is_grey_and_darker_in_storms() {
+        let noon = SkyLighting::new(sun_at(0.83));
+        let clear = noon.with_weather(&SkyWeather {
+            cloud_cover: 0.15,
+            ..Default::default()
+        });
+        assert_eq!(clear, noon);
+
+        let overcast = |darkness| {
+            noon.with_weather(&SkyWeather {
+                cloud_cover: 1.0,
+                cloud_darkness: darkness,
+                ..Default::default()
+            })
+        };
+        let lum = |c: Vec3| luminance(DVec3::new(c.x as f64, c.y as f64, c.z as f64));
+        let (cloudy, storm) = (overcast(0.0), overcast(1.0));
+        // Brighter than the blue sky light alone, as it gets some of the sunlight
+        assert!(lum(cloudy.ambient_color) > lum(noon.ambient_color) * 0.9);
+        assert!(lum(storm.ambient_color) < 0.5 * lum(cloudy.ambient_color));
+        let saturation = |c: Vec3| c.max() / c.min();
+        assert!(saturation(cloudy.ambient_color) < saturation(noon.ambient_color));
+        assert_eq!(cloudy.light_color, noon.light_color);
     }
 
     /// Prints the light over a day: `cargo test -p engine sky::tests::print_day -- --ignored --nocapture`

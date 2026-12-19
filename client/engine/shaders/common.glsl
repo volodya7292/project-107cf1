@@ -71,6 +71,11 @@ struct FrameInfo {
     vec4 night_sky; // .rgb: added to the scattered sky, .a: visibility of the moon
     mat4 shadow_cascades[SHADOW_CASCADES]; // world to shadow map clip space
     vec4 shadow_texel_sizes; // size of a shadow map texel per cascade, in blocks
+    // The origin of the rendered coordinates in the world: the block it is in and its position in it
+    ivec4 origin_block;
+    vec4 origin_offset; // .w: height of the clouds above `origin_block`
+    vec4 clouds; // .x: cover, .y: darkness, .zw: wind offset in blocks (wraps at CLOUD_PERIOD)
+    vec4 lightning; // .x: flash, .y: azimuth of the bolt, .z: seed of the bolt, .w: brightness of the bolt
 };
 
 vec2 normalToSphericalAngles(vec3 normal) {

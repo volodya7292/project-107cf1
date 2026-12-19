@@ -19,6 +19,9 @@
 /// Depths seen from the sun (or the moon), one map per cascade
 #define BINDING_SHADOW_MAPS 9
 #define SHADOW_CASCADES 2
+/// The cloud pattern repeats every this many blocks along X and Z; the wind offset of the clouds
+/// wraps around at it
+#define CLOUD_PERIOD 262144
 
 
 /// Specific to material pipeline descriptor set for its per-frame resources

@@ -48,10 +48,12 @@ pub enum Action {
     ToggleCursorGrab,
     /// Time of day runs fast while held.
     FastForwardTime,
+    /// Switches to the next kind of weather.
+    NextWeather,
 }
 
 impl Action {
-    pub const COUNT: usize = Self::FastForwardTime as usize + 1;
+    pub const COUNT: usize = Self::NextWeather as usize + 1;
 
     /// Every action once, grouped for the settings view.
     pub const SECTIONS: [(&'static str, &'static [Action]); 5] = [
@@ -87,6 +89,7 @@ impl Action {
                 Self::PrintPosition,
                 Self::ToggleCursorGrab,
                 Self::FastForwardTime,
+                Self::NextWeather,
             ],
         ),
     ];
@@ -116,6 +119,7 @@ impl Action {
             Self::PrintPosition => "Print Position",
             Self::ToggleCursorGrab => "Cursor Grab",
             Self::FastForwardTime => "Fast Time",
+            Self::NextWeather => "Next Weather",
         }
     }
 
@@ -144,6 +148,7 @@ impl Action {
             Self::PrintPosition => (Key(KeyCode::KeyP), None),
             Self::ToggleCursorGrab => (Key(KeyCode::KeyT), None),
             Self::FastForwardTime => (Key(KeyCode::KeyK), None),
+            Self::NextWeather => (Key(KeyCode::KeyN), None),
         };
         [Some(a), b]
     }

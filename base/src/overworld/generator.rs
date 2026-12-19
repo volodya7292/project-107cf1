@@ -1,7 +1,10 @@
 use crate::main_registry::MainRegistry;
 use crate::overworld::position::{BlockPos, ClusterPos};
 use crate::overworld::raw_cluster::RawCluster;
+use crate::overworld::structure::world::WorldState;
 use crate::overworld::structure::{Structure, StructuresIter};
+use crate::overworld::weather::LocalClimate;
+use crate::overworld::worldgen::WorldGen;
 use crate::utils::white_noise::WhiteNoise;
 use bit_vec::BitVec;
 use common::glm::I64Vec3;
@@ -187,6 +190,40 @@ impl OverworldGenerator {
         let spawn_point = aligned_world_center.offset(&rel_spawn_point.0);
 
         spawn_point
+    }
+
+    /// Climate at a block for the weather, colder high above the sea. `None` outside of worlds.
+    pub fn local_climate(&self, pos: BlockPos) -> Option<LocalClimate> {
+        self.with_world_at(pos, |world, center| {
+            let rel = pos.0 - center;
+            let above_sea = (rel.y - world.settings().sea_level) as f32;
+            world.local_climate(rel.x, rel.z).at_height(above_sea)
+        })
+    }
+
+    /// Y of the sea level of the world at a block. `None` outside of worlds.
+    pub fn sea_level_at(&self, pos: BlockPos) -> Option<i64> {
+        self.with_world_at(pos, |world, center| center.y + world.settings().sea_level)
+    }
+
+    /// Calls `f` with the generator of the world at `pos` and the block its coordinates are
+    /// relative to.
+    fn with_world_at<R>(&self, pos: BlockPos, f: impl FnOnce(&WorldGen, I64Vec3) -> R) -> Option<R> {
+        let reg = self.main_registry.registry();
+        let world_st = reg.get_structure(self.main_registry.structure_world()).unwrap();
+        let world_pos = self.gen_world_pos(pos);
+        if !world_pos.present {
+            return None;
+        }
+        let world_seed = self.get_world_seed(world_pos.center_pos);
+        let cache = self
+            .structure_states
+            .get_with((world_st.uid(), world_pos.center_pos), || {
+                Arc::new(OnceLock::new())
+            });
+        let world = WorldState::get_or_init(&cache, world_seed, self).world_gen();
+        // Like cluster generation: relative to the aligned center
+        Some(f(world, world_pos.center_pos.cluster_pos().to_block_pos().0))
     }
 
     pub fn generate_cluster(&self, cluster: &mut RawCluster, pos: ClusterPos) {

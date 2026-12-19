@@ -4,6 +4,7 @@
 #define FN_TEXTURE_ATLAS
 #define ENGINE_PIXEL_SHADER
 #include "../../../engine/shaders/object3d.glsl"
+#include "../../../engine/shaders/clouds.glsl"
 #include "liquid_wave.glsl"
 
 layout(location = 0) in Output {
@@ -226,6 +227,9 @@ void main() {
     if (lambert > 0.0 && open > 0.0) {
         // Per pixel, not per texel: snapped to texels, the edge would jump a texel at a time with the sun
         lit = directLightVisibility(vs_in.world_pos, NdotL >= 0.0 ? N : -N);
+        if (lit > 0.0) {
+            lit *= cloudShadow(vs_in.world_pos, toLight, info.origin_block, info.origin_offset, info.clouds);
+        }
     }
     vec3 direct = info.light_color.rgb * (lambert * lit * open) * mix(1.0, ao, 0.4);
 
@@ -266,7 +270,7 @@ void main() {
     // Glints fade out before their texels get smaller than a pixel
     if ((flags & MATERIAL_FLAG_SPARKLE) != 0u && NdotL > 0.0 && dist < 28.0) {
         float glint = sparkle(texelId, N, toLight, -viewRayDir) * lit * open * (1.0 - smoothstep(14.0, 28.0, dist));
-        emission += info.light_color.rgb * glint * 8.0;
+        emission += info.light_color.rgb * glint * 2.0;
     }
 
     writeOutput(vs_in.world_pos, outAlbedo, mat.specular, emission, N);

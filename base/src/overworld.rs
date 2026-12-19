@@ -16,6 +16,7 @@ pub mod orchestrator;
 pub mod position;
 pub mod raw_cluster;
 pub mod structure;
+pub mod weather;
 pub mod worldgen;
 
 use crate::main_registry::MainRegistry;
@@ -25,6 +26,7 @@ use crate::overworld::interface::OverworldInterface;
 pub use crate::overworld::orchestrator::OverworldOrchestrator;
 use crate::overworld::position::{ClusterBlockPos, ClusterPos};
 use crate::overworld::raw_cluster::{BlockData, BlockDataImpl, CompressedCluster, RawCluster};
+use crate::overworld::weather::Weather;
 use crate::registry::Registry;
 use accessor::OverworldAccessor;
 use common::glm::{DVec3, Vec3};
@@ -373,6 +375,8 @@ pub struct OverworldState {
     /// Time of day as a fraction of the day: 0 is midnight, 0.25 sunrise, 0.5 noon, 0.75 sunset.
     #[serde(default = "start_day_time")]
     pub day_time: f64,
+    #[serde(default)]
+    pub weather: Weather,
 }
 
 fn start_day_time() -> f64 {
@@ -386,6 +390,7 @@ impl OverworldState {
             tick_count: 0,
             player_state: PlayerState::new(),
             day_time: START_DAY_TIME,
+            weather: Weather::new(seed),
         }
     }
 
@@ -396,6 +401,11 @@ impl OverworldState {
     /// Moves the time of day forward by `days`, wrapping around midnight.
     pub fn advance_day_time(&mut self, days: f64) {
         self.day_time = (self.day_time + days).rem_euclid(1.0);
+    }
+
+    /// Moves the weather on by a game tick.
+    pub fn tick_weather(&mut self) {
+        self.weather.tick(self.seed);
     }
 
     pub fn update_player_state<F: FnOnce(&mut PlayerState)>(&mut self, f: F) {
