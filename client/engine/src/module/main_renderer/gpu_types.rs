@@ -60,6 +60,10 @@ pub(crate) struct FrameInfo {
     pub(crate) cloud_light: Vec4,
     /// `.x`: density of the haze at the camera per block, `.y`: how fast it thins upwards per block.
     pub(crate) haze: Vec4,
+    /// The scattered sky at the zenith, and low above the horizon towards the sun and away from it.
+    pub(crate) sky_zenith: Vec4,
+    pub(crate) sky_horizon_sun: Vec4,
+    pub(crate) sky_horizon_away: Vec4,
 }
 
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the

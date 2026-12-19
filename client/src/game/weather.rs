@@ -1,6 +1,7 @@
 //! What the weather looks like where the player is: clouds moving with the wind, rain or snow as
 //! the climate there decides, and lightning in thunderstorms.
 
+use crate::rendering::clouds::CloudUniforms;
 use crate::rendering::precipitation::{HeightMap, PrecipitationUniforms};
 use base::overworld::Overworld;
 use base::overworld::position::BlockPos;
@@ -61,6 +62,7 @@ impl Strike {
 pub struct WeatherEffects {
     precipitation_uniforms: Arc<Mutex<PrecipitationUniforms>>,
     precipitation_enabled: Arc<AtomicBool>,
+    cloud_uniforms: Arc<Mutex<CloudUniforms>>,
 
     climate: Option<LocalClimate>,
     sea_level: Option<i64>,
@@ -85,10 +87,12 @@ impl WeatherEffects {
     pub fn new(
         precipitation_uniforms: Arc<Mutex<PrecipitationUniforms>>,
         precipitation_enabled: Arc<AtomicBool>,
+        cloud_uniforms: Arc<Mutex<CloudUniforms>>,
     ) -> Self {
         Self {
             precipitation_uniforms,
             precipitation_enabled,
+            cloud_uniforms,
             climate: None,
             sea_level: None,
             climate_timer: 0.0,
@@ -183,9 +187,19 @@ impl WeatherEffects {
         let height = ((position.y - sea_level) as f32).clamp(-HAZE_HEIGHT, 4.0 * HAZE_HEIGHT);
         let haze = sea_level_haze * (-height / HAZE_HEIGHT).exp();
 
+        let cloud_darkness = (0.5 * levels.precipitation + 0.45 * levels.storm).min(1.0);
+        self.cloud_uniforms
+            .lock()
+            .fill(
+                position.xz() + self.cloud_offset,
+                (position.y - sea_level - CLOUD_ALTITUDE) as f32,
+                levels.clouds,
+                cloud_darkness,
+            );
+
         SkyWeather {
             cloud_cover: levels.clouds,
-            cloud_darkness: (0.5 * levels.precipitation + 0.45 * levels.storm).min(1.0),
+            cloud_darkness,
             cloud_offset: self.cloud_offset,
             cloud_height: sea_level + CLOUD_ALTITUDE,
             flash,

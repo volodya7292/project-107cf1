@@ -78,6 +78,10 @@ struct FrameInfo {
     vec4 lightning; // .x: flash, .y: azimuth of the bolt, .z: seed of the bolt, .w: brightness of the bolt
     vec4 cloud_light; // .rgb: sky light on the clouds, .a: share of the direct light they get
     vec4 haze; // .x: density at the camera per block, .y: how fast it thins upwards per block
+    // The scattered sky at the zenith, and low above the horizon towards the sun and away from it
+    vec4 sky_zenith;
+    vec4 sky_horizon_sun;
+    vec4 sky_horizon_away;
 };
 
 /// Optical depth of the haze along a ray from the camera over `dist` blocks; `dirY` is the Y of the

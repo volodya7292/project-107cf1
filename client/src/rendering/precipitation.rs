@@ -8,9 +8,7 @@ use base::overworld::position::BlockPos;
 use base::overworld::raw_cluster::BlockDataImpl;
 use common::glm::{I64Vec3, Vec2};
 
-mod header {
-    include!(concat!(env!("OUT_DIR"), "/precipitation.rs"));
-}
+use super::shader_constants as header;
 
 /// Columns of the height map along X and Z.
 pub const GRID: usize = header::PRECIPITATION_GRID as usize;

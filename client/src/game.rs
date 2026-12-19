@@ -5,11 +5,12 @@ mod ui;
 mod weather;
 
 use crate::default_resource_mapping::DefaultResourceMapping;
-use crate::dev_config::DevConfig;
+use crate::dev_config::{CommandsFile, DevConfig};
 use crate::frame_timings_log::FrameTimingsLog;
 use crate::game::console::{Console, KeyResult};
 use crate::game::controls::{Action, Binding, BindingCapture, CAPTURE_CANCEL_KEY, CaptureResult, Controls};
 use crate::rendering::block_outline::BlockOutline;
+use crate::rendering::clouds::CloudUniforms;
 use crate::rendering::{self, material_pipelines};
 use crate::rendering::material_pipelines::MaterialPipelines;
 use crate::game::weather::WeatherEffects;
@@ -45,7 +46,7 @@ use common::{glm, image};
 use engine::event::{WSIEvent, WSIKeyboardInput};
 use engine::module::input::Input;
 use engine::module::main_renderer::vertex_mesh::{RawVertexMesh, VertexMeshCreate};
-use engine::module::main_renderer::{MainRenderer, PostProcess, WrapperObject, camera};
+use engine::module::main_renderer::{MainRenderer, PostProcess, PostProcessTarget, WrapperObject, camera};
 use engine::module::scene::Scene;
 use engine::module::text_renderer::TextRenderer;
 use engine::module::ui::UIRenderer;
@@ -220,6 +221,7 @@ pub struct MainApp {
     graph_max_ms: f32,
     last_debug_text_update: Instant,
     dev_config: DevConfig,
+    commands_file: CommandsFile,
     frame_timings_log: Option<FrameTimingsLog>,
     /// Edges of the block the player looks at; exists while an overworld is open.
     block_outline: Option<BlockOutline>,
@@ -332,18 +334,30 @@ impl MainApp {
         let post_distortions_enabled = Arc::new(AtomicBool::new(false));
         let precipitation_uniforms = Arc::new(Mutex::new(PrecipitationUniforms::default()));
         let precipitation_enabled = Arc::new(AtomicBool::new(false));
+        let cloud_uniforms = Arc::new(Mutex::new(CloudUniforms::default()));
         let renderer_post_processes = vec![
+            PostProcess {
+                name: "clouds".to_string(),
+                shader_code: include_bytes!("../res/shaders/post_process/post_clouds.frag.spv").to_vec(),
+                uniform_data: cloud_uniforms.clone(),
+                enabled: None,
+                target: PostProcessTarget::Side {
+                    divisor: rendering::clouds::RESOLUTION_DIVISOR,
+                },
+            },
             PostProcess {
                 name: "sky".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_sky.frag.spv").to_vec(),
                 uniform_data: Arc::new(Mutex::new(())),
                 enabled: None,
+                target: PostProcessTarget::Frame,
             },
             PostProcess {
                 name: "god_rays".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_god_rays.frag.spv").to_vec(),
                 uniform_data: Arc::new(Mutex::new(())),
                 enabled: None,
+                target: PostProcessTarget::Frame,
             },
             PostProcess {
                 name: "precipitation".to_string(),
@@ -351,12 +365,14 @@ impl MainApp {
                     .to_vec(),
                 uniform_data: precipitation_uniforms.clone(),
                 enabled: Some(precipitation_enabled.clone()),
+                target: PostProcessTarget::Frame,
             },
             PostProcess {
                 name: "liquid_distortions".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_distortions.frag.spv").to_vec(),
                 uniform_data: post_distortions_uniforms.clone(),
                 enabled: Some(post_distortions_enabled.clone()),
+                target: PostProcessTarget::Frame,
             },
         ];
         let mut renderer = MainRenderer::new(
@@ -486,7 +502,7 @@ impl MainApp {
             selected_hotbar_slot: 0,
             post_distortions_uniforms,
             post_distortions_enabled,
-            weather_effects: WeatherEffects::new(precipitation_uniforms, precipitation_enabled),
+            weather_effects: WeatherEffects::new(precipitation_uniforms, precipitation_enabled, cloud_uniforms),
             cursor_grab: false,
             binding_capture: None,
             console: Console::default(),
@@ -499,6 +515,7 @@ impl MainApp {
             frame_timings_log: dev_config.log_frame_timings.then(FrameTimingsLog::new),
             block_outline: None,
             dev_config,
+            commands_file: CommandsFile::default(),
         };
         ctx.register_module(game);
 
@@ -1724,6 +1741,12 @@ impl EngineModule for MainApp {
             .is_some();
         if ui_ready && let Some(world_name) = self.dev_config.autoload_world.take() {
             ctx.dispatch_callback(move |ctx, _| ui::actions::load_overworld(ctx, &world_name));
+        }
+
+        if self.is_in_game() && let Some(path) = self.dev_config.commands_file.clone() {
+            for line in self.commands_file.changed_lines(&path, delta_time) {
+                console::commands::execute(self, ctx, &line);
+            }
         }
 
         let frametime_stats = self.record_frametime(delta_time);

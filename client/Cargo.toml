@@ -21,6 +21,7 @@ dirs = { workspace = true }
 clipboard = { workspace = true }
 by_address = { workspace = true }
 bytemuck = { workspace = true }
+shader_ids = { path = "engine/shader_ids" }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 

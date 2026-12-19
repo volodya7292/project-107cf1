@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use vk_wrapper::buffer::BufferHandleImpl;
 use vk_wrapper::image::ImageParams;
 use vk_wrapper::sampler::SamplerClamp;
+use vk_wrapper::shader::BindingLoc;
 use vk_wrapper::{
     AccessFlags, Attachment, AttachmentColorBlend, AttachmentRef, BindingRes, CmdList, Device, DeviceBuffer,
     Format, Framebuffer, Image, ImageLayout, ImageMod, ImageUsageFlags, ImageView, LoadStore, Pipeline,
@@ -23,9 +24,21 @@ use vk_wrapper::{
 
 pub type PostProcessUniformData = Arc<Mutex<dyn UniformsBlock>>;
 
+/// Where a post process draws.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum PostProcessTarget {
+    /// The frame: its image is the `previousComposition` of the next post process.
+    Frame,
+    /// Images of its own, `1 / divisor` of the frame along each axis: a color (location 0) and a
+    /// number (location 1) per pixel. The post processes after it that have bindings 5 and 6
+    /// sample them there, bilinearly.
+    Side { divisor: u32 },
+}
+
 struct CustomPostProcess {
     name: String,
     pipeline: Arc<Pipeline>,
+    target: PostProcessTarget,
     uniform_data: PostProcessUniformData,
     enabled: Option<Arc<AtomicBool>>,
 }
@@ -34,6 +47,8 @@ pub struct PostProcessStage {
     device: Arc<Device>,
     quad_shader: Arc<Shader>,
     custom_process_render_pass: Arc<RenderPass>,
+    /// Of the post processes that draw to `PostProcessTarget::Side`
+    side_process_render_pass: Arc<RenderPass>,
 
     merge_render_pass: Arc<RenderPass>,
     merge_pipeline: Arc<Pipeline>,
@@ -314,6 +329,35 @@ impl PostProcessStage {
             )
             .unwrap();
 
+        let side_process_render_pass = device
+            .create_render_pass(
+                &[Format::RGBA16_FLOAT, Format::R32_FLOAT].map(|format| Attachment {
+                    format,
+                    init_layout: ImageLayout::UNDEFINED,
+                    final_layout: ImageLayout::SHADER_READ,
+                    load_store: LoadStore::FinalStore,
+                }),
+                &[Subpass::new().with_color(
+                    [0, 1]
+                        .map(|index| AttachmentRef {
+                            index,
+                            layout: ImageLayout::COLOR_ATTACHMENT,
+                        })
+                        .to_vec(),
+                )],
+                &[SubpassDependency {
+                    src_subpass: 0,
+                    dst_subpass: Subpass::EXTERNAL,
+                    src_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | PipelineStageFlags::PIXEL_SHADER,
+                    dst_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | PipelineStageFlags::PIXEL_SHADER,
+                    src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE | AccessFlags::SHADER_READ,
+                    dst_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE | AccessFlags::SHADER_READ,
+                }],
+            )
+            .unwrap();
+
         let tonemap_render_pass = device
             .create_render_pass(
                 &[Attachment {
@@ -375,6 +419,7 @@ impl PostProcessStage {
             device: Arc::clone(device),
             quad_shader,
             custom_process_render_pass,
+            side_process_render_pass,
             merge_render_pass,
             merge_pipeline,
             combine_main_overlay_render_pass,
@@ -396,6 +441,7 @@ impl PostProcessStage {
         pixel_shader: Arc<Shader>,
         uniform_data: Arc<Mutex<dyn UniformsBlock>>,
         enabled: Option<Arc<AtomicBool>>,
+        target: PostProcessTarget,
     ) {
         let signature = self
             .device
@@ -406,7 +452,7 @@ impl PostProcessStage {
             .device
             .create_graphics_pipeline(
                 PipelineOutputInfo::RenderPass {
-                    pass: self.custom_process_render_pass.clone(),
+                    pass: Arc::clone(self.custom_render_pass(target)),
                     subpass: 0,
                 },
                 PrimitiveTopology::TRIANGLE_LIST,
@@ -421,9 +467,17 @@ impl PostProcessStage {
         self.post_processes.push(CustomPostProcess {
             name: name.to_string(),
             pipeline,
+            target,
             uniform_data,
             enabled,
         });
+    }
+
+    fn custom_render_pass(&self, target: PostProcessTarget) -> &Arc<RenderPass> {
+        match target {
+            PostProcessTarget::Frame => &self.custom_process_render_pass,
+            PostProcessTarget::Side { .. } => &self.side_process_render_pass,
+        }
     }
 
     fn g_buffer_merge_stage(
@@ -554,10 +608,13 @@ impl PostProcessStage {
         input_depth: &Arc<Image>,
     ) -> Arc<Image> {
         let mut curr_back_image = input_image;
+        // The images of the last post process that drew to the side
+        let mut side_images: Option<[Arc<Image>; 2]> = None;
 
         for CustomPostProcess {
             name,
             pipeline,
+            target,
             uniform_data,
             enabled,
         } in &self.post_processes
@@ -567,18 +624,20 @@ impl PostProcessStage {
                     continue;
                 }
             }
-            let fb = resources.request(
-                &format!("post_{name}_fb"),
-                (ctx.render_size,),
-                |(render_size,), _| {
-                    self.custom_process_render_pass
-                        .create_framebuffer(
-                            *render_size,
-                            &[(0, ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED))],
-                        )
-                        .unwrap()
-                },
-            );
+            let render_pass = self.custom_render_pass(*target);
+            let size = match *target {
+                PostProcessTarget::Frame => ctx.render_size,
+                PostProcessTarget::Side { divisor } => (
+                    ctx.render_size.0.div_ceil(divisor).max(1),
+                    ctx.render_size.1.div_ceil(divisor).max(1),
+                ),
+            };
+            let fb = resources.request(&format!("post_{name}_fb"), (size,), |(size,), _| {
+                let sampled = ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED);
+                let mods = [(0, sampled.clone()), (1, sampled)];
+                let attachments = if *target == PostProcessTarget::Frame { 1 } else { 2 };
+                render_pass.create_framebuffer(*size, &mods[..attachments]).unwrap()
+            });
 
             let custom_ub_present = !uniform_data.lock().as_raw().is_empty();
             let custom_info_ub = custom_ub_present.then(|| {
@@ -625,13 +684,28 @@ impl PostProcessStage {
                         BindingRes::Buffer(custom_info_ub.handle()),
                     ));
                 }
+                if let Some(side_images) = &side_images {
+                    for (id, image) in (5..).zip(side_images) {
+                        if pipeline.signature().bindings().contains_key(&BindingLoc::new(0, id)) {
+                            bindings.push(resources_desc.create_binding(
+                                id,
+                                0,
+                                BindingRes::Image(
+                                    Arc::clone(image),
+                                    Some(Arc::clone(&self.linear_sampler)),
+                                    ImageLayout::SHADER_READ,
+                                ),
+                            ));
+                        }
+                    }
+                }
                 self.device
                     .update_descriptor_set(resources_desc.get(0), &bindings);
             }
 
             cl.begin_label(&format!("post_{name}"));
             cl.bind_pipeline(pipeline);
-            cl.begin_render_pass(&self.custom_process_render_pass, &fb, &[], false);
+            cl.begin_render_pass(render_pass, &fb, &[], false);
 
             cl.bind_graphics_inputs(pipeline.signature(), 0, &[resources_desc.get(0)], &[]);
             cl.draw(3, 0);
@@ -639,7 +713,14 @@ impl PostProcessStage {
             cl.end_render_pass();
             cl.end_label();
 
-            curr_back_image = Arc::clone(fb.get_image(0).unwrap());
+            let images = [0, 1].map(|index| fb.get_image(index).cloned());
+            match (*target, images) {
+                (PostProcessTarget::Frame, [Some(image), _]) => curr_back_image = image,
+                (PostProcessTarget::Side { .. }, [Some(color), Some(number)]) => {
+                    side_images = Some([color, number]);
+                }
+                _ => unreachable!("the render pass has these attachments"),
+            }
         }
 
         curr_back_image

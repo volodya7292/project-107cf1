@@ -3,7 +3,7 @@
 #define ENGINE_VERTEX_SHADER
 #include "../../../engine/shaders/object3d.glsl"
 #include "liquid_wave.glsl"
-#include "vertex_packing.h"
+#include "shared_constants.h"
 
 layout(location = 0) in uvec4 inPack1;
 layout(location = 1) in uint inPack2;

@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "../../../../engine/shaders/sky.glsl"
-#include "../precipitation.h"
+#include "../shared_constants.h"
 
 // Rain and snow around the camera. The drops fall in columns, one per block column; the pixel's
 // ray visits the columns it passes, near to far, and blends the drops it meets. Drops stop at the

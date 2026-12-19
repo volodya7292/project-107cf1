@@ -40,6 +40,13 @@ const NIGHT_SKY: DVec3 = DVec3::new(0.012, 0.018, 0.04);
 /// only this much of it.
 const NIGHT_CLOUD_LIGHT: f64 = 0.3;
 
+/// The sky gradient's horizon colors are those of the scattered sky at this height (Y of the
+/// direction), the sunward one this far beside the sun, in radians.
+const SKY_HORIZON_HEIGHT: f64 = 0.06;
+const SKY_SUN_SIDE_ANGLE: f64 = 0.7;
+/// The scattered sky is not brighter than this.
+const MAX_SKY: f64 = 15.0;
+
 /// Density of the haze of a clear day at sea level, per block.
 pub const CLEAR_HAZE_DENSITY: f32 = 2.5e-4;
 /// Height over which the haze thins by a factor of e, in blocks.
@@ -67,6 +74,11 @@ pub struct SkyLighting {
     pub cloud_sky_light: Vec3,
     /// Share of the direct light the clouds get.
     pub cloud_direct_light: f32,
+    /// The scattered sky at the zenith, and low above the horizon towards the sun and away from
+    /// it: the sky shader draws a gradient between them.
+    pub sky_zenith: Vec3,
+    pub sky_horizon_sun: Vec3,
+    pub sky_horizon_away: Vec3,
 }
 
 impl SkyLighting {
@@ -105,6 +117,16 @@ impl SkyLighting {
         let night = 1.0 - smoothstep(-0.25, 0.05, sun.y);
         let cloud_light = 1.0 - (1.0 - NIGHT_CLOUD_LIGHT) * night;
 
+        // Beside the sun, not at it: its glare is drawn on top
+        let azimuth = sun.z.atan2(sun.x);
+        let low_sky = |azimuth: f64| {
+            let dir = DVec3::new(azimuth.cos(), SKY_HORIZON_HEIGHT, azimuth.sin()).normalize();
+            incident_light(dir, sun).map(|v| v.min(MAX_SKY))
+        };
+        let sky_zenith = incident_light(DVec3::y(), sun).map(|v| v.min(MAX_SKY));
+        let sky_horizon_sun = low_sky(azimuth + SKY_SUN_SIDE_ANGLE);
+        let sky_horizon_away = low_sky(azimuth + std::f64::consts::PI);
+
         let (light_dir, light) = if sun.y >= 0.0 {
             (sun, sunlight)
         } else {
@@ -122,6 +144,9 @@ impl SkyLighting {
             moon: (moon * night) as f32,
             cloud_sky_light: to_f32(ambient * cloud_light),
             cloud_direct_light: cloud_light as f32,
+            sky_zenith: to_f32(sky_zenith),
+            sky_horizon_sun: to_f32(sky_horizon_sun),
+            sky_horizon_away: to_f32(sky_horizon_away),
         }
     }
 }

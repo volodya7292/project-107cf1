@@ -1,7 +1,8 @@
 use crate::game::MainApp;
 use common::log;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const FILE_NAME: &str = "dev_config.yaml";
 
@@ -22,6 +23,9 @@ pub struct DevConfig {
     pub driver: Option<String>,
     /// Starts in fullscreen instead of a window.
     pub fullscreen: bool,
+    /// File with console commands, one per line. They run while a world is open, once and again
+    /// whenever the file changes: drives the game from scripts.
+    pub commands_file: Option<PathBuf>,
     /// Settings of the `render_scene_preview` test.
     pub preview: PreviewConfig,
 }
@@ -62,6 +66,39 @@ impl Default for PreviewConfig {
             find_biome: None,
             bank_height: 25,
         }
+    }
+}
+
+/// Follows `DevConfig::commands_file`.
+#[derive(Default)]
+pub struct CommandsFile {
+    modified: Option<SystemTime>,
+    since_check: f64,
+}
+
+impl CommandsFile {
+    /// Seconds between looks at the file.
+    const INTERVAL: f64 = 0.25;
+
+    /// The lines of the file at `path`, if it changed since the last call that gave them.
+    /// `dt` is the time since the last call, in seconds.
+    pub fn changed_lines(&mut self, path: &Path, dt: f64) -> Vec<String> {
+        self.since_check += dt;
+        if self.since_check < Self::INTERVAL {
+            return vec![];
+        }
+        self.since_check = 0.0;
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if modified.is_none() || modified == self.modified {
+            return vec![];
+        }
+        self.modified = modified;
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
     }
 }
 

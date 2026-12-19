@@ -67,6 +67,7 @@ use crate::module::main_renderer::stage::compose::ComposeStage;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
 use crate::module::main_renderer::stage::post_process::PostProcessStage;
+pub use crate::module::main_renderer::stage::post_process::PostProcessTarget;
 use crate::module::main_renderer::stage::shadow::{self, ShadowStage};
 use crate::module::main_renderer::stage::{FrameView, RenderStage, StageRegistry};
 use crate::module::main_renderer::stage_manager::StageManager;
@@ -189,6 +190,7 @@ pub struct PostProcess {
     pub shader_code: Vec<u8>,
     pub uniform_data: Arc<Mutex<dyn UniformsBlock>>,
     pub enabled: Option<Arc<AtomicBool>>,
+    pub target: PostProcessTarget,
 }
 
 impl MainRenderer {
@@ -255,6 +257,7 @@ impl MainRenderer {
                         device.create_pixel_shader(&process.shader_code, name).unwrap(),
                         process.uniform_data,
                         process.enabled,
+                        process.target,
                     );
                 }
                 stage
@@ -740,6 +743,9 @@ impl MainRenderer {
             lightning: Vec4::new(weather.flash, bolt.y, bolt.z, bolt.w),
             cloud_light: light.cloud_sky_light.push(light.cloud_direct_light),
             haze: Vec4::new(weather.haze.x, weather.haze.y, 0.0, 0.0),
+            sky_zenith: light.sky_zenith.push(0.0),
+            sky_horizon_sun: light.sky_horizon_sun.push(0.0),
+            sky_horizon_away: light.sky_horizon_away.push(0.0),
         }
     }
 

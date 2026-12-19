@@ -1,5 +1,5 @@
-// Clouds high above the world, moved by the wind: puffy cumulus clouds, and a flat deck that closes
-// the sky when it is overcast. The sky shows them, and they shadow the direct light on the terrain.
+// Clouds high above the world, moved by the wind: billowing cumulus clouds, towers of them far away
+// at the horizon, and a flat deck that closes the sky when it is overcast. The sky shows them, and they shadow the direct light on the terrain.
 // Needs `common.glsl`.
 
 /// Size of the largest cloud features, in blocks. CLOUD_PERIOD is a multiple of it.
@@ -71,38 +71,38 @@ float cloudDensity(vec2 worldXZ, vec4 clouds, int octaves) {
 }
 
 /// Two layers of cumulus clouds, each with at most one cloud per cell, which stays inside its cell:
-/// few big ones in wide cells, and many small ones. Horizontal cell sizes in blocks; CLOUD_PERIOD is
-/// a multiple of them.
+/// few towering ones in wide cells, seen far away at the horizon, and many low, wide ones, which
+/// also pass over the camera. Horizontal cell sizes in blocks; CLOUD_PERIOD is a multiple of them.
 #define CUMULUS_LAYERS 2
-const float CUMULUS_CELLS[CUMULUS_LAYERS] = float[](512.0, 128.0);
+const float CUMULUS_CELLS[CUMULUS_LAYERS] = float[](2048.0, 512.0);
 /// Highest top of the clouds of each layer above the cloud base, in blocks
-const float CUMULUS_MAX_TOPS[CUMULUS_LAYERS] = float[](140.0, 45.0);
-/// Height of the clouds relative to their puffs' layout: they are squashed to be wider than high
-#define CUMULUS_FLATNESS 0.5
-/// Big puffs of a cumulus cloud
-#define CUMULUS_PUFFS 7
-/// Small puffs on each big one, for the lumpy surface
-#define CUMULUS_SUBPUFFS 3
+const float CUMULUS_MAX_TOPS[CUMULUS_LAYERS] = float[](1050.0, 340.0);
+/// Height above the cloud base at which the clouds of each layer shadow the ground
+const float CUMULUS_SHADOW_HEIGHTS[CUMULUS_LAYERS] = float[](100.0, 35.0);
+/// How much more of the sky the fields of the low clouds take than those of the towers
+#define CUMULUS_LOW_FIELDS 0.3
+/// Big puffs of a cumulus cloud: a wide body of five, a tower of three and a turret of two
+#define CUMULUS_PUFFS 10
 /// Height of the flat deck above the cloud base: the bases of the cumulus clouds hang below it
 #define CLOUD_DECK_HEIGHT 15.0
 
-/// A cumulus cloud: a smooth union of spheres with a flat base. Its spheres are in `cumulusSpheres`.
+/// A cumulus cloud: a heap of spheres with a flat base. Its spheres are in `cumulusSpheres`.
 struct Cumulus {
     vec3 boxMin;
     vec3 boxMax;
     vec2 center;
     float radius;
     float base;
-    /// How high the top puffs reach
+    /// How high the tower reaches, relative to the radius
     float tower;
     /// How much the cloud is stretched along its long axis
     float stretch;
     uint seed;
 };
 
-/// The spheres (center, radius) of the cumulus cloud at hand: its big puffs, then its small ones.
-/// Global, so that the functions do not copy them with each call.
-vec4 cumulusSpheres[CUMULUS_PUFFS * (1 + CUMULUS_SUBPUFFS)];
+/// The spheres (center, radius) of the cumulus cloud at hand. Global, so that the functions do
+/// not copy them with each call.
+vec4 cumulusSpheres[CUMULUS_PUFFS];
 
 uvec4 cloudHash4(uvec4 v) {
     v = v * 1664525u + 1013904223u;
@@ -129,14 +129,14 @@ float cloudDeck(vec4 clouds) {
 }
 
 /// Where the clouds gather, 0..1 at `xz` (in the wind-moved space): fields of clouds with open sky
-/// between them. The more cover, the more of the sky the fields take.
-float cloudFields(vec2 xz, vec4 clouds) {
-    float n = 0.65 * cloudNoise(xz / 2048.0, int(CLOUD_PERIOD / 2048.0))
-        + 0.35 * cloudNoise(xz / 1024.0 + 37.0, int(CLOUD_PERIOD / 1024.0));
-    // The noise has a spread of about 0.15 around 0.5: this threshold leaves about `fields` of it above
-    float fields = min(clouds.x * 0.9 + 0.05, 1.0);
-    float threshold = 0.72 - 0.42 * fields;
-    return smoothstep(threshold - 0.06, threshold + 0.1, n);
+/// between them. The more cover, the more of the sky the fields take; `wider`: how much more of it
+/// than the cover alone gives.
+float cloudFields(vec2 xz, vec4 clouds, float wider) {
+    float n = cloudNoise(xz / 4096.0, int(CLOUD_PERIOD / 4096.0));
+    // The noise has a spread of about 0.2 around 0.5: this threshold leaves about `fields` of it above
+    float fields = min(clouds.x * 0.9 + 0.2 + wider, 1.0);
+    float threshold = 0.8 - 0.6 * fields;
+    return smoothstep(threshold - 0.08, threshold + 0.12, n);
 }
 
 /// The cumulus cloud of `cell` of `layer` (in cells of the layer, in the wind-moved space), if it
@@ -145,90 +145,77 @@ bool cumulusOfCell(int layer, ivec2 cell, vec4 clouds, float base, out Cumulus c
     float cellSize = CUMULUS_CELLS[layer];
     int period = int(CLOUD_PERIOD / cellSize);
     uvec2 seed = uvec2(cell & (period - 1));
-    vec4 r0 = cloudRandom(seed, uint(layer) * 8u);
     bool big = layer == 0;
-    // Most cells in the fields have a small cloud, a few have a big one
-    float maxChance = big ? 0.35 + 0.3 * clouds.x : 0.7;
-    if (r0.x >= maxChance) {
+    // The cells without a cloud are the most: they are told with little work
+    float chance = cloudHash(cell + layer * 7919, period);
+    float maxChance = big ? 0.6 + 0.3 * clouds.x : 0.85;
+    if (chance >= maxChance) {
         return false;
     }
-    float field = cloudFields((vec2(cell) + 0.5) * cellSize, clouds);
-    float inField = big ? smoothstep(0.3, 1.0, field) : field;
+    // The low clouds also drift in the open sky around the fields of the towers
+    float field = cloudFields((vec2(cell) + 0.5) * cellSize, clouds, big ? 0.0 : CUMULUS_LOW_FIELDS);
     // While the cover rises, new clouds grow out of nothing instead of appearing at once
-    float grow = smoothstep(0.0, 0.15, inField * maxChance - r0.x);
+    float grow = smoothstep(0.0, 0.15, field * maxChance - chance);
     if (grow <= 0.0) {
         return false;
     }
+    vec4 r0 = cloudRandom(seed, uint(layer) * 8u);
     vec4 r1 = cloudRandom(seed, uint(layer) * 8u + 1u);
 
-    // Mostly small clouds; bigger ones inside the fields than at their edges
-    float R = big ? mix(50.0, 90.0, r0.y) : mix(12.0, 24.0, r0.y * r0.y);
-    R *= mix(0.4, 1.0, grow) * mix(0.6, 1.0, inField);
-    // Flat and wide or high: rain and storm clouds tower higher
-    // Big clouds always tower
-    c.tower = (1.0 + 1.2 * clouds.y) * (big ? mix(0.8, 1.6, r1.y) : mix(0.45, 1.35, r1.y));
-    c.stretch = mix(0.85, 1.5, r1.z);
-    float halfWidth = (0.8 + 0.6 * c.stretch) * R;
+    // Bigger clouds inside the fields than at their edges
+    float R = big ? mix(210.0, 380.0, r0.y) : mix(70.0, 160.0, r0.y);
+    R *= mix(0.4, 1.0, grow) * mix(0.6, 1.0, field);
+    // Flat heaps or high towers; rain and storm clouds tower higher
+    c.tower = min((1.0 + 0.4 * clouds.y) * (big ? mix(0.7, 1.3, r1.y) : mix(0.2, 0.7, r1.y)), 1.5);
+    c.stretch = mix(0.85, 1.3, r1.z);
+    float halfWidth = (0.75 + 0.6 * c.stretch) * R;
     c.center = (vec2(cell) + 0.5) * cellSize + (r0.zw - 0.5) * max(cellSize - 2.0 * halfWidth - 4.0, 0.0);
-    c.base = base + (r1.x - 0.5) * 6.0;
+    c.base = base + (r1.x - 0.5) * (big ? 30.0 : 12.0);
     c.radius = R;
     c.seed = (seed.x * uint(period) + seed.y) * 2u + uint(layer);
     c.boxMin = vec3(c.center.x - halfWidth, c.base, c.center.y - halfWidth);
-    c.boxMax = vec3(c.center.x + halfWidth, c.base + (1.3 + 0.45 * c.tower) * R * CUMULUS_FLATNESS, c.center.y + halfWidth);
+    c.boxMax = vec3(c.center.x + halfWidth, c.base + (0.75 + 1.3 * c.tower) * R, c.center.y + halfWidth);
     return true;
 }
 
-void cumulusSubPuffs(inout Cumulus c);
-
-/// The puffs of cumulus `c`; the small ones only with `subPuffs`.
-void cumulusPuffs(inout Cumulus c, bool subPuffs) {
+/// The big puffs of cumulus `c`.
+void cumulusPuffs(Cumulus c) {
     uvec2 seed = uvec2(c.seed, 0x5bd1u);
     vec4 r1 = cloudRandom(seed, 1u);
     vec4 r2 = cloudRandom(seed, 2u);
+    vec4 r3 = cloudRandom(seed, 3u);
     float R = c.radius;
     float b = c.base;
+    float t = c.tower;
     vec2 center = c.center;
 
     float angle = r1.y * 2.0 * M_PI;
     vec2 ax = vec2(cos(angle), sin(angle));
     vec2 side = vec2(-ax.y, ax.x);
-    float along = 0.58 * c.stretch;
-    // A wide body with lower puffs around it, the ones across turned a little, and one or two on top
-    cumulusSpheres[0] = vec4(center.x, b + 0.42 * R, center.y, 0.62 * R * mix(0.9, 1.1, r1.z));
+    float along = 0.6 * c.stretch;
+    // A wide body with lower puffs around it, the ones across turned a little
+    cumulusSpheres[0] = vec4(center.x, b + 0.34 * R, center.y, 0.58 * R * mix(0.9, 1.1, r1.z));
     vec2 p1 = center + ax * along * R;
-    cumulusSpheres[1] = vec4(p1.x, b + 0.28 * R, p1.y, 0.44 * R * mix(0.85, 1.15, r1.w));
+    cumulusSpheres[1] = vec4(p1.x, b + 0.24 * R, p1.y, 0.42 * R * mix(0.85, 1.15, r1.w));
     vec2 p2 = center - ax * along * 0.95 * R;
-    cumulusSpheres[2] = vec4(p2.x, b + 0.25 * R, p2.y, 0.40 * R * mix(0.85, 1.15, r2.x));
-    vec2 p3 = center + (side + ax * (r2.z - 0.3)) * 0.42 * R;
-    cumulusSpheres[3] = vec4(p3.x, b + 0.30 * R, p3.y, 0.38 * R * mix(0.85, 1.15, r2.y));
-    vec2 p4 = center - (side + ax * (r2.w - 0.3)) * 0.40 * R;
-    cumulusSpheres[4] = vec4(p4.x, b + 0.28 * R, p4.y, 0.36 * R * mix(0.85, 1.15, r2.z));
-    // High towers get bigger top puffs, so they stay joined to the body
-    float topSize = 0.3 + 0.12 * min(c.tower, 1.0) + 0.06 * max(c.tower - 1.0, 0.0);
-    vec2 p5 = center + ax * (r2.w - 0.5) * 0.3 * R;
-    cumulusSpheres[5] = vec4(p5.x, b + (0.55 + 0.4 * c.tower) * R, p5.y, topSize * R);
-    vec2 p6 = center + ax * 0.28 * c.stretch * R + side * (r2.x - 0.5) * 0.3 * R;
-    cumulusSpheres[6] = vec4(p6.x, b + (0.45 + 0.25 * c.tower) * R, p6.y, 0.86 * topSize * R);
-
-    if (subPuffs) {
-        cumulusSubPuffs(c);
-    }
-}
-
-/// The small puffs of cumulus `c`, after `cumulusPuffs`: they bulge out of the upper half of each big one.
-void cumulusSubPuffs(inout Cumulus c) {
-    uvec2 seed = uvec2(c.seed, 0x5bd1u);
-    for (int i = 0; i < CUMULUS_PUFFS; i++) {
-        vec4 r = cloudRandom(seed, 3u + uint(i));
-        vec4 puff = cumulusSpheres[i];
-        for (int j = 0; j < CUMULUS_SUBPUFFS; j++) {
-            float azimuth = (r.x + float(j) / float(CUMULUS_SUBPUFFS)) * 2.0 * M_PI + r.y * float(j);
-            float elevation = mix(0.25, 1.1, fract(r.z + float(j) * 0.618));
-            vec3 dir = vec3(cos(azimuth) * cos(elevation), sin(elevation), sin(azimuth) * cos(elevation));
-            float size = mix(0.36, 0.52, fract(r.w + float(j) * 0.381));
-            cumulusSpheres[CUMULUS_PUFFS + i * CUMULUS_SUBPUFFS + j] = vec4(puff.xyz + dir * (0.72 * puff.w), size * puff.w);
-        }
-    }
+    cumulusSpheres[2] = vec4(p2.x, b + 0.22 * R, p2.y, 0.40 * R * mix(0.85, 1.15, r2.x));
+    vec2 p3 = center + (side + ax * (r2.z - 0.3)) * 0.45 * R;
+    cumulusSpheres[3] = vec4(p3.x, b + 0.26 * R, p3.y, 0.38 * R * mix(0.85, 1.15, r2.y));
+    vec2 p4 = center - (side + ax * (r2.w - 0.3)) * 0.42 * R;
+    cumulusSpheres[4] = vec4(p4.x, b + 0.24 * R, p4.y, 0.36 * R * mix(0.85, 1.15, r2.z));
+    // The tower: puffs piled up, smaller towards the top, leaning to one side
+    vec2 lean = (ax * (r3.x - 0.5) + side * (r3.y - 0.5)) * 0.6 * R;
+    vec2 p5 = center + lean * 0.3;
+    cumulusSpheres[5] = vec4(p5.x, b + (0.25 + 0.5 * t) * R, p5.y, 0.50 * R);
+    vec2 p6 = center + lean * 0.65;
+    cumulusSpheres[6] = vec4(p6.x, b + (0.25 + 0.9 * t) * R, p6.y, 0.42 * R);
+    vec2 p7 = center + lean;
+    cumulusSpheres[7] = vec4(p7.x, b + (0.25 + 1.3 * t) * R, p7.y, 0.33 * R);
+    // A lower turret beside it
+    vec2 p8 = center + (ax * (r3.z < 0.5 ? 0.5 : -0.5) * c.stretch + side * (r3.w - 0.5) * 0.5) * R;
+    cumulusSpheres[8] = vec4(p8.x, b + (0.2 + 0.45 * t) * R, p8.y, 0.40 * R);
+    vec2 p9 = center + (p8 - center) * 1.15;
+    cumulusSpheres[9] = vec4(p9.x, b + (0.2 + 0.8 * t) * R, p9.y, 0.30 * R);
 }
 
 /// Smooth minimum of `a` and `b`, rounded over a width of `k`.
@@ -237,61 +224,34 @@ float cloudSmoothMin(float a, float b, float k) {
     return min(a, b) - h * h * k * 0.25;
 }
 
-/// Smooth value noise in 0..1.
-float cloudNoise3(vec3 p) {
-    ivec3 i = ivec3(floor(p));
-    vec3 f = fract(p);
-    vec3 u = f * f * (3.0 - 2.0 * f);
-    float n[8];
+/// Round domes of different heights with creases between them: one in each unit cell at a random
+/// place. Laid on a surface, they are the billows of a cumulus cloud. `.w`: height, 0..1;
+/// `.xyz`: its gradient.
+vec4 cloudBillow(vec3 q) {
+    // The eight cells whose centers are nearest
+    ivec3 i = ivec3(floor(q - 0.5));
+    vec4 best = vec4(0.0);
     for (int k = 0; k < 8; k++) {
-        uvec3 corner = uvec3(i + ivec3(k & 1, (k >> 1) & 1, k >> 2));
-        n[k] = float(cloudHash4(uvec4(corner, 0x9e37u)).x >> 8u) / 16777215.0;
+        ivec3 cell = i + ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        vec4 r = vec4(cloudHash4(uvec4(uvec3(cell), 0x9e37u)) >> 8u) / 16777215.0;
+        // No dome reaches beyond these eight cells: at most 0.25 off the center, 0.75 wide
+        vec3 v = q - (vec3(cell) + 0.5 + (r.xyz - 0.5) * 0.5);
+        float top = mix(0.55, 1.0, r.w);
+        float height = top * (1.0 - dot(v, v) / 0.5625);
+        if (height > best.w) {
+            best = vec4(v * (-2.0 * top / 0.5625), height);
+        }
     }
-    return mix(
-        mix(mix(n[0], n[1], u.x), mix(n[2], n[3], u.x), u.y),
-        mix(mix(n[4], n[5], u.x), mix(n[6], n[7], u.x), u.y),
-        u.z
-    );
+    return best;
 }
 
-/// Levels of detail of a cumulus surface: its big puffs; with the small puffs (they reach at most
-/// CUMULUS_PUFF_REACH radii beyond the big ones); with the small bulges on top, for shading
-#define CUMULUS_SHAPE 0
-#define CUMULUS_PUFFED 1
-#define CUMULUS_BULGED 2
-#define CUMULUS_PUFF_REACH 0.2
-
-/// Signed distance from `p` to the surface of cumulus `c` at `level` of detail, negative inside,
-/// in blocks of the unsquashed layout: in the world, the clouds are CUMULUS_FLATNESS as high, so
-/// upwards the distance is up to that much shorter. The small puffs must have been made by
-/// `cumulusSubPuffs`.
-float cumulusDistance(vec3 p, Cumulus c, int level) {
-    p.y = c.base + (p.y - c.base) / CUMULUS_FLATNESS;
-    float R = c.radius;
-    float k = 0.22 * R;
+/// Signed distance from `p` to the big puffs of cumulus `c`, rounded into each other, negative
+/// inside. The puffs must have been made by `cumulusPuffs`.
+float cumulusDistance(vec3 p, Cumulus c) {
+    float k = 0.2 * c.radius;
     float d = 1e9;
     for (int i = 0; i < CUMULUS_PUFFS; i++) {
         d = cloudSmoothMin(d, length(p - cumulusSpheres[i].xyz) - cumulusSpheres[i].w, k);
-    }
-    if (level >= CUMULUS_PUFFED) {
-        // Small puffs reach at most 0.28 of their big one's radius beyond it: far from it, they cannot matter
-        float kSmall = 0.1 * R;
-        for (int i = 0; i < CUMULUS_PUFFS; i++) {
-            vec4 puff = cumulusSpheres[i];
-            if (length(p - puff.xyz) - 1.28 * puff.w < d + kSmall) {
-                for (int j = 0; j < CUMULUS_SUBPUFFS; j++) {
-                    vec4 sub = cumulusSpheres[CUMULUS_PUFFS + i * CUMULUS_SUBPUFFS + j];
-                    d = cloudSmoothMin(d, length(p - sub.xyz) - sub.w, kSmall);
-                }
-            }
-        }
-    }
-    if (level >= CUMULUS_BULGED) {
-        float near = smoothstep(0.2 * R, 0.08 * R, d);
-        if (near > 0.0) {
-            vec3 q = (p - cumulusSpheres[0].xyz) / (0.16 * R) + float(c.seed & 255u);
-            d -= near * 0.05 * R * (cloudNoise3(q) - 0.4);
-        }
     }
     // Flat base with a rounded edge
     return -cloudSmoothMin(-d, p.y - c.base, 0.5 * k);
@@ -313,18 +273,18 @@ float cloudShadow(vec3 relPos, vec3 toLight, ivec4 originBlock, vec4 originOffse
     // The cumulus clouds where the light ray crosses their thick lower parts
     float shade = 0.0;
     for (int layer = 0; layer < CUMULUS_LAYERS; layer++) {
-        float tMid = (base + 6.0 - p.y) / toLight.y;
+        float tMid = (base + CUMULUS_SHADOW_HEIGHTS[layer] - p.y) / toLight.y;
         if (tMid <= 0.0) {
-            break;
+            continue;
         }
         vec3 q = p + toLight * tMid;
         q.xz += clouds.zw;
         Cumulus c;
         if (cumulusOfCell(layer, ivec2(floor(q.xz / CUMULUS_CELLS[layer])), clouds, base, c)) {
-            cumulusPuffs(c, false);
-            q = p + toLight * ((c.base + 0.35 * CUMULUS_FLATNESS * c.radius - p.y) / toLight.y);
+            cumulusPuffs(c);
+            q = p + toLight * ((c.base + 0.3 * c.radius - p.y) / toLight.y);
             q.xz += clouds.zw;
-            float d = cumulusDistance(q, c, CUMULUS_SHAPE);
+            float d = cumulusDistance(q, c);
             shade = max(shade, smoothstep(0.15 * c.radius, -0.3 * c.radius, d));
         }
     }

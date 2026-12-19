@@ -5,6 +5,7 @@ use super::params::{self, Kind, PARAMS, Param};
 use crate::game::MainApp;
 use common::glm::{DVec3, Vec3};
 use engine::EngineContext;
+use engine::module::main_renderer::MainRenderer;
 
 struct Command {
     name: &'static str,
@@ -49,6 +50,12 @@ static COMMANDS: &[Command] = &[
         args: "<x> <y> <z>",
         help: "Moves the player; ~ is the current coordinate, ~5 five blocks from it",
         run: teleport,
+    },
+    Command {
+        name: "look",
+        args: "<yaw> <pitch>",
+        help: "Turns the view, in degrees: yaw 0 looks along -Z and 90 along +X, positive pitch looks up",
+        run: look,
     },
     Command {
         name: "respawn",
@@ -201,6 +208,28 @@ fn teleport(app: &mut MainApp, _: &EngineContext, args: &[&str]) -> Result<Strin
         "Teleported to {:.1} {:.1} {:.1}",
         target.x, target.y, target.z
     ))
+}
+
+fn look(app: &mut MainApp, ctx: &EngineContext, args: &[&str]) -> Result<String, String> {
+    let [yaw, pitch] = args else {
+        return Err("Usage: /look <yaw> <pitch>".to_string());
+    };
+    if !app.is_in_game() {
+        return Err("No world is open".to_string());
+    }
+    let degrees = |text: &str| {
+        text.replace(',', ".")
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("Expected an angle in degrees, got \"{text}\""))
+    };
+    let (yaw, pitch) = (degrees(yaw)?, degrees(pitch)?.clamp(-89.9, 89.9));
+    let mut renderer = ctx.module_mut::<MainRenderer>();
+    let camera = renderer.active_camera_mut();
+    let roll = camera.rotation().z;
+    camera.set_rotation(Vec3::new(-pitch.to_radians(), yaw.to_radians(), roll));
+    Ok(format!("Looking at yaw {yaw:.1}, pitch {pitch:.1}"))
 }
 
 /// A number, or `~` with an optional offset from `current`.

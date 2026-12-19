@@ -1,9 +1,7 @@
 //! Fixed-point layout of packed cluster vertices, shared with `cluster.vert` through
-//! `shaders/vertex_packing.h`.
+//! `shaders/shared_constants.h`.
 
-mod header {
-    include!(concat!(env!("OUT_DIR"), "/vertex_packing.rs"));
-}
+use super::shader_constants as header;
 
 pub const POSITION_MARGIN: f32 = header::POSITION_MARGIN as f32;
 pub const POSITION_STEPS_PER_BLOCK: f32 = header::POSITION_STEPS_PER_BLOCK as f32;

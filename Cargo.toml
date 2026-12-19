@@ -67,7 +67,7 @@ spirv-cross2 = { version = "0.7", features = [
     "glsl",
 ], default-features = false }
 by_address = "1.2"
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 bindgen = "0.73"
 cc = "1.14"
 cxx = "1.0"

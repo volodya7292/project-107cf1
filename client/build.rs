@@ -19,16 +19,10 @@ fn main() {
 
     // Constants shared by the shaders and the client
     bindgen::Builder::default()
-        .header("src/rendering/shaders/vertex_packing.h")
+        .header("src/rendering/shaders/shared_constants.h")
         .generate()
-        .expect("failed to read vertex_packing.h")
-        .write_to_file(out_dir.join("vertex_packing.rs"))
-        .unwrap();
-    bindgen::Builder::default()
-        .header("src/rendering/shaders/precipitation.h")
-        .generate()
-        .expect("failed to read precipitation.h")
-        .write_to_file(out_dir.join("precipitation.rs"))
+        .expect("failed to read shared_constants.h")
+        .write_to_file(out_dir.join("shader_constants.rs"))
         .unwrap();
 
     common::shader_compiler::compile_shader_bundles(
