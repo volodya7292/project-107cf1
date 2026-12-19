@@ -2,7 +2,8 @@ pub use crate::game::ui::inventory::game_inventory_overlay;
 pub use crate::game::{EngineCtxGameExt, MainApp};
 pub use crate::rendering::ui::backgrounds::game_effects;
 pub use crate::rendering::ui::container::{
-    background, container, container_props, container_props_init, expander, height_spacer, width_spacer,
+    ContainerProps, background, container, container_props, container_props_init, expander, height_spacer,
+    width_spacer,
 };
 pub use crate::rendering::ui::fancy_button::fancy_button;
 pub use crate::rendering::ui::fancy_text_input::{FancyTextInputProps, fancy_text_input};
@@ -73,6 +74,7 @@ impl Default for FrametimeStats {
 
 pub mod ui_root_states {
     use super::{FrametimeStats, FrametimeTextStats, ModalFn};
+    use crate::game::console::ConsoleView;
     use crate::game::controls::Controls;
     use base::overworld::item::ItemStack;
     use engine::module::ui::reactive::StateId;
@@ -99,6 +101,10 @@ pub mod ui_root_states {
         pub static ref CONTROLS: StateId<Controls> = "controls".into();
         /// Label of the action whose binding is being captured.
         pub static ref BINDING_CAPTURE: StateId<Option<&'static str>> = "binding_capture".into();
+        pub static ref CONSOLE: StateId<ConsoleView> = "console".into();
+        pub static ref CONSOLE_OPEN: StateId<bool> = "console_open".into();
+        /// Changes with every setting, so the settings view reads them again.
+        pub static ref SETTINGS_REVISION: StateId<u64> = "settings_revision".into();
     }
 }
 

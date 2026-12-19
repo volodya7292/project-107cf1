@@ -1,12 +1,16 @@
 pub(super) mod actions;
 pub mod common;
+mod console;
 mod debug_overlay;
 mod elements;
 mod hud;
 mod inventory;
 mod main_menu;
 
-use crate::game::ui::{debug_overlay::debug_overlay, hud::hud_overlay, main_menu::main_menu_overlay};
+use crate::game::console::ConsoleView;
+use crate::game::ui::{
+    console::console_overlay, debug_overlay::debug_overlay, hud::hud_overlay, main_menu::main_menu_overlay,
+};
 use common::*;
 
 pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
@@ -34,6 +38,9 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
     let controls = ctx.ctx().app().controls().clone();
     ctx.request_state(&*ui_root_states::CONTROLS, move || controls);
     ctx.request_state(&*ui_root_states::BINDING_CAPTURE, || None);
+    ctx.request_state(&*ui_root_states::CONSOLE, ConsoleView::default);
+    ctx.request_state(&*ui_root_states::CONSOLE_OPEN, || false);
+    ctx.request_state(&*ui_root_states::SETTINGS_REVISION, || 0_u64);
 
     let in_game_process_state = ctx.request_state(&*ui_root_states::IN_GAME_PROCESS, || false);
     let in_game_process = ctx.subscribe(&in_game_process_state);
@@ -46,9 +53,10 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
             let menu_visible = ui_ctx.subscribe(&ui_ctx.root_state(&ui_root_states::MENU_VISIBLE));
             let player_health = ui_ctx.subscribe(&ui_ctx.root_state(&ui_root_states::PLAYER_HEALTH));
             let inventory_visible = ui_ctx.subscribe(&ui_ctx.root_state(&ui_root_states::INVENTORY_VISIBLE));
+            let console_open = ui_ctx.subscribe(&ui_ctx.root_state(&ui_root_states::CONSOLE_OPEN));
 
             let player_dead = *is_in_game && *player_health == 0.0;
-            let cursor_grabbed = !*menu_visible && !player_dead && !*inventory_visible;
+            let cursor_grabbed = !*menu_visible && !player_dead && !*inventory_visible && !*console_open;
 
             let mut app = ui_ctx.ctx().app();
             app.grab_cursor(&ui_ctx.ctx().window(), cursor_grabbed, ui_ctx.ctx());
@@ -66,6 +74,7 @@ pub fn overlay_root(ctx: &mut UIScopeContext, root_entity: EntityId) {
             if in_game {
                 hud_overlay(ctx);
                 game_inventory_overlay(ctx);
+                console_overlay(ctx);
             }
             main_menu_overlay(ctx);
             debug_overlay(ctx);

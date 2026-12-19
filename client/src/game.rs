@@ -1,3 +1,4 @@
+mod console;
 pub mod controls;
 pub(crate) mod day_cycle;
 mod ui;
@@ -6,6 +7,7 @@ mod weather;
 use crate::default_resource_mapping::DefaultResourceMapping;
 use crate::dev_config::DevConfig;
 use crate::frame_timings_log::FrameTimingsLog;
+use crate::game::console::{Console, KeyResult};
 use crate::game::controls::{Action, Binding, BindingCapture, CAPTURE_CANCEL_KEY, CaptureResult, Controls};
 use crate::rendering::block_outline::BlockOutline;
 use crate::rendering::{self, material_pipelines};
@@ -40,7 +42,7 @@ use common::rayon::prelude::*;
 use common::resource_file::{BufferedResourceReader, ResourceFile};
 use common::threading::SafeThreadPool;
 use common::{glm, image};
-use engine::event::WSIEvent;
+use engine::event::{WSIEvent, WSIKeyboardInput};
 use engine::module::input::Input;
 use engine::module::main_renderer::vertex_mesh::{RawVertexMesh, VertexMeshCreate};
 use engine::module::main_renderer::{MainRenderer, PostProcess, WrapperObject, camera};
@@ -53,6 +55,7 @@ use engine::module::{EngineModule, main_renderer};
 use engine::utils::basis::{Mipmaps, encode_rgba_to_basis};
 use engine::vkw;
 use engine::vkw::utils::GLSLBool;
+use engine::winit::event::ElementState;
 use engine::winit::event_loop::ActiveEventLoop;
 use engine::winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
 use engine::{EngineContext, winit};
@@ -141,6 +144,12 @@ fn select_adapter(adapters: &[Arc<vkw::Adapter>], driver: &str) -> usize {
     idx
 }
 
+/// Valid values of the settings: their setters clamp to them.
+pub const FOV_DEGREES_RANGE: (f32, f32) = (50.0, 110.0);
+pub const MOUSE_SENSITIVITY_RANGE: (f64, f64) = (0.2, 3.0);
+pub const RENDER_DISTANCE_RANGE: (u32, u32) = (64, 1024);
+pub const UI_SCALE_RANGE: (f32, f32) = (0.75, 1.50);
+
 struct GameSettings {
     fov_y: f32,
     mouse_sensitivity: f64,
@@ -151,6 +160,7 @@ struct GameSettings {
 }
 
 /// Actions polled every frame, read once per frame from their bindings.
+#[derive(Default)]
 struct HeldActions {
     forward: bool,
     back: bool,
@@ -201,6 +211,7 @@ pub struct MainApp {
 
     cursor_grab: bool,
     binding_capture: Option<BindingCapture>,
+    console: Console,
     root_entity: EntityId,
     ui_reactor: Lrc<UIReactor>,
 
@@ -478,6 +489,7 @@ impl MainApp {
             weather_effects: WeatherEffects::new(precipitation_uniforms, precipitation_enabled),
             cursor_grab: false,
             binding_capture: None,
+            console: Console::default(),
             root_entity,
             ui_reactor: Lrc::wrap(ui_reactor),
             test_mesh: test_mesh.raw(),
@@ -571,7 +583,7 @@ impl MainApp {
     }
 
     pub fn set_fov_degrees(&mut self, deg: f32) {
-        self.settings.fov_y = deg.clamp(50.0, 110.0).to_radians();
+        self.settings.fov_y = deg.clamp(FOV_DEGREES_RANGE.0, FOV_DEGREES_RANGE.1).to_radians();
     }
 
     pub fn mouse_sensitivity(&self) -> f64 {
@@ -579,7 +591,7 @@ impl MainApp {
     }
 
     pub fn set_mouse_sensitivity(&mut self, sens: f64) {
-        self.settings.mouse_sensitivity = sens.clamp(0.2, 3.0);
+        self.settings.mouse_sensitivity = sens.clamp(MOUSE_SENSITIVITY_RANGE.0, MOUSE_SENSITIVITY_RANGE.1);
     }
 
     pub fn head_bobbing_enabled(&self) -> bool {
@@ -595,7 +607,7 @@ impl MainApp {
     }
 
     pub fn set_render_distance(&mut self, dist: u32, ctx: &EngineContext) {
-        let dist = dist.clamp(64, 1024);
+        let dist = dist.clamp(RENDER_DISTANCE_RANGE.0, RENDER_DISTANCE_RANGE.1);
         self.settings.render_distance = dist;
         let (fog_start, fog_end) = fog_range_for_render_distance(dist);
         ctx.module_mut::<MainRenderer>().set_fog_distance(fog_start, fog_end);
@@ -645,9 +657,18 @@ impl MainApp {
 
     pub fn set_ui_scale(&mut self, scale: f32, ctx: &EngineContext) {
         let clamped = (scale * 20.0).round() / 20.0;
-        let clamped = clamped.clamp(0.75, 1.50);
+        let clamped = clamped.clamp(UI_SCALE_RANGE.0, UI_SCALE_RANGE.1);
         self.settings.ui_scale = clamped;
         ctx.set_ui_scale(clamped);
+    }
+
+    /// Makes the settings view read the settings again, after they changed elsewhere.
+    pub fn notify_settings_changed(&self) {
+        if let Ok(ui_reactor) = self.ui_reactor.try_borrow()
+            && let Some(state) = ui_reactor.root_state(&ui_root_states::SETTINGS_REVISION)
+        {
+            state.update_with(|v| v.wrapping_add(1));
+        }
     }
 
     pub fn select_hotbar_slot(&mut self, slot: u32) {
@@ -781,6 +802,7 @@ impl MainApp {
             set_water: false,
             change_stream_pos: true,
             player_collision_enabled: true,
+            time_speed: 1.0,
             do_remove_block: false,
             pending_set_block: false,
             pending_remove_block: false,
@@ -826,6 +848,7 @@ impl MainApp {
     }
 
     pub fn exit_overworld(&mut self, ctx: &EngineContext) {
+        self.console.close();
         if let Some(tick_timer) = self.tick_timer.take() {
             tick_timer.stop_and_join();
             println!("World timer stopped.");
@@ -1097,6 +1120,50 @@ impl MainApp {
         self.update_binding_capture_state();
     }
 
+    /// Opens the console on its character, or feeds it keys while open. Returns whether the event
+    /// was for the console: then key and mouse button events trigger no actions.
+    fn on_console_input(&mut self, event: &WSIEvent, ctx: &EngineContext) -> bool {
+        let key = match event {
+            WSIEvent::KeyboardInput {
+                input: WSIKeyboardInput::Virtual(key, state, ch),
+            } => Some((*key, *state == ElementState::Pressed, *ch)),
+            _ => None,
+        };
+
+        if !self.console.is_open() {
+            let open_requested = key.is_some_and(|(_, pressed, ch)| pressed && ch == Some(console::OPEN_CHAR));
+            let inventory_open = self
+                .ui_reactor
+                .borrow()
+                .root_state(&ui_root_states::INVENTORY_VISIBLE)
+                .is_some_and(|s| *s.value());
+            if open_requested && self.is_hud_active() && !inventory_open {
+                self.console.open(&console::OPEN_CHAR.to_string());
+                return true;
+            }
+            return false;
+        }
+
+        if let Some((key, true, ch)) = key {
+            let super_key = ctx.module::<Input>().keyboard().is_super_key_pressed();
+            if let KeyResult::Submit(line) = self.console.on_key(key, ch, super_key) {
+                console::commands::execute(self, ctx, &line);
+            }
+        }
+        key.is_some() || matches!(event, WSIEvent::MouseInput { .. })
+    }
+
+    fn update_console_view(&self) {
+        let view = self.console.view(Instant::now());
+        let ui_reactor = self.ui_reactor.borrow();
+        if let Some(state) = ui_reactor.root_state(&ui_root_states::CONSOLE_OPEN) {
+            state.update(view.open);
+        }
+        if let Some(state) = ui_reactor.root_state(&ui_root_states::CONSOLE) {
+            state.update(view);
+        }
+    }
+
     fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
         if sorted.is_empty() {
             return 0.0;
@@ -1235,7 +1302,12 @@ impl MainApp {
         let dt = delta_time.min(0.05);
 
         let input = ctx.module::<Input>();
-        let held = HeldActions::new(&self.settings.controls, &input);
+        // Typing in the console moves nothing
+        let held = if self.console.is_open() {
+            HeldActions::default()
+        } else {
+            HeldActions::new(&self.settings.controls, &input)
+        };
 
         let mut curr_state = main_state.lock();
         if held.fast_forward_time {
@@ -1643,6 +1715,8 @@ impl EngineModule for MainApp {
             });
         }
 
+        self.update_console_view();
+
         // Wait for the UI root states, otherwise the menu state set by loading is lost.
         let ui_ready = self
             .ui_reactor()
@@ -1865,6 +1939,8 @@ impl EngineModule for MainApp {
             if let Some((binding, pressed)) = input {
                 capture.on_input(binding, pressed);
             }
+        } else if self.on_console_input(event, ctx) {
+            // Keys and buttons trigger no actions while the console is open
         } else if let Some((binding, pressed)) = input {
             if binding == Binding::Key(CAPTURE_CANCEL_KEY) {
                 if pressed {
@@ -1929,6 +2005,8 @@ struct GameProcessState {
 
     change_stream_pos: bool,
     player_collision_enabled: bool,
+    /// Multiplies how fast the time of day passes.
+    time_speed: f64,
     block_set_cooldown: f64,
     do_set_block: bool,
     do_remove_block: bool,
@@ -1961,10 +2039,13 @@ fn on_tick(main_state: Arc<Mutex<GameProcessState>>, overworld_renderer: Arc<Mut
 
     // Update persisted params
     {
-        let tick_count = main_state.lock().tick_count;
+        let (tick_count, time_speed) = {
+            let state = main_state.lock();
+            (state.tick_count, state.time_speed)
+        };
         curr_state.overworld.interface().update_persisted_state(&|state| {
             state.tick_count = tick_count;
-            state.advance_day_time(1.0 / DAY_LENGTH_TICKS as f64);
+            state.advance_day_time(time_speed / DAY_LENGTH_TICKS as f64);
             state.tick_weather();
         });
     }

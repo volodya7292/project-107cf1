@@ -75,11 +75,15 @@ impl WSIEvent {
                     } else {
                         None
                     };
-                    let ch = if let winit::keyboard::Key::Character(s) = &event.logical_key {
-                        s.chars().next()
-                    } else {
-                        None
-                    };
+                    // `text` also holds the space, which `logical_key` names instead of giving a character
+                    let ch = event
+                        .text
+                        .as_ref()
+                        .or(match &event.logical_key {
+                            winit::keyboard::Key::Character(s) => Some(s),
+                            _ => None,
+                        })
+                        .and_then(|s| s.chars().next());
 
                     WSIEvent::KeyboardInput {
                         input: WSIKeyboardInput::Virtual(keycode, event.state, ch),

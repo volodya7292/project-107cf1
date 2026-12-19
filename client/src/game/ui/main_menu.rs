@@ -214,31 +214,35 @@ fn render_scale_step(current: f32, up: bool) -> f32 {
 }
 
 fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
-    fn stepper_setting<T: Clone + PartialEq + Send + Sync + 'static>(
+    /// Applies a change and has the view read the settings again.
+    fn change_setting(ctx: &EngineContext, change: &(impl Fn(&mut MainApp, &EngineContext) + ?Sized)) {
+        let mut app = ctx.app();
+        change(&mut app, ctx);
+        app.notify_settings_changed();
+    }
+
+    fn stepper_setting(
         local_id: &str,
         ctx: &mut UIScopeContext,
         label: &str,
-        state: ReactiveState<T>,
         value_text: String,
-        step_dec: impl Fn(&mut MainApp, &EngineContext) -> T + Send + Sync + 'static,
-        step_inc: impl Fn(&mut MainApp, &EngineContext) -> T + Send + Sync + 'static,
+        step_dec: impl Fn(&mut MainApp, &EngineContext) + Send + Sync + 'static,
+        step_inc: impl Fn(&mut MainApp, &EngineContext) + Send + Sync + 'static,
     ) {
-        let dec_state = state.clone();
-        let on_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-            let actual = {
-                let mut app = ctx.app();
-                step_dec(&mut app, ctx)
-            };
-            dec_state.update(actual);
-        });
-        let on_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-            let actual = {
-                let mut app = ctx.app();
-                step_inc(&mut app, ctx)
-            };
-            state.update(actual);
-        });
+        let on_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &step_dec));
+        let on_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &step_inc));
         setting_stepper_row(local_id, ctx, label, value_text, on_dec, on_inc);
+    }
+
+    fn toggle_setting(
+        local_id: &str,
+        ctx: &mut UIScopeContext,
+        label: &str,
+        enabled: bool,
+        toggle: impl Fn(&mut MainApp, &EngineContext) + Send + Sync + 'static,
+    ) {
+        let on_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &toggle));
+        setting_toggle_row(local_id, ctx, label, enabled, on_toggle);
     }
 
     scrollable_container(
@@ -250,7 +254,9 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
             ..Padding::ZERO
         })),
         |ctx, ()| {
-            let (init_fov, init_sens, init_bobbing, init_render_dist, init_ui_scale) = {
+            // The values come from the app on every rebuild, so changes from the console show too
+            ctx.subscribe(&ctx.root_state(&ui_root_states::SETTINGS_REVISION));
+            let (fov_degrees, mouse_sensitivity, head_bobbing, render_distance, ui_scale) = {
                 let app = ctx.ctx().app();
                 (
                     app.fov_degrees(),
@@ -260,32 +266,17 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                     app.ui_scale(),
                 )
             };
-            let init_render_scale = MainApp::render_scale(ctx.ctx());
-            let init_vsync = MainApp::vsync(ctx.ctx());
+            let render_scale = MainApp::render_scale(ctx.ctx());
+            let vsync = MainApp::vsync(ctx.ctx());
             let fullscreen = *ctx.subscribe(&ctx.root_state(&ui_root_states::FULLSCREEN));
-
-            remember_state!(ctx, fov_degrees, init_fov);
-            remember_state!(ctx, mouse_sensitivity, init_sens);
-            remember_state!(ctx, head_bobbing, init_bobbing);
-            remember_state!(ctx, render_distance, init_render_dist);
-            remember_state!(ctx, ui_scale, init_ui_scale);
-            remember_state!(ctx, render_scale, init_render_scale);
-            remember_state!(ctx, vsync, init_vsync);
 
             stepper_setting(
                 make_static_id!(),
                 ctx,
                 "Field of View (FOV)",
-                fov_degrees.state(),
-                format!("{:.0}°", *fov_degrees),
-                |app, _| {
-                    app.set_fov_degrees((app.fov_degrees() - 5.0).max(40.0));
-                    app.fov_degrees()
-                },
-                |app, _| {
-                    app.set_fov_degrees((app.fov_degrees() + 5.0).min(120.0));
-                    app.fov_degrees()
-                },
+                format!("{fov_degrees:.0}°"),
+                |app, _| app.set_fov_degrees(app.fov_degrees() - 5.0),
+                |app, _| app.set_fov_degrees(app.fov_degrees() + 5.0),
             );
 
             height_spacer(make_static_id!(), ctx, 10.0);
@@ -294,39 +285,19 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 make_static_id!(),
                 ctx,
                 "Mouse Sensitivity",
-                mouse_sensitivity.state(),
-                format!("{:.1}x", *mouse_sensitivity),
-                |app, _| {
-                    let next = (((app.mouse_sensitivity() - 0.1) * 10.0).round() / 10.0).max(0.1);
-                    app.set_mouse_sensitivity(next);
-                    app.mouse_sensitivity()
-                },
-                |app, _| {
-                    let next = (((app.mouse_sensitivity() + 0.1) * 10.0).round() / 10.0).min(5.0);
-                    app.set_mouse_sensitivity(next);
-                    app.mouse_sensitivity()
-                },
+                format!("{mouse_sensitivity:.1}x"),
+                |app, _| app.set_mouse_sensitivity(((app.mouse_sensitivity() - 0.1) * 10.0).round() / 10.0),
+                |app, _| app.set_mouse_sensitivity(((app.mouse_sensitivity() + 0.1) * 10.0).round() / 10.0),
             );
 
             height_spacer(make_static_id!(), ctx, 10.0);
 
-            let bobbing_state = head_bobbing.state();
-            let on_bobbing_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                let actual = {
-                    let mut app = ctx.app();
-                    let next = !app.head_bobbing_enabled();
-                    app.set_head_bobbing_enabled(next);
-                    app.head_bobbing_enabled()
-                };
-                bobbing_state.update(actual);
-            });
-
-            setting_toggle_row(
+            toggle_setting(
                 make_static_id!(),
                 ctx,
                 "Head Bobbing",
-                *head_bobbing,
-                on_bobbing_toggle,
+                head_bobbing,
+                |app, _| app.set_head_bobbing_enabled(!app.head_bobbing_enabled()),
             );
 
             height_spacer(make_static_id!(), ctx, 10.0);
@@ -335,16 +306,9 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 make_static_id!(),
                 ctx,
                 "Render Distance",
-                render_distance.state(),
-                format!("{}", *render_distance),
-                |app, ctx| {
-                    app.set_render_distance(app.render_distance().saturating_sub(32).max(64), ctx);
-                    app.render_distance()
-                },
-                |app, ctx| {
-                    app.set_render_distance(app.render_distance().saturating_add(32).min(1024), ctx);
-                    app.render_distance()
-                },
+                format!("{render_distance}"),
+                |app, ctx| app.set_render_distance(app.render_distance().saturating_sub(32), ctx),
+                |app, ctx| app.set_render_distance(app.render_distance().saturating_add(32), ctx),
             );
 
             height_spacer(make_static_id!(), ctx, 10.0);
@@ -353,40 +317,23 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 make_static_id!(),
                 ctx,
                 "Render Resolution",
-                render_scale.state(),
-                format!("{:.0}%", *render_scale * 100.0),
-                |_, ctx| {
-                    MainApp::set_render_scale(render_scale_step(MainApp::render_scale(ctx), false), ctx);
-                    MainApp::render_scale(ctx)
-                },
-                |_, ctx| {
-                    MainApp::set_render_scale(render_scale_step(MainApp::render_scale(ctx), true), ctx);
-                    MainApp::render_scale(ctx)
-                },
+                format!("{:.0}%", render_scale * 100.0),
+                |_, ctx| MainApp::set_render_scale(render_scale_step(MainApp::render_scale(ctx), false), ctx),
+                |_, ctx| MainApp::set_render_scale(render_scale_step(MainApp::render_scale(ctx), true), ctx),
             );
 
             height_spacer(make_static_id!(), ctx, 10.0);
 
-            let vsync_state = vsync.state();
-            let on_vsync_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                MainApp::set_vsync(!MainApp::vsync(ctx), ctx);
-                vsync_state.update(MainApp::vsync(ctx));
+            toggle_setting(make_static_id!(), ctx, "VSync", vsync, |_, ctx| {
+                MainApp::set_vsync(!MainApp::vsync(ctx), ctx)
             });
-            setting_toggle_row(make_static_id!(), ctx, "VSync", *vsync, on_vsync_toggle);
 
             height_spacer(make_static_id!(), ctx, 10.0);
 
-            // The FULLSCREEN root state follows the window, so this needs no local state
-            let on_fullscreen_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| {
-                MainApp::set_fullscreen(&ctx.window(), !fullscreen);
+            // The FULLSCREEN root state follows the window, so the view updates without a revision
+            toggle_setting(make_static_id!(), ctx, "Fullscreen", fullscreen, move |_, ctx| {
+                MainApp::set_fullscreen(&ctx.window(), !fullscreen)
             });
-            setting_toggle_row(
-                make_static_id!(),
-                ctx,
-                "Fullscreen",
-                fullscreen,
-                on_fullscreen_toggle,
-            );
 
             height_spacer(make_static_id!(), ctx, 10.0);
 
@@ -394,16 +341,9 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
                 make_static_id!(),
                 ctx,
                 "UI Scale",
-                ui_scale.state(),
-                format!("{:.0}%", (*ui_scale * 100.0).round()),
-                |app, ctx| {
-                    app.set_ui_scale((app.ui_scale() - 0.05).max(0.75), ctx);
-                    app.ui_scale()
-                },
-                |app, ctx| {
-                    app.set_ui_scale((app.ui_scale() + 0.05).min(1.50), ctx);
-                    app.ui_scale()
-                },
+                format!("{:.0}%", (ui_scale * 100.0).round()),
+                |app, ctx| app.set_ui_scale(app.ui_scale() - 0.05, ctx),
+                |app, ctx| app.set_ui_scale(app.ui_scale() + 0.05, ctx),
             );
 
             height_spacer(make_static_id!(), ctx, 30.0);
