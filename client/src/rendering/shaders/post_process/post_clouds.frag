@@ -409,11 +409,8 @@ vec4 cumulusClouds(int layer, vec3 o, vec3 rayDir, float tMin, float tMax, float
                 if (alpha > 0.0) {
                     vec3 color = shadeCumulus(index, pHit, normal, rayDir, crease);
                     color *= 1.0 + CLOUD_GRAIN * cloudGrain(pHit, tHit * pixelAngle);
-                    // In the haze, and dissolved by it: far clouds low above the horizon disappear
-                    // like the terrain in its fog, instead of standing out white behind it
-                    float haze = hazeDepth(info.haze, rayDir.y, tHit);
-                    color = mix(info.horizon_color.rgb, color, exp(-haze));
-                    alpha *= exp(-CLOUD_HAZE_FADE * haze);
+                    // In the haze. `cloudsAlongRay` dissolves the clouds in it, all of a ray at once
+                    color = mix(info.horizon_color.rgb, color, hazeTransmittance(info.haze, rayDir.y, tHit));
                     if (acc.a == 0.0) {
                         tFirst = tHit;
                     }
@@ -447,33 +444,34 @@ vec4 cloudsAlongRay(vec3 camWorld, vec3 rayDir, float tMin, float tMax, float pi
     if (info.clouds.x <= 0.001) {
         return vec4(0.0);
     }
-    // The layers, put over each other in the order the ray meets them
-    vec4 layers[CUMULUS_LAYERS + 1];
-    float starts[CUMULUS_LAYERS + 1];
     // In the table: the clouds drift with the wind, and the table wraps around like the clouds
     vec3 o = camWorld;
     o.xz = mod(o.xz + info.clouds.zw - vec2(tableOrigin.xy) + 0.5 * float(CLOUD_PERIOD), float(CLOUD_PERIOD))
         - 0.5 * float(CLOUD_PERIOD);
     o.y -= info.origin_offset.w;
+
+    // The cumulus layers, the nearer one over the other
+    float tCumulus = tMax;
+    vec4 cumulus = vec4(0.0);
+    vec4 farther = vec4(0.0);
     for (int layer = 0; layer < CUMULUS_LAYERS; layer++) {
-        layers[layer] = cumulusClouds(layer, o, rayDir, tMin, tMax, pixelAngle, starts[layer]);
+        float start;
+        vec4 clouds = cumulusClouds(layer, o, rayDir, tMin, tMax, pixelAngle, start);
+        bool nearer = start < tCumulus;
+        farther = nearer ? cumulus : clouds;
+        cumulus = nearer ? clouds : cumulus;
+        tCumulus = min(tCumulus, start);
+        cumulus += (1.0 - cumulus.a) * farther;
     }
-    layers[CUMULUS_LAYERS] = cloudDeckLayer(camWorld, rayDir, tMin, min(tMax, CLOUD_DECK_MAX_DIST), pixelAngle, starts[CUMULUS_LAYERS]);
-    for (int i = 0; i <= CUMULUS_LAYERS; i++) {
-        tFirst = min(tFirst, starts[i]);
-    }
-    vec4 result = vec4(0.0);
-    for (int i = 0; i <= CUMULUS_LAYERS; i++) {
-        int nearest = 0;
-        for (int j = 1; j <= CUMULUS_LAYERS; j++) {
-            if (starts[j] < starts[nearest]) {
-                nearest = j;
-            }
-        }
-        result += (1.0 - result.a) * layers[nearest];
-        starts[nearest] = 1e30;
-    }
-    return result;
+    // The haze dissolves them: far clouds low above the horizon disappear like the terrain in its
+    // fog, instead of standing out white behind it. All clouds of the ray dissolve as much as the
+    // first: a cloud hides the ones behind it, as long as it is seen itself.
+    cumulus *= exp(-CLOUD_HAZE_FADE * hazeDepth(info.haze, rayDir.y, tCumulus));
+
+    float tDeck;
+    vec4 deck = cloudDeckLayer(camWorld, rayDir, tMin, min(tMax, CLOUD_DECK_MAX_DIST), pixelAngle, tDeck);
+    tFirst = min(tCumulus, tDeck);
+    return tCumulus < tDeck ? cumulus + (1.0 - cumulus.a) * deck : deck + (1.0 - deck.a) * cumulus;
 }
 
 void main() {
