@@ -13,6 +13,7 @@ use common::types::{HashMap, HashSet};
 use common::{MO_RELAXED, MO_RELEASE};
 use glm::DVec3;
 use smallvec::SmallVec;
+use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,14 @@ pub struct OverworldOrchestrator {
 }
 
 struct RCluster {
-    load_task: Option<VirtualTask<(RawCluster, LoadedType)>>,
+    load: Load,
     compress_task: Option<VirtualTask<()>>,
+}
+
+enum Load {
+    Waiting,
+    Running(VirtualTask<(RawCluster, LoadedType)>),
+    Done,
 }
 
 struct ClusterPosDistance {
@@ -134,18 +141,25 @@ fn get_clusters_difference(
     }
 
     // Collect clusters to remove
-    for pos in r_clusters.keys() {
-        let in_layout = layout.contains(pos);
+    for (pos, r_cluster) in r_clusters {
+        if layout.contains(pos) {
+            continue;
+        }
+        // Only the layout is loaded: a cluster that left it before it was loaded would stay
+        // empty, and the meshes of its neighbours would wait for it forever
+        if !matches!(r_cluster.load, Load::Done) {
+            res.to_remove.push(*pos);
+            continue;
+        }
 
         let center = pos.get().add_scalar(RawCluster::SIZE as i64 / 2);
         let d = stream_pos - glm::convert::<_, DVec3>(center);
 
         // Do not remove clusters that are still in extended render distance to avoid sudden loads/unloads
-        if !in_layout
-            && (d.x / xz_ext_distance as f64).powi(2)
-                + (d.y / y_ext_distance as f64).powi(2)
-                + (d.z / xz_ext_distance as f64).powi(2)
-                > 1.0
+        if (d.x / xz_ext_distance as f64).powi(2)
+            + (d.y / y_ext_distance as f64).powi(2)
+            + (d.z / xz_ext_distance as f64).powi(2)
+            > 1.0
         {
             res.to_remove.push(*pos);
         }
@@ -163,7 +177,7 @@ fn add_new_clusters(
         r_clusters.insert(
             *pos,
             RCluster {
-                load_task: None,
+                load: Load::Waiting,
                 compress_task: None,
             },
         );
@@ -264,7 +278,9 @@ impl OverworldOrchestrator {
         // Cancel tasks associated with removed clusters (outside loaded_clusters lock)
         for d_pos in &to_remove {
             let cluster = r_clusters.get_mut(d_pos).unwrap();
-            if let Some(task) = cluster.load_task.take() {
+            if matches!(cluster.load, Load::Running(_))
+                && let Load::Running(task) = mem::replace(&mut cluster.load, Load::Waiting)
+            {
                 task.cancel();
             }
         }
@@ -285,7 +301,7 @@ impl OverworldOrchestrator {
         const MAX_IN_FLIGHT_LOADS: usize = 64;
         let mut active_loads = r_clusters
             .values()
-            .filter(|r| r.load_task.as_ref().is_some_and(|t| !t.is_finished()))
+            .filter(|r| matches!(&r.load, Load::Running(task) if !task.is_finished()))
             .count();
 
         for d_pos in self.cached_sorted_layout.iter() {
@@ -300,7 +316,7 @@ impl OverworldOrchestrator {
             if state == ClusterStateEnum::Loaded {
                 continue;
             }
-            if r_cluster.load_task.is_some() {
+            if !matches!(r_cluster.load, Load::Waiting) {
                 continue;
             }
 
@@ -309,7 +325,7 @@ impl OverworldOrchestrator {
             let load_task = self
                 .cluster_load_processor
                 .spawn(move || interface.load_cluster(&pos));
-            r_cluster.load_task = Some(load_task);
+            r_cluster.load = Load::Running(load_task);
             active_loads += 1;
         }
 
@@ -342,11 +358,12 @@ impl OverworldOrchestrator {
 
         // 4. Check for previous finished load tasks
         for (pos, rcl) in &mut *r_clusters {
-            if rcl.load_task.as_mut().map_or(true, |v| !v.is_finished()) {
+            if !matches!(&rcl.load, Load::Running(task) if task.is_finished()) {
                 continue;
+            }
+            let Load::Running(load_task) = mem::replace(&mut rcl.load, Load::Done) else {
+                unreachable!()
             };
-
-            let load_task = rcl.load_task.take().unwrap();
             let (raw_cluster, loaded_type) = load_task.get_result().unwrap();
             let o_cluster = o_clusters.get(pos).unwrap();
 
