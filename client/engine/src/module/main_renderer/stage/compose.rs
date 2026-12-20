@@ -4,8 +4,9 @@ use crate::module::main_renderer::stage::{FrameView, RenderStage};
 use std::sync::Arc;
 use vk_wrapper::sampler::SamplerClamp;
 use vk_wrapper::{
-    Attachment, AttachmentRef, BindingRes, CmdList, Device, Framebuffer, ImageLayout, ImageMod, LoadStore,
-    PipelineSignature, PrimitiveTopology, Sampler, SamplerFilter, SamplerMipmap, Subpass,
+    AccessFlags, Attachment, AttachmentRef, BindingRes, CmdList, Device, Framebuffer, ImageLayout, ImageMod,
+    LoadStore, PipelineSignature, PipelineStageFlags, PrimitiveTopology, Sampler, SamplerFilter,
+    SamplerMipmap, Subpass,
 };
 
 pub struct ComposeStage {
@@ -156,6 +157,43 @@ impl RenderStage for ComposeStage {
         cl.bind_graphics_inputs(&self.compose_signature, 0, &[compose_desc.get(0)], &[]);
         cl.draw(3, 0);
         cl.end_render_pass();
+        cl.end_label();
+
+        let Some(capture) = ctx.capture else {
+            return;
+        };
+
+        // The swapchain image cannot be read back, its source can: both have the surface size
+        let read_barrier = |old_layout, new_layout, src_access, dst_access| {
+            [source_image
+                .barrier()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(old_layout)
+                .new_layout(new_layout)]
+        };
+        cl.begin_label("capture");
+        cl.barrier_image(
+            PipelineStageFlags::PIXEL_SHADER,
+            PipelineStageFlags::TRANSFER,
+            &read_barrier(
+                ImageLayout::SHADER_READ,
+                ImageLayout::TRANSFER_SRC,
+                AccessFlags::SHADER_READ,
+                AccessFlags::TRANSFER_READ,
+            ),
+        );
+        cl.copy_image_to_host(source_image, ImageLayout::TRANSFER_SRC, &capture.buffer);
+        cl.barrier_image(
+            PipelineStageFlags::TRANSFER,
+            PipelineStageFlags::PIXEL_SHADER,
+            &read_barrier(
+                ImageLayout::TRANSFER_SRC,
+                ImageLayout::SHADER_READ,
+                AccessFlags::TRANSFER_READ,
+                AccessFlags::SHADER_READ,
+            ),
+        );
         cl.end_label();
     }
 }

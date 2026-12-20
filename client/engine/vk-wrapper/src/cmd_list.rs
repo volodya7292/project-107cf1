@@ -607,6 +607,43 @@ impl CmdList {
         };
     }
 
+    /// Copies mip level 0 of a 2D image into `dst_buffer` as tightly packed texels.
+    pub fn copy_image_to_host(
+        &mut self,
+        src_image: &Arc<Image>,
+        src_image_layout: ImageLayout,
+        dst_buffer: &HostBuffer<u8>,
+    ) {
+        let size = src_image.size_2d();
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: src_image.wrapper.aspect,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D::default(),
+            image_extent: vk::Extent3D {
+                width: size.0,
+                height: size.1,
+                depth: 1,
+            },
+        };
+
+        unsafe {
+            self.device_wrapper.native.cmd_copy_image_to_buffer(
+                self.native,
+                src_image.wrapper.native,
+                src_image_layout.0,
+                dst_buffer.buffer.native,
+                &[region],
+            )
+        };
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn copy_image_2d(
         &mut self,

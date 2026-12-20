@@ -1012,7 +1012,11 @@ impl PostProcessStage {
                 self.tonemap_render_pass
                     .create_framebuffer(
                         *surface_size,
-                        &[(0, ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED))],
+                        &[(
+                            0,
+                            // Captures read the image back
+                            ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED | ImageUsageFlags::TRANSFER_SRC),
+                        )],
                     )
                     .unwrap()
             },

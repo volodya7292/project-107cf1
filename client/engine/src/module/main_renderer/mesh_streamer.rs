@@ -58,6 +58,10 @@ impl MeshStreamer {
     }
 
     /// The mesh to draw for `entity`.
+    pub fn n_queued(&self) -> usize {
+        self.queued.len()
+    }
+
     pub fn resident(&self, entity: &EntityId) -> Option<&Arc<RawVertexMesh>> {
         self.resident.get(entity)
     }

@@ -7,13 +7,21 @@ use crate::module::main_renderer::resources::MaterialPipelineParams;
 use common::glm::Vec3;
 use entity_data::EntityId;
 use std::sync::Arc;
-use vk_wrapper::{CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, Swapchain, SwapchainImage};
+use vk_wrapper::{CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, HostBuffer, Swapchain, SwapchainImage};
 
 pub mod compose;
 pub mod depth;
 pub mod g_buffer;
 pub mod post_process;
 pub mod shadow;
+
+/// Where a frame that is captured leaves its pixels.
+pub(crate) struct CaptureTarget {
+    /// Receives the image the swapchain shows, as RGBA half floats.
+    pub buffer: HostBuffer<u8>,
+    /// Leaves the UI out of the frame.
+    pub hide_ui: bool,
+}
 
 /// Everything the stages read while a frame is prepared and recorded.
 pub(crate) struct FrameView<'a> {
@@ -34,6 +42,8 @@ pub(crate) struct FrameView<'a> {
     pub surface_size: (u32, u32),
     pub swapchain: &'a Arc<Swapchain>,
     pub sw_image: &'a SwapchainImage,
+    /// Set for a frame that is captured.
+    pub capture: Option<&'a CaptureTarget>,
 }
 
 impl FrameView<'_> {

@@ -230,6 +230,15 @@ impl OverworldOrchestrator {
         &self.loaded_clusters
     }
 
+    /// Clusters around the stream position that are not loaded yet.
+    pub fn pending_loads(&self) -> usize {
+        self.loaded_clusters
+            .read()
+            .values()
+            .filter(|cluster| !cluster.state().is_loaded())
+            .count()
+    }
+
     pub fn update(&mut self) -> OverworldUpdateResult {
         let r_clusters = &mut self.r_clusters;
 

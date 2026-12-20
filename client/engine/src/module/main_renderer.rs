@@ -69,7 +69,7 @@ use crate::module::main_renderer::stage::g_buffer::GBufferStage;
 use crate::module::main_renderer::stage::post_process::PostProcessStage;
 pub use crate::module::main_renderer::stage::post_process::PostProcessTarget;
 use crate::module::main_renderer::stage::shadow::{self, ShadowStage};
-use crate::module::main_renderer::stage::{FrameView, RenderStage, StageRegistry};
+use crate::module::main_renderer::stage::{CaptureTarget, FrameView, RenderStage, StageRegistry};
 use crate::module::main_renderer::stage_manager::StageManager;
 use crate::module::main_renderer::upload::{BufferRegionsWrite, BufferUpdate, BufferWrite, StagingUploader};
 use crate::module::scene::change_manager::ComponentChangesHandle;
@@ -149,6 +149,57 @@ pub struct MainRenderer {
     fog_distance: Vec2,
 
     last_timings: RendererTimings,
+    /// A capture of the next frame was requested; the value is `CaptureTarget::hide_ui`.
+    capture_request: Option<bool>,
+    captured_frame: Option<CapturedFrame>,
+}
+
+/// Bytes of an RGBA half float pixel.
+const CAPTURE_PIXEL_SIZE: u64 = 8;
+
+fn half_to_f32(half: u16) -> f32 {
+    let sign = if half >> 15 == 0 { 1.0 } else { -1.0 };
+    let exponent = (half >> 10) & 0x1f;
+    let mantissa = (half & 0x3ff) as f32 / 1024.0;
+    sign * match exponent {
+        0 => mantissa * 2f32.powi(-14),
+        0x1f if mantissa == 0.0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        _ => (1.0 + mantissa) * 2f32.powi(exponent as i32 - 15),
+    }
+}
+
+fn linear_to_srgb(linear: f32) -> f32 {
+    if linear <= 0.0031308 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// The pixels of a presented frame.
+pub struct CapturedFrame {
+    pub size: U32Vec2,
+    /// The image the swapchain was given: RGBA half floats, rows from the top.
+    halves: Vec<u8>,
+    /// The swapchain sRGB-encodes the values written to it.
+    srgb: bool,
+}
+
+impl CapturedFrame {
+    /// The frame as shown on screen: rows from the top, 4 bytes per pixel. Takes a while, so
+    /// call it off the main thread.
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let to_byte = |half: &[u8]| {
+            let linear = half_to_f32(u16::from_le_bytes([half[0], half[1]])).clamp(0.0, 1.0);
+            let shown = if self.srgb { linear_to_srgb(linear) } else { linear };
+            (shown * 255.0).round() as u8
+        };
+        self.halves
+            .chunks_exact(CAPTURE_PIXEL_SIZE as usize)
+            .flat_map(|pixel| [to_byte(&pixel[0..2]), to_byte(&pixel[2..4]), to_byte(&pixel[4..6]), u8::MAX])
+            .collect()
+    }
 }
 
 pub type MaterialPipelineId = u32;
@@ -300,6 +351,8 @@ impl MainRenderer {
             sun_path_axis: Vec3::z(),
             fog_distance: Vec2::zeros(),
             last_timings: Default::default(),
+            capture_request: None,
+            captured_frame: None,
         };
         renderer.presenter.on_resize(curr_size);
 
@@ -754,6 +807,7 @@ impl MainRenderer {
         &mut self,
         frame: &FrameToken,
         sw_image: &SwapchainImage,
+        capture: Option<&CaptureTarget>,
         ctx: &EngineContext,
         mut buffer_updates: Vec<BufferUpdate>,
         update_timings: &mut UpdateTimings,
@@ -794,6 +848,7 @@ impl MainRenderer {
             surface_size: (surface_size.x, surface_size.y),
             swapchain: self.presenter.swapchain(),
             sw_image,
+            capture,
         };
 
         let t_upload0 = Instant::now();
@@ -842,6 +897,31 @@ impl MainRenderer {
         timings
     }
 
+    /// Meshes that wait for their upload to the GPU and are not drawn yet.
+    pub fn pending_mesh_uploads(&self) -> usize {
+        self.meshes.n_queued()
+    }
+
+    /// Captures the next presented frame; `take_captured_frame` gives it afterwards.
+    pub fn request_capture(&mut self, hide_ui: bool) {
+        self.capture_request = Some(hide_ui);
+    }
+
+    pub fn take_captured_frame(&mut self) -> Option<CapturedFrame> {
+        self.captured_frame.take()
+    }
+
+    /// Reads back the frame that was just submitted with `capture`. Waits for the GPU.
+    fn finish_capture(&mut self, capture: CaptureTarget) {
+        self.device.wait_idle().unwrap();
+        let format = self.presenter.swapchain().images()[0].format();
+        self.captured_frame = Some(CapturedFrame {
+            size: self.presenter.surface_size(),
+            halves: capture.buffer.as_slice().to_vec(),
+            srgb: format == vkw::Format::BGRA8_SRGB || format == vkw::Format::RGBA8_SRGB,
+        });
+    }
+
     pub fn on_draw(&mut self, ctx: &EngineContext) -> RendererTimings {
         let mut timings = RendererTimings::default();
 
@@ -881,8 +961,25 @@ impl MainRenderer {
         timings.acquire = (Instant::now() - t_acq0).as_secs_f64();
 
         if let Some(sw_image) = sw_image {
+            let capture = self.capture_request.take().map(|hide_ui| {
+                let size = self.presenter.surface_size();
+                CaptureTarget {
+                    buffer: self
+                        .device
+                        .create_host_buffer(vkw::BufferUsageFlags::TRANSFER_DST, size.x as u64 * size.y as u64 * CAPTURE_PIXEL_SIZE)
+                        .unwrap(),
+                    hide_ui,
+                }
+            });
             let (mut update_timings, buffer_updates) = self.on_update(&frame, ctx);
-            timings.render = self.on_render(&frame, &sw_image, ctx, buffer_updates, &mut update_timings);
+            timings.render = self.on_render(
+                &frame,
+                &sw_image,
+                capture.as_ref(),
+                ctx,
+                buffer_updates,
+                &mut update_timings,
+            );
             timings.update = update_timings;
             // Only a submitted frame signals the timeline
             self.frame_ring.end_frame(frame);
@@ -890,6 +987,10 @@ impl MainRenderer {
             let t_pres0 = Instant::now();
             self.presenter.present(&self.device, sw_image);
             timings.present = (Instant::now() - t_pres0).as_secs_f64();
+
+            if let Some(capture) = capture {
+                self.finish_capture(capture);
+            }
         } else {
             self.frame_ring.cancel_frame(frame);
         }

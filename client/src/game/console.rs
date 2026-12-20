@@ -8,6 +8,8 @@ use common::log;
 use common::utils::StringExt;
 use engine::winit::keyboard::KeyCode;
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Typing it in game opens the console, with it as the first character.
@@ -54,6 +56,26 @@ pub enum KeyResult {
     Closed,
 }
 
+/// What a command that has run still waits for. Until it is over, no line of the commands file runs.
+pub enum Pending {
+    /// `/wait_loaded`: the world around the player loads.
+    Loaded {
+        /// World tick the command ran in.
+        from_tick: u64,
+        /// Frames in a row with nothing left to load.
+        idle_frames: u32,
+        started: Instant,
+        timeout: Duration,
+    },
+    /// `/screenshot`: the renderer captures a frame.
+    Screenshot { path: PathBuf, started: Instant },
+    /// `/screenshot`: a thread writes the captured frame to `path`.
+    Saving {
+        path: PathBuf,
+        thread: JoinHandle<Result<(), String>>,
+    },
+}
+
 #[derive(Default)]
 pub struct Console {
     open: bool,
@@ -64,6 +86,8 @@ pub struct Console {
     /// Index in `history` while going through it, and the line typed before.
     browsing: Option<(usize, String)>,
     lines: VecDeque<(ConsoleLine, Instant)>,
+    /// Biomes of the open world, for Tab completion.
+    biome_names: Vec<String>,
 }
 
 impl Console {
@@ -107,6 +131,10 @@ impl Console {
         while self.lines.len() > MAX_LINES {
             self.lines.pop_front();
         }
+    }
+
+    pub fn set_biome_names(&mut self, names: Vec<String>) {
+        self.biome_names = names;
     }
 
     pub fn clear_output(&mut self) {
@@ -214,7 +242,7 @@ impl Console {
     fn complete(&mut self) {
         let before: String = self.input.chars().take(self.cursor).collect();
         let after: String = self.input.chars().skip(self.cursor).collect();
-        let completion = commands::complete(&before);
+        let completion = commands::complete(&before, &self.biome_names);
         let Some(first) = completion.candidates.first() else {
             return;
         };

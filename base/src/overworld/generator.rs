@@ -7,7 +7,7 @@ use crate::overworld::weather::LocalClimate;
 use crate::overworld::worldgen::WorldGen;
 use crate::utils::white_noise::WhiteNoise;
 use bit_vec::BitVec;
-use common::glm::I64Vec3;
+use common::glm::{I64Vec2, I64Vec3};
 use common::types::ConcurrentCache;
 use common::types::ConcurrentCacheExt;
 use rand::RngExt;
@@ -204,6 +204,37 @@ impl OverworldGenerator {
     /// Y of the sea level of the world at a block. `None` outside of worlds.
     pub fn sea_level_at(&self, pos: BlockPos) -> Option<i64> {
         self.with_world_at(pos, |world, center| center.y + world.settings().sea_level)
+    }
+
+    /// Names of the biomes of the world at `pos`. `None` outside of worlds.
+    pub fn biome_names_at(&self, pos: BlockPos) -> Option<Vec<String>> {
+        self.with_world_at(pos, |world, _| {
+            (0..world.biome_count() as u16)
+                .map(|id| world.biome_name(id).to_owned())
+                .collect()
+        })
+    }
+
+    /// Name of the biome at a block. `None` outside of worlds.
+    pub fn biome_name_at(&self, pos: BlockPos) -> Option<String> {
+        self.with_world_at(pos, |world, center| {
+            let rel = pos.0 - center;
+            world
+                .biome_name(world.biome_at(rel.x, rel.z).dominant())
+                .to_owned()
+        })
+    }
+
+    /// A place on land well inside the biome named `biome`, near `pos` and at most `max_distance`
+    /// blocks away: the first empty block above the ground. `None` if there is none, the world
+    /// has no such biome or `pos` is outside of worlds.
+    pub fn find_biome(&self, pos: BlockPos, biome: &str, max_distance: i64) -> Option<BlockPos> {
+        self.with_world_at(pos, |world, center| {
+            let rel = pos.0 - center;
+            let found = world.find_biome(I64Vec2::new(rel.x, rel.z), world.biome_id(biome)?, max_distance)?;
+            Some(BlockPos(center + found))
+        })
+        .flatten()
     }
 
     /// Calls `f` with the generator of the world at `pos` and the block its coordinates are

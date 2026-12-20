@@ -43,6 +43,8 @@ pub enum Action {
     Inventory,
     DebugInfo,
     Fullscreen,
+    /// Saves the frame without the UI, like `/screenshot`.
+    Screenshot,
     ToggleStreamPos,
     PrintPosition,
     ToggleCursorGrab,
@@ -81,7 +83,15 @@ impl Action {
                 Self::HotbarSlot3,
             ],
         ),
-        ("Interface", &[Self::Inventory, Self::DebugInfo, Self::Fullscreen]),
+        (
+            "Interface",
+            &[
+                Self::Inventory,
+                Self::DebugInfo,
+                Self::Fullscreen,
+                Self::Screenshot,
+            ],
+        ),
         (
             "Debug",
             &[
@@ -115,6 +125,7 @@ impl Action {
             Self::Inventory => "Inventory",
             Self::DebugInfo => "Debug Info",
             Self::Fullscreen => "Fullscreen",
+            Self::Screenshot => "Screenshot",
             Self::ToggleStreamPos => "Freeze Streaming",
             Self::PrintPosition => "Print Position",
             Self::ToggleCursorGrab => "Cursor Grab",
@@ -144,6 +155,7 @@ impl Action {
             Self::Inventory => (Key(KeyCode::Tab), Some(Key(KeyCode::KeyI))),
             Self::DebugInfo => (Key(KeyCode::F3), Some(Key(KeyCode::BracketRight))),
             Self::Fullscreen => (Key(KeyCode::F11), None),
+            Self::Screenshot => (Key(KeyCode::F2), None),
             Self::ToggleStreamPos => (Key(KeyCode::KeyL), None),
             Self::PrintPosition => (Key(KeyCode::KeyP), None),
             Self::ToggleCursorGrab => (Key(KeyCode::KeyT), None),

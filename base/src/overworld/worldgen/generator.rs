@@ -436,6 +436,38 @@ impl WorldGen {
         &self.biomes[id as usize].name
     }
 
+    pub fn biome_id(&self, name: &str) -> Option<u16> {
+        self.biomes.iter().position(|b| b.name == name).map(|i| i as u16)
+    }
+
+    /// A block column on land well inside `biome`, among the nearest to `near` (x, z); looks up
+    /// to `max_distance` blocks away. Gives the first empty block above the ground.
+    pub fn find_biome(&self, near: I64Vec2, biome: u16, max_distance: i64) -> Option<I64Vec3> {
+        /// Blocks between the tested columns.
+        const STEP: i64 = 16;
+        /// Blend weight that counts as inside the biome.
+        const MIN_WEIGHT: f32 = 0.9;
+
+        let matches = |x: i64, z: i64| {
+            let blend = self.biome_at(x, z);
+            let surface = self.surface_at(x, z);
+            (blend.dominant() == biome
+                && blend.weight_of(biome) >= MIN_WEIGHT
+                && surface >= self.settings.sea_level)
+                .then(|| I64Vec3::new(x, surface + 1, z))
+        };
+        // Square rings around `near`, the nearest column of the first ring with a match
+        (0..=max_distance / STEP).find_map(|ring| {
+            (-ring..=ring)
+                .flat_map(|a| [(a, -ring), (a, ring), (-ring, a), (ring, a)])
+                .filter_map(|(dx, dz)| {
+                    matches(near.x + dx * STEP, near.y + dz * STEP).map(|pos| (dx * dx + dz * dz, pos))
+                })
+                .min_by_key(|(dist, _)| *dist)
+                .map(|(_, pos)| pos)
+        })
+    }
+
     pub fn biome_map_color(&self, id: u16) -> [u8; 3] {
         self.biomes[id as usize].map_color
     }

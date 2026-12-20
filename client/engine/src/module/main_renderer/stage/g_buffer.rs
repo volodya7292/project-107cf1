@@ -280,8 +280,10 @@ impl GBufferStage {
         for item in &ctx.draw_list.world_overlay {
             item.record(cl, self.world_overlay_pipe, self.world_overlay_info, ctx);
         }
-        for item in &ctx.draw_list.overlay {
-            item.record(cl, self.overlay_pipe, self.overlay_info, ctx);
+        if !ctx.capture.is_some_and(|capture| capture.hide_ui) {
+            for item in &ctx.draw_list.overlay {
+                item.record(cl, self.overlay_pipe, self.overlay_info, ctx);
+            }
         }
 
         cl.end().unwrap();

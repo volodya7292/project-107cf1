@@ -329,6 +329,16 @@ impl OverworldRenderer {
         }
     }
 
+    /// Cluster meshes that are waiting to be built, being built or not in the scene yet.
+    pub fn pending_meshes(&self) -> usize {
+        let building = self
+            .r_clusters
+            .values()
+            .filter(|cluster| cluster.build_mesh_task.as_ref().is_some_and(|task| !task.is_finished()))
+            .count();
+        self.to_build_meshes.len() + building + self.to_update_meshes.lock().len()
+    }
+
     pub fn update_scene(&mut self, scene: &mut Scene) {
         let mut to_update_mesh = self.to_update_meshes.lock();
 

@@ -1,6 +1,7 @@
 use crate::game::MainApp;
 use common::log;
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -24,7 +25,8 @@ pub struct DevConfig {
     /// Starts in fullscreen instead of a window.
     pub fullscreen: bool,
     /// File with console commands, one per line. They run while a world is open, once and again
-    /// whenever the file changes: drives the game from scripts.
+    /// whenever the file changes: drives the game from scripts. A line waits until the one before
+    /// it is over, so `/tp`, `/wait_loaded`, `/screenshot`, `/quit` gives a picture of a place.
     pub commands_file: Option<PathBuf>,
     /// Settings of the `render_scene_preview` test.
     pub preview: PreviewConfig,
@@ -74,31 +76,44 @@ impl Default for PreviewConfig {
 pub struct CommandsFile {
     modified: Option<SystemTime>,
     since_check: f64,
+    /// Lines that have not run yet: a command may take several frames.
+    queue: VecDeque<String>,
 }
 
 impl CommandsFile {
     /// Seconds between looks at the file.
     const INTERVAL: f64 = 0.25;
 
-    /// The lines of the file at `path`, if it changed since the last call that gave them.
+    /// Queues the lines of the file at `path` if it changed since the last look.
     /// `dt` is the time since the last call, in seconds.
-    pub fn changed_lines(&mut self, path: &Path, dt: f64) -> Vec<String> {
+    pub fn poll(&mut self, path: &Path, dt: f64) {
         self.since_check += dt;
         if self.since_check < Self::INTERVAL {
-            return vec![];
+            return;
         }
         self.since_check = 0.0;
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         if modified.is_none() || modified == self.modified {
-            return vec![];
+            return;
         }
         self.modified = modified;
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        text.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect()
+        self.queue.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from),
+        );
+    }
+
+    /// The next line to run.
+    pub fn next_line(&mut self) -> Option<String> {
+        self.queue.pop_front()
+    }
+
+    /// Drops the lines that have not run.
+    pub fn clear(&mut self) {
+        self.queue.clear();
     }
 }
 

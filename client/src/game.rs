@@ -213,6 +213,8 @@ pub struct MainApp {
     cursor_grab: bool,
     binding_capture: Option<BindingCapture>,
     console: Console,
+    /// Set while a console command waits for something.
+    pending_command: Option<console::Pending>,
     root_entity: EntityId,
     ui_reactor: Lrc<UIReactor>,
 
@@ -506,6 +508,7 @@ impl MainApp {
             cursor_grab: false,
             binding_capture: None,
             console: Console::default(),
+            pending_command: None,
             root_entity,
             ui_reactor: Lrc::wrap(ui_reactor),
             test_mesh: test_mesh.raw(),
@@ -764,6 +767,13 @@ impl MainApp {
             real_spawn_point + glm::vec3(0.5, 0.5, 0.5)
         });
         let _player_velocity = params.player_state().velocity();
+        self.console.set_biome_names(
+            overworld
+                .interface()
+                .generator()
+                .biome_names_at(BlockPos::from_f64(&player_pos))
+                .unwrap_or_default(),
+        );
 
         let mut overworld_orchestrator = OverworldOrchestrator::new(&overworld);
         let render_dist = self.settings.render_distance as u64;
@@ -1018,6 +1028,9 @@ impl MainApp {
             }
             Action::DebugInfo if pressed => {
                 self.toggle_root_state(&ui_root_states::DEBUG_INFO_VISIBLE);
+            }
+            Action::Screenshot if pressed && self.is_in_game() => {
+                console::commands::execute(self, ctx, "/screenshot");
             }
             Action::Inventory if pressed && self.is_hud_active() => {
                 self.toggle_root_state(&ui_root_states::INVENTORY_VISIBLE);
@@ -1743,10 +1756,19 @@ impl EngineModule for MainApp {
             ctx.dispatch_callback(move |ctx, _| ui::actions::load_overworld(ctx, &world_name));
         }
 
-        if self.is_in_game() && let Some(path) = self.dev_config.commands_file.clone() {
-            for line in self.commands_file.changed_lines(&path, delta_time) {
+        if self.is_in_game() {
+            if let Some(path) = &self.dev_config.commands_file {
+                self.commands_file.poll(path, delta_time);
+            }
+            console::commands::update_pending(self, ctx);
+            while self.pending_command.is_none()
+                && let Some(line) = self.commands_file.next_line()
+            {
                 console::commands::execute(self, ctx, &line);
             }
+        } else {
+            self.pending_command = None;
+            self.commands_file.clear();
         }
 
         let frametime_stats = self.record_frametime(delta_time);
