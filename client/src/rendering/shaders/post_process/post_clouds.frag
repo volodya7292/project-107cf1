@@ -73,8 +73,12 @@ const float CUMULUS_MAX_DISTS[CUMULUS_LAYERS] = float[](float(CUMULUS_MAX_DIST_0
 #define CLOUD_HAZE_HIDDEN (4.6 / CLOUD_HAZE_FADE)
 /// Clouds smaller than this many pixels (in radius) fade out
 #define CUMULUS_MIN_PIXELS 3.0
-/// Width of the rounded edge of the flat bases, in radii
+/// Height above the flat bases up to which the direct light fades out, in radii
 #define CUMULUS_BASE_EDGE 0.3
+/// Radius of the rounded edge between the flat bases and the puffs, in radii
+#define CUMULUS_BASE_ROUNDING 0.12
+/// Most steps along a ray through the part of the puffs that is cut away at that edge
+#define CUMULUS_ROUNDING_STEPS 8
 /// The billows on the puffs bulge at most this many radii out of them
 #define CUMULUS_BILLOW_REACH 0.14
 
@@ -144,6 +148,29 @@ vec4 cloudDeckLayer(vec3 camWorld, vec3 rayDir, float tMin, float tMax, float pi
     return vec4(color * alpha, alpha);
 }
 
+/// Distance from `p` to cloud `index` of the table with the edges between its puffs and its flat
+/// base rounded off with the radius `rounding`. `normal`: of the surface nearest to `p`.
+float cumulusRounded(uint index, vec3 p, float rounding, out vec3 normal) {
+    float base = tableClouds[index].boxMin.y;
+    float nearest = 1e30;
+    for (int i = 0; i < CLOUD_TABLE_SPHERES; i++) {
+        vec4 s = tableClouds[index].spheres[i];
+        vec3 toP = p - s.xyz;
+        float len = length(toP);
+        // Inside the sphere and above the base: both negative
+        vec2 inside = vec2(len - s.w, base - p.y) + rounding;
+        vec2 outside = max(inside, vec2(0.0));
+        float d = length(outside) + min(max(inside.x, inside.y), 0.0) - rounding;
+        if (d < nearest) {
+            nearest = d;
+            vec2 weights = outside.x + outside.y > 0.0 ? outside : vec2(inside.x > inside.y, inside.x <= inside.y);
+            normal = weights.x * toP / max(len, 1e-4) + weights.y * vec3(0.0, -1.0, 0.0);
+        }
+    }
+    normal = normalize(normal);
+    return nearest;
+}
+
 /// How much of the direct light reaches `p` on cloud `index` of the table past its other spheres, softly.
 float cumulusSunlit(uint index, vec3 p, vec3 toLight) {
     float lit = 1.0;
@@ -173,6 +200,8 @@ vec3 shadeCumulus(uint index, vec3 p, vec3 n, vec3 rayDir, float crease) {
     // A soft, wide terminator, as in painted clouds
     float diffuse = smoothstep(-0.35, 0.8, dot(n, toLight));
     float lit = cumulusSunlit(index, p, toLight) * smoothstep(-0.05, 0.1, toLight.y) * (1.0 - 0.8 * deck);
+    // The base is in the shade of the cloud, and the flanks pass over into it
+    lit *= smoothstep(0.0, CUMULUS_BASE_EDGE * R, p.y - base);
 
     // Sky light from above, more of it on the high parts; the shade leans to blue, which sets off
     // the white. Light scattered inside the cloud keeps the shade bright.
@@ -308,33 +337,43 @@ vec4 cumulusClouds(int layer, vec3 o, vec3 rayDir, float tMin, float tMax, float
                 if (hit) {
                     vec4 sphere = tableClouds[index].spheres[first];
                     vec3 p = o + rayDir * tHit;
-                    if (tHit > tEnter) {
-                        normal = (p - sphere.xyz) / sphere.w;
-                    } else {
-                        // Entered through the flat base: it is rounded off towards its edge, where
-                        // the sphere that reaches farthest beyond `p` comes up
-                        float inside = 0.0;
-                        normal = vec3(0.0, -1.0, 0.0);
-                        for (int s = 0; s < CLOUD_TABLE_SPHERES; s++) {
-                            sphere = tableClouds[index].spheres[s];
-                            vec3 d = p - sphere.xyz;
-                            float reach = sqrt(max(sphere.w * sphere.w - d.y * d.y, 0.0)) - length(d.xz);
-                            if (reach > inside) {
-                                inside = reach;
-                                normal = d / sphere.w;
-                            }
-                        }
-                        normal = normalize(mix(normal, vec3(0.0, -1.0, 0.0), smoothstep(0.0, CUMULUS_BASE_EDGE * R, inside)));
-                    }
+                    bool onBase = tHit <= tEnter;
+                    normal = onBase ? vec3(0.0, -1.0, 0.0) : (p - sphere.xyz) / sphere.w;
                     // A sphere the ray enters just behind rounds the normal off towards its own,
                     // and darkens the crease between them
-                    float w = exp(-(tSecond - tHit) / (0.05 * R));
+                    float w = onBase ? 0.0 : exp(-(tSecond - tHit) / (0.05 * R));
                     if (w > 0.01) {
                         sphere = tableClouds[index].spheres[second];
                         normal = normalize(normal + w * (o + rayDir * tSecond - sphere.xyz) / sphere.w);
                         crease = 1.0 - w;
                     }
                     miss = 0.0;
+
+                    // Near the base, the edge between it and the puffs is rounded off: the ray goes
+                    // on through the part of the puffs that is cut away there
+                    float rounding = CUMULUS_BASE_ROUNDING * R;
+                    if (p.y - boxMin.y < 2.0 * rounding) {
+                        vec3 rounded;
+                        float d = cumulusRounded(index, p, rounding, rounded);
+                        if (d > 0.002 * R) {
+                            float t = tHit;
+                            miss = d;
+                            for (int step = 0; step < CUMULUS_ROUNDING_STEPS && d > 0.002 * R && t < tExit; step++) {
+                                t += d;
+                                d = cumulusRounded(index, o + rayDir * t, rounding, rounded);
+                                if (d < miss) {
+                                    miss = d;
+                                    tHit = t;
+                                }
+                            }
+                            hit = d <= 0.002 * R;
+                            miss = hit ? 0.0 : miss;
+                            crease = 1.0;
+                        }
+                        // The normal of the rounded surface, also beside the edge: it changes
+                        // without a step there
+                        normal = rounded;
+                    }
                 } else {
                     tHit = tMiss;
                     normal = normalize(o + rayDir * tMiss - tableClouds[index].spheres[nearest].xyz);
