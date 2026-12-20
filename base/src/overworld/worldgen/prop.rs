@@ -7,8 +7,12 @@
 use super::density::{Density, Salt};
 use super::hash;
 use crate::overworld::block::BlockState;
+use crate::overworld::block_appearance::{
+    BranchDir, BroadleafRole, ConiferRole, FoliageShade, FoliageVariant,
+};
 use crate::registry::StatelessBlock;
 use common::glm::I64Vec3;
+use common::types::HashSet;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -57,12 +61,19 @@ pub struct PropBounds {
     pub max: I64Vec3,
 }
 
+/// World context where a prop is placed, used for coherent spatial variation across nearby props.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PropSite {
+    pub anchor: I64Vec3,
+    pub world_seed: u64,
+}
+
 pub trait Prop: Send + Sync {
     fn bounds(&self) -> PropBounds;
 
     /// Places the prop. The anchor is the first empty cell above the ground.
-    /// Must only write inside [`Prop::bounds`] and must be deterministic for a given `rng`.
-    fn place(&self, rng: &mut PropRng, sink: &mut dyn PropSink);
+    /// Must only write inside [`Prop::bounds`] and must be deterministic for a given `site` and `rng`.
+    fn place(&self, site: PropSite, rng: &mut PropRng, sink: &mut dyn PropSink);
 }
 
 /// Where a distribution tries to place props.
@@ -136,14 +147,59 @@ impl PropDistribution {
 pub enum TreeShape {
     /// Deciduous: an irregular ellipsoid canopy around the trunk top. Radii in blocks.
     Round { radius: (f32, f32) },
-    /// Spruce-like: a slender cone of branch whorls with a pointed tip. Taller trees get the
-    /// wider crowns of `radius`.
+    /// Spruce: filled layers from a raised crown up to a leaf tip. Every second layer
+    /// reaches farther out, and taller trees get the wider crowns of `radius`.
     Conifer { radius: (f32, f32) },
+}
+
+/// Smooth 2D value noise in `[-1, 1]` for natural forest-stand foliage shade patches.
+fn shade_patch_noise(seed: u64, x: f64, z: f64) -> f32 {
+    let xi = x.floor() as i64;
+    let zi = z.floor() as i64;
+    let fx = (x - xi as f64) as f32;
+    let fz = (z - zi as f64) as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let corner = |cx: i64, cz: i64| hash::unit_f32(hash::hash2(seed, cx, cz)) * 2.0 - 1.0;
+    let a = corner(xi, zi) + (corner(xi + 1, zi) - corner(xi, zi)) * ux;
+    let b = corner(xi, zi + 1) + (corner(xi + 1, zi + 1) - corner(xi, zi + 1)) * ux;
+    a + (b - a) * uz
+}
+
+/// Picks one foliage shade per tree: smoothly clustered over forest stands with gentle
+/// tree-to-tree variation.
+fn tree_shade(site: PropSite, rng: &mut PropRng) -> FoliageShade {
+    let seed = hash::combine(site.world_seed, 0x72ee_54ad_e001);
+    let patch = shade_patch_noise(seed, site.anchor.x as f64 / 36.0, site.anchor.z as f64 / 36.0);
+    let jitter = (rng.unit() - 0.5) * 0.6;
+    let v = patch * 0.75 + jitter;
+    if v < -0.22 {
+        FoliageShade::Dark
+    } else if v > 0.22 {
+        FoliageShade::Light
+    } else {
+        FoliageShade::Neutral
+    }
+}
+
+/// Horizontal 8-way octant (`0..8`, 45° steps) pointing away from `(0, 0)`.
+fn octant_of(dx: i64, dz: i64) -> u8 {
+    let step = (dz as f32).atan2(dx as f32) / std::f32::consts::FRAC_PI_4;
+    (step.round() as i32).rem_euclid(8) as u8
+}
+
+/// Unit grid step corresponding to an 8-way octant (`-1..=1` per axis).
+fn octant_step(octant: u8) -> (i64, i64) {
+    let angle = octant as f32 * std::f32::consts::FRAC_PI_4;
+    (angle.cos().round() as i64, angle.sin().round() as i64)
 }
 
 #[derive(Clone)]
 pub struct Tree {
-    pub log: BlockState<StatelessBlock>,
+    /// `[thick, medium, thin]` trunk blocks; tapers inside the crown.
+    pub logs: [BlockState<StatelessBlock>; 3],
+    /// Optional diagonal branch block for forked boughs on larger broadleaf trees.
+    pub branch: Option<BlockState<StatelessBlock>>,
     pub leaves: BlockState<StatelessBlock>,
     pub trunk_height: RangeInclusive<u32>,
     pub shape: TreeShape,
@@ -152,11 +208,12 @@ pub struct Tree {
 impl Tree {
     fn max_radius(&self) -> i64 {
         match &self.shape {
-            TreeShape::Round { radius } | TreeShape::Conifer { radius } => radius.1.ceil() as i64,
+            TreeShape::Round { radius } => radius.1.ceil() as i64,
+            TreeShape::Conifer { radius } => (radius.1 + 0.35).floor() as i64,
         }
     }
 
-    fn place_round(&self, rng: &mut PropRng, sink: &mut dyn PropSink, radius: (f32, f32)) {
+    fn place_round(&self, site: PropSite, rng: &mut PropRng, sink: &mut dyn PropSink, radius: (f32, f32)) {
         let height = rng.range(self.trunk_height.clone()) as i64;
         let r = radius.0 + (radius.1 - radius.0) * rng.unit();
         let rv = (r * 0.8).max(1.5);
@@ -164,8 +221,11 @@ impl Tree {
         let ri = r.ceil() as i64;
         let rvi = rv.ceil() as i64;
         let trim_seed = rng.next_u64();
+        let shade = tree_shade(site, rng);
+        let top_octant = (rng.next_u64() & 7) as u8;
 
-        // Keep the canopy above the ground
+        // Collect all canopy cells first so each cell's role depends on its neighbours in the crown
+        let mut cells = HashSet::default();
         for dy in (1 - center_y).max(-rvi)..=rvi {
             for dz in -ri..=ri {
                 for dx in -ri..=ri {
@@ -173,60 +233,181 @@ impl Tree {
                     // Ragged outer shell
                     let trim = hash::unit_f32(hash::hash3(trim_seed, dx, dy, dz)) * 0.35;
                     if dist <= 1.0 - trim {
-                        sink.set(I64Vec3::new(dx, center_y + dy, dz), self.leaves, Replace::IfEmpty);
+                        cells.insert((dx, center_y + dy, dz));
                     }
                 }
             }
         }
 
+        for &(dx, y, dz) in &cells {
+            if (dx, dz) == (0, 0) && y < height {
+                continue;
+            }
+            let has_above = cells.contains(&(dx, y + 1, dz));
+            let has_below = cells.contains(&(dx, y - 1, dz));
+            let octant = if (dx, dz) == (0, 0) {
+                top_octant
+            } else {
+                octant_of(dx, dz)
+            };
+            let role = if !has_above {
+                BroadleafRole::Top
+            } else if !has_below {
+                BroadleafRole::Under
+            } else if (dx, dz) == (0, 0) {
+                BroadleafRole::Core
+            } else {
+                let (ox, oz) = octant_step(octant);
+                let has_outer = cells.contains(&(dx + ox, y, dz + oz))
+                    || (ox != 0
+                        && oz != 0
+                        && (cells.contains(&(dx + ox, y, dz)) || cells.contains(&(dx, y, dz + oz))));
+                if has_outer {
+                    BroadleafRole::Core
+                } else {
+                    BroadleafRole::Side
+                }
+            };
+            let leaf = self
+                .leaves
+                .with_variant(FoliageVariant::broadleaf(role, octant, shade));
+            sink.set(I64Vec3::new(dx, y, dz), leaf, Replace::IfEmpty);
+        }
+
+        // Taper the trunk from full log at the base to medium/thin inside the crown.
+        // Shorter young trees start directly at medium width.
+        let crown_bottom = (center_y - rvi).max(1);
         for y in 0..height {
-            sink.set(I64Vec3::new(0, y, 0), self.log, Replace::Always);
+            let log = if y >= center_y {
+                self.logs[2]
+            } else if y > crown_bottom || height < 8 {
+                self.logs[1]
+            } else {
+                self.logs[0]
+            };
+            sink.set(I64Vec3::new(0, y, 0), log, Replace::Always);
+        }
+
+        // Tall broadleaf trees fork 2–3 diagonal boughs out of the upper trunk into the crown.
+        if let Some(branch) = self.branch
+            && height >= 8
+            && r >= 3.3
+        {
+            let mut dirs = BranchDir::ALL;
+            for i in (1..dirs.len()).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                dirs.swap(i, j);
+            }
+            let count = if height >= 10 { 3 } else { 2 };
+            let base_y = (center_y - 1).clamp(crown_bottom.max(2), height - 2);
+            for (k, &dir) in dirs[..count].iter().enumerate() {
+                let (dx, dz) = dir.offset();
+                // Stagger branches slightly in height so the fork looks organic
+                let by = (base_y - (k as i64 % 2)).max(2);
+                sink.set(
+                    I64Vec3::new(dx, by, dz),
+                    branch.with_variant(dir),
+                    Replace::Always,
+                );
+                // On wide crowns, extend the bough one thin vertical block further into the foliage
+                if r >= 3.6 && cells.contains(&(dx, by + 1, dz)) {
+                    sink.set(I64Vec3::new(dx, by + 1, dz), self.logs[2], Replace::Always);
+                }
+            }
         }
     }
 
-    fn place_conifer(&self, rng: &mut PropRng, sink: &mut dyn PropSink, radius: (f32, f32)) {
+    fn place_conifer(&self, site: PropSite, rng: &mut PropRng, sink: &mut dyn PropSink, radius: (f32, f32)) {
         let (min_height, max_height) = (*self.trunk_height.start(), *self.trunk_height.end());
         let height = rng.range(self.trunk_height.clone()) as i64;
         let grown = (height - min_height as i64) as f32 / (max_height - min_height).max(1) as f32;
-        let crown = (radius.0 + (radius.1 - radius.0) * grown + (rng.unit() - 0.5) * 0.4).min(radius.1);
-        // Highest leaves and lowest branches
-        let top = height + 1;
-        let start = (height / 5).max(2);
-        // Every whorl is a wide layer of branches under narrower ones
-        let whorl = 2 + (rng.next_u64() % 2) as i64;
-        let trim_seed = rng.next_u64();
+        let crown =
+            (radius.0 + (radius.1 - radius.0) * grown + (rng.unit() - 0.5) * 0.3).clamp(radius.0, radius.1);
+        let shade = tree_shade(site, rng);
+        let tip = height;
+        let top = height - 1;
+        let lowest = (height / 5).max(2) + 1;
+        let taper = 0.82;
 
+        let mut tiers = vec![top];
+        while tiers[tiers.len() - 1] - 2 >= lowest {
+            tiers.push(tiers[tiers.len() - 1] - 2);
+        }
+        let start = tiers[tiers.len() - 1];
+        let tier_radius = |y: i64| {
+            let below = (top - y) as f32 / (top - start).max(1) as f32;
+            1.0 + (crown - 1.0).max(0.0) * below.powf(taper)
+        };
+
+        // Assign each cell an explicit (role, 8-way octant, tree shade) so the mesher places
+        // hardcoded base boughs oriented away from the trunk plus deterministic jitter.
         for y in start..=top {
-            let t = (y - start) as f32 / (top - start).max(1) as f32;
-            // A little fuller than a straight cone
-            let cone = crown * (1.0 - t).powf(0.8);
-            let from_tip = top - 2 - y;
-            let r = if from_tip < 0 {
-                // The tip: a single column
-                0.0
-            } else if from_tip % whorl == whorl - 1 {
-                cone.max(1.0)
-            } else {
-                // Narrower layers still close around the trunk
-                (cone * 0.6).max(1.0)
-            };
-            let ri = r.floor() as i64;
+            let is_tier = tiers.contains(&y);
+            let r = if is_tier { tier_radius(y) } else { 1.2 };
+            let ri = (r + 0.25).floor() as i64;
+            let inside = |dx: i64, dz: i64| ((dx * dx + dz * dz) as f32) <= (r + 0.25).powi(2);
+
+            let mut cells = HashSet::default();
             for dz in -ri..=ri {
                 for dx in -ri..=ri {
-                    let d2 = (dx * dx + dz * dz) as f32;
-                    // Ragged branch ends
-                    let outer = d2 > (r - 1.0).max(0.0).powi(2);
-                    let trimmed = outer && hash::unit_f32(hash::hash3(trim_seed, dx, y, dz)) < 0.3;
-                    if d2 <= r * r + 0.3 && !trimmed || (dx, dz) == (0, 0) {
-                        sink.set(I64Vec3::new(dx, y, dz), self.leaves, Replace::IfEmpty);
+                    if !inside(dx, dz) {
+                        continue;
                     }
+                    // A single block at the end of a cardinal row hangs beside the tier like an ear
+                    let beside = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                        .into_iter()
+                        .filter(|&(sx, sz)| inside(dx + sx, dz + sz))
+                        .count();
+                    if ri >= 2 && beside < 2 {
+                        continue;
+                    }
+                    cells.insert((dx, dz));
                 }
+            }
+
+            for &(dx, dz) in &cells {
+                if (dx, dz) == (0, 0) {
+                    continue;
+                }
+                let octant = octant_of(dx, dz);
+                let role = if !is_tier || r <= 1.25 {
+                    ConiferRole::Collar
+                } else {
+                    let (ox, oz) = octant_step(octant);
+                    let has_outer = cells.contains(&(dx + ox, dz + oz))
+                        || (ox != 0
+                            && oz != 0
+                            && (cells.contains(&(dx + ox, dz)) || cells.contains(&(dx, dz + oz))));
+                    if has_outer {
+                        ConiferRole::TierInner
+                    } else {
+                        ConiferRole::TierEdge
+                    }
+                };
+                let leaf = self
+                    .leaves
+                    .with_variant(FoliageVariant::conifer(role, octant, shade));
+                sink.set(I64Vec3::new(dx, y, dz), leaf, Replace::IfEmpty);
             }
         }
 
-        // The trunk ends a few layers below the tip, where the foliage hides its cut top
-        for y in 0..top - 3 {
-            sink.set(I64Vec3::new(0, y, 0), self.log, Replace::Always);
+        let tip_leaf = self
+            .leaves
+            .with_variant(FoliageVariant::conifer(ConiferRole::Tip, 0, shade));
+        sink.set(I64Vec3::new(0, top, 0), tip_leaf, Replace::IfEmpty);
+        sink.set(I64Vec3::new(0, tip, 0), tip_leaf, Replace::IfEmpty);
+
+        // Full trunk below the crown, tapering through medium into thin inside the upper tiers.
+        let thin_start = start + (top - start) / 2;
+        for y in 0..top {
+            let log = if y < start {
+                self.logs[0]
+            } else if y < thin_start {
+                self.logs[1]
+            } else {
+                self.logs[2]
+            };
+            sink.set(I64Vec3::new(0, y, 0), log, Replace::Always);
         }
     }
 }
@@ -241,10 +422,10 @@ impl Prop for Tree {
         }
     }
 
-    fn place(&self, rng: &mut PropRng, sink: &mut dyn PropSink) {
+    fn place(&self, site: PropSite, rng: &mut PropRng, sink: &mut dyn PropSink) {
         match &self.shape {
-            TreeShape::Round { radius } => self.place_round(rng, sink, *radius),
-            TreeShape::Conifer { radius } => self.place_conifer(rng, sink, *radius),
+            TreeShape::Round { radius } => self.place_round(site, rng, sink, *radius),
+            TreeShape::Conifer { radius } => self.place_conifer(site, rng, sink, *radius),
         }
     }
 }
@@ -263,7 +444,7 @@ impl Prop for SingleBlock {
         }
     }
 
-    fn place(&self, _rng: &mut PropRng, sink: &mut dyn PropSink) {
+    fn place(&self, _site: PropSite, _rng: &mut PropRng, sink: &mut dyn PropSink) {
         sink.set(I64Vec3::zeros(), self.block, Replace::IfEmpty);
     }
 }
@@ -284,7 +465,7 @@ impl Prop for Boulder {
         }
     }
 
-    fn place(&self, rng: &mut PropRng, sink: &mut dyn PropSink) {
+    fn place(&self, _site: PropSite, rng: &mut PropRng, sink: &mut dyn PropSink) {
         let r = rng.range(self.radius.clone()) as f32;
         // Squashed and stretched a little so boulders do not look like spheres
         let scale = [

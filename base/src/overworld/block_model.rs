@@ -98,17 +98,7 @@ pub fn cross_quads() -> [Quad; 2] {
 /// Largest distance block geometry may reach outside its block, in blocks.
 pub const MAX_MODEL_OVERHANG: f32 = 1.0;
 
-#[derive(Default, Copy, Clone)]
-pub struct ContentType(u8);
-
-impl ContentType {
-    const SOLID: Self = Self(0);
-    const BINARY_TRANSPARENT: Self = Self(1);
-    const TRANSLUCENT: Self = Self(2);
-}
-
 pub struct BlockModel {
-    content_type: ContentType,
     quads: Vec<Quad>,
     side_quads_range: [Range<usize>; 6],
     inner_quads_range: Range<usize>,
@@ -154,7 +144,6 @@ pub fn quad_occludes_side(quad: &Quad) -> bool {
 impl BlockModel {
     pub fn new(quads: &[Quad], aabbs: &[AABB]) -> BlockModel {
         let mut model = BlockModel {
-            content_type: Default::default(),
             quads: vec![],
             side_quads_range: Default::default(),
             inner_quads_range: Default::default(),
@@ -206,10 +195,6 @@ impl BlockModel {
         self.two_sided
     }
 
-    pub fn content_type(&self) -> ContentType {
-        self.content_type
-    }
-
     pub fn occluder(&self) -> Occluder {
         self.occluder
     }
@@ -239,43 +224,4 @@ impl BlockModel {
     pub fn side_quads_range(&self) -> [Range<usize>; 6] {
         self.side_quads_range.clone()
     }
-    //
-    // pub fn occludes_side_of_other(&self, other: &Self, facing: Facing) -> bool {
-    //     let self_range = &self.side_quads_range[facing as usize];
-    //     let other_range = &other.side_quads_range[facing.mirror() as usize];
-    //     let mut occluded_other_quads: SmallVec<[bool; 32]> = smallvec![false; other_range.len()];
-    //
-    //     for (self_quad_i, self_quad) in self.quads[self_range.clone()].iter().enumerate() {
-    //         let (mut self_min, mut self_max) = self_quad.vertices
-    //             .iter()
-    //             .fold((self_quad.vertices[0], self_quad.vertices[0]), |(min, max), v| {
-    //                 (min.inf(&v), max.sup(&v))
-    //             });
-    //
-    //         for (other_quad_i, other_quad) in other.quads[other_range.clone()].iter().enumerate()
-    //         {
-    //             if occluded_other_quads[other_quad_i] {
-    //                 continue;
-    //             }
-    //
-    //             let (other_min, other_max) = other_quad.vertices.iter().fold(
-    //                 (other_quad.vertices[0], other_quad.vertices[0]),
-    //                 |(min, max), v| (min.inf(&v), max.sup(&v)),
-    //             );
-    //
-    //             // occluded_other_quads[other_quad_i] = (other_min - self_min).add_scalar(1e-6)
-    //             //     >= Vec3::from_element(0.0)
-    //             //     && (self_max - other_max).add_scalar(1e-6) >= Vec3::from_element(0.0);
-    //         }
-    //
-    //        occluded_other_quads[] (self_min - self_max).abs() <= Vec3::from_element(1e-6)
-    //     }
-    //
-    //     if all_transparent {
-    //         // If all quads are transparent, they can't occlude anything
-    //         return false;
-    //     }
-    //
-    //     occluded_other_quads.iter().all(|v| *v)
-    // }
 }

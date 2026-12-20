@@ -1,8 +1,10 @@
+use crate::rendering::texture_material::Opacity;
 use crate::rendering::textured_block_model::{
-    AO_STEP, PackedVertex, TexturedScatter, Vertex, VertexAo, orient_uvs,
+    AO_STEP, PackedVertex, TexturedBranch, TexturedPresets, Vertex, VertexAo, orient_uvs,
 };
 use crate::resource_mapping::ResourceMapping;
 use base::overworld::accessor::ClusterNeighbourhoodAccessor;
+use base::overworld::block_appearance::{BranchDir, FoliageVariant, QuadPresets};
 use base::overworld::facing::Facing;
 use base::overworld::light_state::LightLevel;
 use base::overworld::liquid_state::LiquidState;
@@ -10,6 +12,7 @@ use base::overworld::occluder::Occluder;
 use base::overworld::position::RelativeBlockPos;
 use base::overworld::raw_cluster::BlockDataImpl;
 use base::overworld::raw_cluster::RawCluster;
+use base::procedural_texture::TEXELS_PER_BLOCK;
 use base::registry::Registry;
 use common::glm;
 use common::glm::{I32Vec3, Vec2, Vec3};
@@ -140,10 +143,8 @@ impl AmbientCells {
                 continue;
             };
             let block = registry.get_block(state.block_id()).unwrap();
-            let foliage = res_map
-                .textured_model_for_block(state.block_id())
-                .scatter()
-                .is_some();
+            let model = res_map.textured_model_for_block(state.block_id());
+            let foliage = model.presets().is_some();
             let fills = !block.occluder().is_empty() || foliage;
             *cell = fills as u8 as f32;
             if foliage || block.occluder().is_full() {
@@ -158,23 +159,10 @@ impl AmbientCells {
         I32Vec3::new(i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1)
     }
 
-    /// How many of the `count` scattered quads of a foliage block to place. Quads deep inside a
-    /// crown cannot be seen: a block hidden on all sides gets none, one with all six faces
-    /// covered half of them, one with a single open face three quarters. The blocks around the
-    /// hidden ones keep their quads, so the crown does not look hollow.
-    fn visible_scatter_quads(&self, count: u32) -> u32 {
-        let around = (0..27).filter(|&i| i != Self::CENTER);
-        if around.clone().all(|i| self.hiding & (1 << i) != 0) {
-            return 0;
-        }
-        let open_faces = around
-            .filter(|&i| Self::offset(i).abs().sum() == 1 && self.hiding & (1 << i) == 0)
-            .count();
-        match open_faces {
-            0 => count.div_ceil(2),
-            1 => (count * 3).div_ceil(4),
-            _ => count,
-        }
+    fn is_enclosed(&self) -> bool {
+        (0..27)
+            .filter(|&i| i != Self::CENTER)
+            .all(|i| self.hiding & (1 << i) != 0)
     }
 
     /// Ambient occlusion at `p` (relative to the block): how much of the space around it is
@@ -588,69 +576,181 @@ impl BlockRng {
     }
 }
 
-/// Places `count` quads of `scatter` in the block at `pos`: every block gets its own positions,
-/// turns, tilts and sizes; their pixels are as large as those of the blocks. Corners deep in foliage or next to solid blocks get darker.
-fn gen_scattered_quads(
+/// Emits an opaque diagonal branch beam anchored inside the adjacent trunk cell and rising into
+/// the block, oriented by the cardinal direction stored in `CellInfo::variant`.
+fn gen_branch_quads(
     accessor: &ClusterNeighbourhoodAccessor,
     ambient: &AmbientCells,
     pos: &RelativeBlockPos,
-    scatter: &TexturedScatter,
-    count: u32,
+    branch: &TexturedBranch,
     vertices: &mut Vec<PackedVertex>,
 ) {
-    use std::f32::consts::{PI, TAU};
+    let state = accessor.get_block(pos).unwrap();
+    let dir = match BranchDir::from_variant(state.variant()) {
+        BranchDir::PosX => Vec3::new(1.0, 0.0, 0.0),
+        BranchDir::NegX => Vec3::new(-1.0, 0.0, 0.0),
+        BranchDir::PosZ => Vec3::new(0.0, 0.0, 1.0),
+        BranchDir::NegZ => Vec3::new(0.0, 0.0, -1.0),
+    };
+    let side0 = Vec3::new(-dir.z, 0.0, dir.x);
+    let mut rng = BlockRng(face_variant(pos, 17));
+    let sway_side = rng.range(-0.06, 0.06);
+
+    // Lower end sits inside the neighbouring trunk (up to 0.35 blocks across the border, well
+    // inside `MAX_MODEL_OVERHANG`) so even `log_medium` trunks join without any gap.
+    let p0 = Vec3::new(0.5, -0.04, 0.5) - dir * 0.85;
+    let p1 = Vec3::new(0.5, 1.02, 0.5) + side0 * sway_side;
+    let mid = (p0 + p1) * 0.5;
+    let half_axis = (p1 - p0) * 0.5;
+    let axis = half_axis.normalize();
+    let side = side0.normalize();
+    let perp = axis.cross(&side).normalize();
+
+    let width = branch.geometry.width as f32 / TEXELS_PER_BLOCK as f32;
+    let half_w = width * 0.5;
+    let (u0, u1) = (0.5 - half_w, 0.5 + half_w);
+    let posf: Vec3 = glm::convert(pos.0);
+    let lighting = state.regular_light_state().raw();
+    let sky_lighting = state.sky_light_state().raw();
+
+    // Emits one outward-facing quad whose strip winding `(v1 - v0) x (v2 - v0)` points along `n`.
+    let mut emit = |center: Vec3,
+                    u_vec: Vec3,
+                    n: Vec3,
+                    half_r: f32,
+                    u_uv: (f32, f32),
+                    v_uv: (f32, f32),
+                    material_id: u32| {
+        let r = u_vec.normalize().cross(&n).normalize() * half_r;
+        let corners = [
+            (center - r + u_vec, Vec2::new(u_uv.0, v_uv.0)),
+            (center - r - u_vec, Vec2::new(u_uv.0, v_uv.1)),
+            (center + r + u_vec, Vec2::new(u_uv.1, v_uv.0)),
+            (center + r - u_vec, Vec2::new(u_uv.1, v_uv.1)),
+        ];
+        vertices.extend(corners.map(|(p, tex_uv)| {
+            Vertex {
+                position: posf + p,
+                normal: n,
+                tex_uv,
+                ao: VertexAo::Own(ambient.ao_at(p)),
+                lighting,
+                sky_lighting,
+                material_id,
+                waving: false,
+                swaying: false,
+            }
+            .pack()
+        }));
+    };
+
+    // 4 bark sides around the diagonal beam
+    for n in [side, -side, perp, -perp] {
+        emit(
+            mid + n * half_w,
+            half_axis,
+            n,
+            half_w,
+            (u0, u1),
+            (0.0, 1.0),
+            branch.side_material_id,
+        );
+    }
+    // Top and bottom end caps
+    emit(
+        p1,
+        perp * half_w,
+        axis,
+        half_w,
+        (u0, u1),
+        (u0, u1),
+        branch.end_material_id,
+    );
+    emit(
+        p0,
+        -perp * half_w,
+        -axis,
+        half_w,
+        (u0, u1),
+        (u0, u1),
+        branch.end_material_id,
+    );
+}
+
+/// Places the hardcoded base quads of the block's stored role and 8-way orientation
+/// (`CellInfo::variant`), adding deterministic per-block jitter within each role's bounds.
+fn gen_preset_quads(
+    accessor: &ClusterNeighbourhoodAccessor,
+    ambient: &AmbientCells,
+    pos: &RelativeBlockPos,
+    presets: &TexturedPresets,
+    vertices: &mut Vec<PackedVertex>,
+) {
+    use std::f32::consts::{FRAC_PI_4, TAU};
+
+    if ambient.is_enclosed() {
+        return;
+    }
 
     let state = accessor.get_block(pos).unwrap();
+    let fv = FoliageVariant::decode(state.variant());
+    let cfg = presets.presets.preset(fv.role);
+    let material_id = presets.material(fv.shade);
     let posf: Vec3 = glm::convert(pos.0);
-    let layout = &scatter.layout;
     let mut rng = BlockRng(face_variant(pos, 16));
-    let first_turn = rng.range(0.0, TAU);
 
-    for i in 0..count {
-        let mut jitter = |amount: f32| rng.range(-amount, amount);
-        let center = Vec3::from_element(0.5)
-            + Vec3::new(
-                jitter(layout.spread),
-                jitter(layout.spread),
-                jitter(layout.spread),
-            );
+    let base_yaw = if cfg.free_yaw {
+        rng.range(0.0, TAU)
+    } else {
+        fv.octant as f32 * FRAC_PI_4
+    };
+    let (dir_x, dir_z) = (base_yaw.cos(), base_yaw.sin());
+    // Flip twist sign deterministically by cell parity so neighbouring blocks never skew one way
+    let parity = if (pos.0.x + pos.0.y + pos.0.z).rem_euclid(2) == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    // Shared per-block height offset breaks horizontal block rows without exceeding `pos_jitter`
+    let block_y_jitter = rng.range(-cfg.pos_jitter * 0.6, cfg.pos_jitter * 0.6);
+    let quad_y_jitter = cfg.pos_jitter * 0.4;
 
-        // Turns are spread evenly over half a circle (quads are two-sided) and then disturbed,
-        // so the block looks filled from every direction
-        let step = PI / count as f32;
-        let turn = first_turn + i as f32 * step + jitter(step * 0.35);
-        let tilt = jitter(layout.tilt);
-        let half = rng.range(layout.size.0, layout.size.1) * 0.5;
-        let mut right = Vec3::new(turn.cos(), 0.0, turn.sin());
-        let mut up = Vec3::new(-turn.sin() * tilt.sin(), tilt.cos(), turn.cos() * tilt.sin());
-        if layout.roll {
-            // Turning within the plane keeps the quad's extent, so the overhang stays the same
-            let roll = rng.range(0.0, TAU);
-            (right, up) = (
-                right * roll.cos() + up * roll.sin(),
-                up * roll.cos() - right * roll.sin(),
-            );
-        }
+    for q in cfg.quads {
+        let yaw = base_yaw + q.yaw + rng.range(-cfg.yaw_jitter, cfg.yaw_jitter);
+        let droop = q.droop + rng.range(-cfg.droop_jitter, cfg.droop_jitter);
+        let length =
+            (q.length * (1.0 + rng.range(-cfg.size_jitter, cfg.size_jitter))).max(presets.presets.min_length);
+        let half = length * 0.5;
+        let half_w = half * q.width;
 
-        // The middle of the texture, as much as fits the quad at the pixel size of the blocks.
-        // Mirrored only sideways: the light stays on top
-        let reach = half * scatter.uv_per_block;
+        let out = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+        let up = Vec3::new(0.0, droop.sin(), 0.0) - out * droop.cos();
+        let right0 = Vec3::new(-out.z, 0.0, out.x);
+        let twist = q.twist * parity + rng.range(-QuadPresets::TWIST_JITTER, QuadPresets::TWIST_JITTER);
+        let right = right0 * twist.cos() + up.cross(&right0) * twist.sin();
+
+        let center = Vec3::new(
+            0.5 - dir_x * q.inward + rng.range(-cfg.pos_jitter, cfg.pos_jitter),
+            q.y + block_y_jitter + rng.range(-quad_y_jitter, quad_y_jitter),
+            0.5 - dir_z * q.inward + rng.range(-cfg.pos_jitter, cfg.pos_jitter),
+        ) - up * (half * q.shift);
+
+        let reach = half * presets.uv_per_block;
+        let reach_u = half_w * presets.uv_per_block;
         let (u0, u1) = if rng.next() & 1 == 0 {
-            (0.5 - reach, 0.5 + reach)
+            (0.5 - reach_u, 0.5 + reach_u)
         } else {
-            (0.5 + reach, 0.5 - reach)
+            (0.5 + reach_u, 0.5 - reach_u)
         };
         let (v0, v1) = (0.5 - reach, 0.5 + reach);
 
-        // Strip order: top-left, bottom-left, top-right, bottom-right
         let corners = [
-            (center - right * half + up * half, Vec2::new(u0, v0)),
-            (center - right * half - up * half, Vec2::new(u0, v1)),
-            (center + right * half + up * half, Vec2::new(u1, v0)),
-            (center + right * half - up * half, Vec2::new(u1, v1)),
+            (center - right * half_w + up * half, Vec2::new(u0, v0)),
+            (center - right * half_w - up * half, Vec2::new(u0, v1)),
+            (center + right * half_w + up * half, Vec2::new(u1, v0)),
+            (center + right * half_w - up * half, Vec2::new(u1, v1)),
         ]
         .map(|(position, tex_uv)| (position, tex_uv, ambient.ao_at(position)));
-        // Drawn without back-face culling; the pixel shader turns the normal towards the viewer
         let normal = common::utils::calc_triangle_normal(&corners[0].0, &corners[1].0, &corners[2].0);
         vertices.extend(corners.map(|(position, tex_uv, ao)| {
             Vertex {
@@ -658,12 +758,11 @@ fn gen_scattered_quads(
                 normal,
                 tex_uv,
                 ao: VertexAo::Own(ao),
-                // Lit like the block's own cell
                 lighting: state.regular_light_state().raw(),
                 sky_lighting: state.sky_light_state().raw(),
-                material_id: scatter.material_id,
+                material_id,
                 waving: false,
-                swaying: layout.sway,
+                swaying: presets.presets.sway,
             }
             .pack()
         }));
@@ -728,13 +827,15 @@ fn gen_block_vertices(
         return;
     }
 
-    // Quads within the block (plants, foliage) darken where they reach into foliage or walls
-    let ambient = (model.scatter().is_some() || !model.get_inner_quads().is_empty())
-        .then(|| AmbientCells::new(accessor, res_map, pos));
+    // Quads within the block (plants, foliage, branches) darken where they reach into foliage or walls
+    let ambient =
+        (model.presets().is_some() || model.branch().is_some() || !model.get_inner_quads().is_empty())
+            .then(|| AmbientCells::new(accessor, res_map, pos));
 
-    if let (Some(scatter), Some(ambient)) = (model.scatter(), &ambient) {
-        let count = ambient.visible_scatter_quads(scatter.layout.count);
-        gen_scattered_quads(accessor, ambient, pos, scatter, count, vertices_cutout);
+    if let (Some(presets), Some(ambient)) = (model.presets(), &ambient) {
+        gen_preset_quads(accessor, ambient, pos, presets, vertices_cutout);
+    } else if let (Some(branch), Some(ambient)) = (model.branch(), &ambient) {
+        gen_branch_quads(accessor, ambient, pos, branch, vertices);
     }
 
     // Inner quads inside a block cannot be seen when the same block surrounds it on all sides
@@ -774,8 +875,8 @@ fn gen_block_vertices(
                 v.normal = normal;
             }
 
-            if !quad.transparent {
-                let target = if quad.cutout || model.is_two_sided() {
+            if quad.opacity != Opacity::Translucent {
+                let target = if quad.opacity == Opacity::Cutout || model.is_two_sided() {
                     &mut *vertices_cutout
                 } else {
                     &mut *vertices
@@ -905,12 +1006,10 @@ fn gen_block_vertices(
                 };
             }
 
-            let vertices_vec = if quad.transparent {
-                &mut *vertices_translucent
-            } else if quad.cutout {
-                &mut *vertices_cutout
-            } else {
-                &mut *vertices
+            let vertices_vec = match quad.opacity {
+                Opacity::Translucent => &mut *vertices_translucent,
+                Opacity::Cutout => &mut *vertices_cutout,
+                Opacity::Opaque => &mut *vertices,
             };
 
             vertices_vec.extend(quad_vertices.map(|v| v.pack()));
@@ -978,18 +1077,12 @@ mod ambient_tests {
     }
 
     #[test]
-    fn hidden_foliage_gets_fewer_quads() {
-        let face = |d: I32Vec3| d.abs().sum() == 1;
-        // Deep inside a crown
-        assert_eq!(cells(|_| true).visible_scatter_quads(4), 0);
-        // All faces covered, a corner open
-        assert_eq!(cells(|d| d != I32Vec3::new(1, 1, 1)).visible_scatter_quads(4), 2);
-        // One face open
-        assert_eq!(cells(|d| d != I32Vec3::new(0, 1, 0)).visible_scatter_quads(4), 3);
-        // Two faces open
-        assert_eq!(cells(|d| !face(d) || d.y == 0).visible_scatter_quads(4), 4);
-        // A lone block
-        assert_eq!(cells(|d| d == I32Vec3::zeros()).visible_scatter_quads(4), 4);
+    fn enclosed_foliage_is_detected() {
+        assert!(cells(|_| true).is_enclosed());
+        // Any open neighbour (even a diagonal corner) keeps the block visible
+        assert!(!cells(|d| d != I32Vec3::new(1, 1, 1)).is_enclosed());
+        assert!(!cells(|d| d != I32Vec3::new(0, 1, 0)).is_enclosed());
+        assert!(!cells(|d| d == I32Vec3::zeros()).is_enclosed());
     }
 
     #[test]

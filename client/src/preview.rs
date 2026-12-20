@@ -19,9 +19,10 @@
 //! Positions are worldgen block coordinates; yaw and pitch are in degrees (yaw 0 looks along -Z,
 //! 90 along +X; negative pitch looks down).
 
-use crate::client::overworld::raw_cluster_ext::cluster_vertices;
+use crate::client::overworld::raw_cluster_mesher::cluster_vertices;
 use crate::default_resource_mapping::DefaultResourceMapping;
 use crate::dev_config::DevConfig;
+use crate::rendering::texture_material::Opacity;
 use crate::resource_mapping::{ResourceMapping, TextureSource};
 use base::main_registry::MainRegistry;
 use base::overworld::accessor::ClusterNeighbourhoodAccessor;
@@ -292,7 +293,7 @@ fn rasterize(
 
                 let albedo = textures.sample(map, tri.material, a[0], a[1]);
                 let material = map.get_material(tri.material as u16);
-                if material.is_some_and(|m| m.cutout()) && albedo[3] < 0.5 {
+                if material.is_some_and(|m| m.opacity() == Opacity::Cutout) && albedo[3] < 0.5 {
                     continue;
                 }
                 let rel = Vec3::new(a[9], a[10], a[11]);

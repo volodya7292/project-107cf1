@@ -1,16 +1,13 @@
+use crate::rendering::texture_material::Opacity;
 use crate::rendering::vertex_packing::{
     MATERIAL_ID_BITS, POSITION_MARGIN, POSITION_STEPS_PER_BLOCK, TEX_UV_STEPS_PER_UNIT,
 };
 use crate::resource_mapping::ResourceMapping;
-use base::overworld::block_appearance::QuadScatter;
-use base::overworld::block_model;
-use base::overworld::block_model::{BlockModel, ContentType, MAX_MODEL_OVERHANG, Quad};
+use base::overworld::block_appearance::{BranchGeometry, FoliageShade, QuadPresets};
+use base::overworld::block_model::{BlockModel, MAX_MODEL_OVERHANG, Quad};
 use base::overworld::facing::Facing;
-use base::overworld::occluder::Occluder;
 use base::overworld::raw_cluster::RawCluster;
-use base::physics::aabb::AABB;
 use base::procedural_texture::Orientation;
-use bit_vec::BitVec;
 use common::glm;
 use common::glm::{U32Vec2, U32Vec3, UVec4, Vec2, Vec3};
 use engine::attributes_impl;
@@ -159,32 +156,29 @@ impl PackedVertex {
 }
 
 #[derive(Copy, Clone)]
-pub enum QuadRotation {
-    Rot0,
-    Rot90,
-    Rot180,
-    Rot270,
-}
-
-#[derive(Copy, Clone)]
 pub struct QuadTexUV([Vec2; 4]);
 
 impl QuadTexUV {
-    pub fn new(uv: [Vec2; 4]) -> QuadTexUV {
-        QuadTexUV(uv)
+    /// Center-cropped UVs spanning `size` of the unit square, keeping texel density equal to a
+    /// full block on narrower quads (such as tapered tree trunks).
+    pub fn cropped(size: Vec2) -> QuadTexUV {
+        let half = size * 0.5;
+        let (u0, u1) = (0.5 - half.x, 0.5 + half.x);
+        let (v0, v1) = (0.5 - half.y, 0.5 + half.y);
+        QuadTexUV([
+            Vec2::new(u0, v0),
+            Vec2::new(u0, v1),
+            Vec2::new(u1, v0),
+            Vec2::new(u1, v1),
+        ])
     }
 
-    pub fn rotate(&self, rotation: QuadRotation) -> QuadTexUV {
-        let p = self.0;
-
-        let v = match rotation {
-            QuadRotation::Rot0 => [p[0], p[1], p[2], p[3]],
-            QuadRotation::Rot90 => [p[2], p[0], p[3], p[1]],
-            QuadRotation::Rot180 => [p[3], p[2], p[1], p[0]],
-            QuadRotation::Rot270 => [p[1], p[3], p[0], p[2]],
-        };
-
-        QuadTexUV(v)
+    /// Center-cropped UVs matching the physical edge lengths of `quad`, capped at 1 block.
+    pub fn for_quad(quad: &Quad) -> QuadTexUV {
+        let v = quad.vertices();
+        let u = (v[2] - v[0]).norm().min(1.0);
+        let w = (v[1] - v[0]).norm().min(1.0);
+        Self::cropped(Vec2::new(u, w))
     }
 }
 
@@ -202,9 +196,8 @@ impl Default for QuadTexUV {
 #[derive(Debug, Default, Copy, Clone)]
 pub struct TexturedQuad {
     pub vertices: [Vertex; 4],
-    pub transparent: bool,
-    /// The material has holes (see [`crate::rendering::texture_material::TextureMaterial::cutout`]).
-    pub cutout: bool,
+    /// That of the quad's material.
+    pub opacity: Opacity,
     /// How the quad's texture may be turned per block; see [`orient_uvs`].
     pub orientation: Orientation,
 }
@@ -250,36 +243,40 @@ impl QuadMaterial {
         self.texture_uv = texture_uv;
         self
     }
-
-    pub fn invisible() -> Self {
-        Self {
-            material_id: u16::MAX,
-            texture_uv: QuadTexUV::new(Default::default()),
-        }
-    }
 }
 
-/// [`QuadScatter`] with the material of its quads.
+/// [`BranchGeometry`] with the bark and end-grain materials of its diagonal beam.
 #[derive(Copy, Clone)]
-pub struct TexturedScatter {
-    pub layout: QuadScatter,
-    pub material_id: u32,
+pub struct TexturedBranch {
+    pub geometry: BranchGeometry,
+    pub side_material_id: u32,
+    pub end_material_id: u32,
+}
+
+/// [`QuadPresets`] with the shade variant materials (`[Neutral, Dark, Light]`) of its quads.
+#[derive(Copy, Clone)]
+pub struct TexturedPresets {
+    pub presets: QuadPresets,
+    pub materials: [u32; FoliageShade::COUNT],
     /// Texture coordinates along one block: quads show pixels as large as those of the blocks.
     pub uv_per_block: f32,
 }
 
+impl TexturedPresets {
+    pub fn material(&self, shade: FoliageShade) -> u32 {
+        self.materials[shade as usize]
+    }
+}
+
 pub struct TexturedBlockModel {
-    content_type: ContentType,
     quads: Vec<TexturedQuad>,
     side_quad_vertices: [Range<usize>; 6],
     first_side_quads_vsorted: [Quad; 6],
     inner_quad_vertices: Range<usize>,
     side_shapes_equality: [bool; 3],
-    occluder: Occluder,
-    quads_transparency: BitVec,
     merge_enabled: bool,
-    scatter: Option<TexturedScatter>,
-    aabbs: Vec<AABB>,
+    presets: Option<TexturedPresets>,
+    branch: Option<TexturedBranch>,
     two_sided: bool,
 }
 
@@ -290,66 +287,49 @@ impl TexturedBlockModel {
         res_map: &ResourceMapping,
     ) -> TexturedBlockModel {
         let mut tex_model = TexturedBlockModel {
-            content_type: model.content_type(),
             quads: vec![],
             side_quad_vertices: model.side_quads_range(),
             first_side_quads_vsorted: Default::default(),
             inner_quad_vertices: model.inner_quads_range(),
             side_shapes_equality: [false; 3],
-            occluder: model.occluder(),
-            quads_transparency: quad_materials
-                .iter()
-                .map(|m| res_map.get_material(m.material_id).unwrap().translucent())
-                .collect(),
             merge_enabled: true,
-            scatter: None,
-            aabbs: model.aabbs().to_vec(),
+            presets: None,
+            branch: None,
             two_sided: model.is_two_sided(),
         };
 
-        // Calculate general occluder
+        // Pre-sort the first quad of each side so face-merging can compare neighbouring faces
         for (f_i, range) in model.side_quads_range().iter().enumerate() {
             let facing = Facing::from_u8(f_i as u8);
+            let Some(q) = model.all_quads()[range.clone()].first() else {
+                continue;
+            };
+            let centroid = q
+                .vertices()
+                .iter()
+                .fold(Vec3::from_element(0.0), |accum, v| accum + v)
+                / (q.vertices().len() as f32);
 
-            for (i, q) in model.all_quads()[range.clone()].iter().enumerate() {
-                if i == 0 {
-                    let centroid = q
-                        .vertices()
-                        .iter()
-                        .fold(Vec3::from_element(0.0), |accum, v| accum + v)
-                        / (q.vertices().len() as f32);
+            let mut quad_sorted = *q;
+            quad_sorted.vertices_mut().sort_by(|a, b| {
+                let (x_i, y_i) = match facing.axis_idx() {
+                    0 => (1, 2),
+                    1 => (0, 2),
+                    2 => (0, 1),
+                    _ => unreachable!(),
+                };
+                let a = Vec2::new(a[x_i], a[y_i]);
+                let b = Vec2::new(b[x_i], b[y_i]);
 
-                    let mut quad_sorted = *q;
-                    quad_sorted.vertices_mut().sort_by(|a, b| {
-                        let (x_i, y_i) = match facing.axis_idx() {
-                            0 => (1, 2),
-                            1 => (0, 2),
-                            2 => (0, 1),
-                            _ => unreachable!(),
-                        };
-                        let a = Vec2::new(a[x_i], a[y_i]);
-                        let b = Vec2::new(b[x_i], b[y_i]);
-
-                        let a = (a.x - centroid.x).atan2(a.y - centroid.y);
-                        let b = (b.x - centroid.x).atan2(b.y - centroid.y);
-                        if facing.is_positive() {
-                            a.total_cmp(&b)
-                        } else {
-                            b.total_cmp(&a)
-                        }
-                    });
-                    tex_model.first_side_quads_vsorted[f_i] = quad_sorted;
+                let a = (a.x - centroid.x).atan2(a.y - centroid.y);
+                let b = (b.x - centroid.x).atan2(b.y - centroid.y);
+                if facing.is_positive() {
+                    a.total_cmp(&b)
+                } else {
+                    b.total_cmp(&a)
                 }
-
-                let mat = res_map
-                    .get_material(quad_materials[range.start + i].material_id)
-                    .unwrap();
-
-                if block_model::quad_occludes_side(q) && mat.see_through() {
-                    tex_model.occluder.clear_side(facing);
-                    break;
-                }
-            }
+            });
+            tex_model.first_side_quads_vsorted[f_i] = quad_sorted;
         }
 
         // Check if opposite side shapes are equal
@@ -411,8 +391,7 @@ impl TexturedBlockModel {
 
                 TexturedQuad {
                     vertices: tex_vertices.into_inner().unwrap(),
-                    transparent: mat.translucent(),
-                    cutout: mat.cutout(),
+                    opacity: mat.opacity(),
                     orientation: mat.orientation(),
                 }
             })
@@ -427,14 +406,24 @@ impl TexturedBlockModel {
         self
     }
 
-    /// Adds quads the mesher scatters at random around the free sides of each block.
-    pub fn with_scatter(mut self, scatter: Option<TexturedScatter>) -> Self {
-        self.scatter = scatter;
+    /// Uses hardcoded per-role quad presets rotated by the block's stored orientation.
+    pub fn with_presets(mut self, presets: Option<TexturedPresets>) -> Self {
+        self.presets = presets;
         self
     }
 
-    pub fn scatter(&self) -> Option<&TexturedScatter> {
-        self.scatter.as_ref()
+    pub fn presets(&self) -> Option<&TexturedPresets> {
+        self.presets.as_ref()
+    }
+
+    /// Emits a variant-oriented diagonal branch beam.
+    pub fn with_branch(mut self, branch: Option<TexturedBranch>) -> Self {
+        self.branch = branch;
+        self
+    }
+
+    pub fn branch(&self) -> Option<&TexturedBranch> {
+        self.branch.as_ref()
     }
 
     pub fn merge_enabled(&self) -> bool {
@@ -463,19 +452,6 @@ impl TexturedBlockModel {
     pub fn get_inner_quads(&self) -> &[TexturedQuad] {
         let range = self.inner_quad_vertices.clone();
         &self.quads[range]
-    }
-
-    pub fn occluder(&self) -> Occluder {
-        // TODO: account for texture transparency
-        self.occluder
-    }
-
-    pub fn aabbs(&self) -> &[AABB] {
-        &self.aabbs
-    }
-
-    pub fn is_opaque(&self) -> bool {
-        self.occluder.is_full()
     }
 }
 

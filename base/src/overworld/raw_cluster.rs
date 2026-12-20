@@ -1,4 +1,4 @@
-use crate::overworld::block::BlockState;
+use crate::overworld::block::{BlockState, BlockVariant};
 use crate::overworld::interface::block_states::{EntityStorageDeserializer, SerializableEntityStorage};
 use crate::overworld::light_state::LightLevel;
 use crate::overworld::liquid_state::LiquidState;
@@ -68,6 +68,8 @@ pub struct CellInfo {
     pub sky_light_state: LightLevel,
     pub liquid_state: LiquidState,
     pub active: bool,
+    #[serde(default)]
+    pub variant: BlockVariant,
 }
 
 impl Default for CellInfo {
@@ -81,6 +83,7 @@ impl Default for CellInfo {
             sky_light_state: Default::default(),
             liquid_state: LiquidState::NONE,
             active: false,
+            variant: BlockVariant::DEFAULT,
         }
     }
 }
@@ -126,6 +129,7 @@ pub trait BlockDataImpl {
 
     fn liquid_state(&self) -> &LiquidState;
     fn active(&self) -> bool;
+    fn variant(&self) -> BlockVariant;
 }
 
 impl BlockDataImpl for BlockData<'_> {
@@ -159,6 +163,10 @@ impl BlockDataImpl for BlockData<'_> {
 
     fn active(&self) -> bool {
         self.info.active
+    }
+
+    fn variant(&self) -> BlockVariant {
+        self.info.variant
     }
 }
 
@@ -199,6 +207,10 @@ impl BlockDataImpl for BlockDataMut<'_> {
     fn active(&self) -> bool {
         self.info.active
     }
+
+    fn variant(&self) -> BlockVariant {
+        self.info.variant
+    }
 }
 
 impl BlockDataMut<'_> {
@@ -217,6 +229,11 @@ impl BlockDataMut<'_> {
 
         self.info.entity_id = CompactEntityId::new(entity_id);
         self.info.block_id = state.block_id;
+        self.info.variant = state.variant;
+    }
+
+    pub fn variant_mut(&mut self) -> &mut BlockVariant {
+        &mut self.info.variant
     }
 
     pub fn raw_light_source_mut(&mut self) -> &mut LightLevel {

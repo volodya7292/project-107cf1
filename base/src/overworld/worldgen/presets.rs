@@ -252,9 +252,21 @@ fn dirt_thickness() -> Thickness {
     }
 }
 
+fn tree_logs(
+    p: &BlockPalette,
+    prefix: &str,
+) -> [crate::overworld::block::BlockState<crate::registry::StatelessBlock>; 3] {
+    [
+        p.block(prefix),
+        p.block(&format!("{prefix}_medium")),
+        p.block(&format!("{prefix}_thin")),
+    ]
+}
+
 fn round_tree(p: &BlockPalette) -> Tree {
     Tree {
-        log: p.block("log"),
+        logs: tree_logs(p, "log"),
+        branch: Some(p.block("log_branch")),
         leaves: p.block("leaves"),
         trunk_height: 6..=11,
         shape: TreeShape::Round { radius: (3.0, 4.5) },
@@ -263,10 +275,11 @@ fn round_tree(p: &BlockPalette) -> Tree {
 
 fn conifer(p: &BlockPalette) -> Tree {
     Tree {
-        log: p.block("log"),
+        logs: tree_logs(p, "spruce_log"),
+        branch: None,
         leaves: p.block("spruce_leaves"),
         trunk_height: 10..=18,
-        shape: TreeShape::Conifer { radius: (3.5, 5.0) },
+        shape: TreeShape::Conifer { radius: (2.6, 4.0) },
     }
 }
 

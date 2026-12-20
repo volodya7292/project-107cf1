@@ -1,7 +1,9 @@
 use super::density::compiled::{CompiledDensities, DensityCompiler, NodeId};
 use super::density::{self as d, Axis, Curve, Density};
 use super::material::{self as m, MaterialCompiler, MaterialCtx, Thickness, cond};
-use super::prop::{PlacementRule, Positions, Prop, PropBounds, PropDistribution, PropRng, PropSink, Replace};
+use super::prop::{
+    PlacementRule, Positions, Prop, PropBounds, PropDistribution, PropRng, PropSink, PropSite, Replace,
+};
 use super::{Biome, BlockPalette, Deposit, SamplePos, WorldGen, WorldSettings, WorldStructure, presets};
 use crate::main_registry::MainRegistry;
 use crate::overworld::block::BlockState;
@@ -376,7 +378,7 @@ impl Prop for PlusProp {
         }
     }
 
-    fn place(&self, _rng: &mut PropRng, sink: &mut dyn PropSink) {
+    fn place(&self, _site: PropSite, _rng: &mut PropRng, sink: &mut dyn PropSink) {
         for i in 1..=ARM {
             for offset in [
                 I64Vec3::new(i, 2, 0),
@@ -484,9 +486,171 @@ fn generation_is_deterministic() {
             ca.cells()
                 .iter()
                 .zip(cb.cells())
-                .all(|(x, y)| x.block_id == y.block_id && x.sky_light_state == y.sky_light_state)
+                .all(|(x, y)| x.block_id == y.block_id
+                    && x.variant == y.variant
+                    && x.sky_light_state == y.sky_light_state)
         );
     }
+}
+
+#[test]
+fn conifer_assigns_roles_orientations_and_tapered_trunk() {
+    use super::prop::{PropSite, Tree, TreeShape};
+    use crate::overworld::block::BlockVariant;
+    use crate::overworld::block_appearance::{ConiferRole, FoliageVariant};
+
+    struct Collect(Vec<(I64Vec3, u16, BlockVariant)>);
+    impl PropSink for Collect {
+        fn set(&mut self, offset: I64Vec3, block: BlockState<StatelessBlock>, _: Replace) {
+            self.0.push((offset, block.block_id, block.variant));
+        }
+    }
+
+    let reg = MainRegistry::init();
+    let logs = [
+        named(&reg, "spruce_log"),
+        named(&reg, "spruce_log_medium"),
+        named(&reg, "spruce_log_thin"),
+    ];
+    let leaves = named(&reg, "spruce_leaves");
+    let tree = Tree {
+        logs,
+        branch: None,
+        leaves,
+        trunk_height: 15..=15,
+        shape: TreeShape::Conifer { radius: (3.6, 3.6) },
+    };
+    let mut out = Collect(Vec::new());
+    tree.place(
+        PropSite {
+            anchor: I64Vec3::new(10, 20, -15),
+            world_seed: 7,
+        },
+        &mut PropRng::new(42),
+        &mut out,
+    );
+
+    let mut roles = [0u32; 4];
+    let mut octants = [0u32; 8];
+    let mut log_counts = [0u32; 3];
+    let mut tree_shade = None;
+    for (pos, id, variant) in out.0 {
+        if let Some(i) = logs.iter().position(|b| b.block_id == id) {
+            log_counts[i] += 1;
+            continue;
+        }
+        if id != leaves.block_id {
+            continue;
+        }
+        let fv = FoliageVariant::decode(variant);
+        assert!(fv.role < 4, "unexpected role {} at {pos:?}", fv.role);
+        assert_eq!(
+            *tree_shade.get_or_insert(fv.shade),
+            fv.shade,
+            "shade must stay constant per tree"
+        );
+        roles[fv.role as usize] += 1;
+        octants[fv.octant as usize] += 1;
+        if (pos.x, pos.z) == (0, 0) {
+            assert_eq!(fv.role, ConiferRole::Tip as u8);
+        }
+    }
+    assert!(roles.iter().all(|&c| c > 0), "missing conifer roles: {roles:?}");
+    assert!(octants.iter().all(|&c| c > 0), "missing octants: {octants:?}");
+    assert!(
+        log_counts.iter().all(|&c| c > 0),
+        "expected tapered trunk across all 3 log widths: {log_counts:?}"
+    );
+}
+
+#[test]
+fn broadleaf_assigns_roles_orientations_and_shades() {
+    use super::prop::{PropSite, Tree, TreeShape};
+    use crate::overworld::block::BlockVariant;
+    use crate::overworld::block_appearance::{BroadleafRole, FoliageShade, FoliageVariant};
+
+    struct Collect(Vec<(I64Vec3, u16, BlockVariant)>);
+    impl PropSink for Collect {
+        fn set(&mut self, offset: I64Vec3, block: BlockState<StatelessBlock>, _: Replace) {
+            self.0.push((offset, block.block_id, block.variant));
+        }
+    }
+
+    let reg = MainRegistry::init();
+    let logs = [
+        named(&reg, "log"),
+        named(&reg, "log_medium"),
+        named(&reg, "log_thin"),
+    ];
+    let branch = named(&reg, "log_branch");
+    let leaves = named(&reg, "leaves");
+    let tree = Tree {
+        logs,
+        branch: Some(branch),
+        leaves,
+        trunk_height: 10..=10,
+        shape: TreeShape::Round { radius: (4.0, 4.0) },
+    };
+
+    let mut roles = [0u32; 4];
+    let mut octants = [0u32; 8];
+    let mut log_counts = [0u32; 3];
+    let mut branch_count = 0u32;
+    let mut shades_seen = [0u32; FoliageShade::COUNT];
+
+    for i in 0..40 {
+        let mut out = Collect(Vec::new());
+        tree.place(
+            PropSite {
+                anchor: I64Vec3::new(i * 19, 10, i * 13 - 200),
+                world_seed: 99,
+            },
+            &mut PropRng::new(i as u64 + 1),
+            &mut out,
+        );
+        let mut tree_shade = None;
+        for (pos, id, variant) in out.0 {
+            if let Some(k) = logs.iter().position(|b| b.block_id == id) {
+                log_counts[k] += 1;
+                continue;
+            }
+            if id == branch.block_id {
+                assert!(
+                    variant.raw() < 4,
+                    "unexpected branch direction {variant:?} at {pos:?}"
+                );
+                branch_count += 1;
+                continue;
+            }
+            if id != leaves.block_id {
+                continue;
+            }
+            let fv = FoliageVariant::decode(variant);
+            assert!(
+                fv.role <= BroadleafRole::Under as u8,
+                "unexpected role {} at {pos:?}",
+                fv.role
+            );
+            assert_eq!(*tree_shade.get_or_insert(fv.shade), fv.shade);
+            roles[fv.role as usize] += 1;
+            octants[fv.octant as usize] += 1;
+        }
+        shades_seen[tree_shade.unwrap() as usize] += 1;
+    }
+    assert!(roles.iter().all(|&c| c > 0), "missing broadleaf roles: {roles:?}");
+    assert!(octants.iter().all(|&c| c > 0), "missing octants: {octants:?}");
+    assert!(
+        log_counts.iter().all(|&c| c > 0),
+        "missing tapered logs: {log_counts:?}"
+    );
+    assert!(
+        branch_count >= 80,
+        "expected forked branches on tall trees, got {branch_count}"
+    );
+    assert!(
+        shades_seen.iter().all(|&c| c > 0),
+        "expected all 3 tree shades across forest sites: {shades_seen:?}"
+    );
 }
 
 #[test]
@@ -947,7 +1111,13 @@ fn render_overworld_slice() {
         (named(&reg, "sand"), [219, 203, 143]),
         (named(&reg, "gravel"), [150, 140, 135]),
         (named(&reg, "snow"), [245, 248, 250]),
-        (named(&reg, "log"), [94, 65, 40]),
+        (named(&reg, "log"), [108, 89, 67]),
+        (named(&reg, "log_medium"), [118, 98, 74]),
+        (named(&reg, "log_thin"), [128, 107, 82]),
+        (named(&reg, "log_branch"), [128, 107, 82]),
+        (named(&reg, "spruce_log"), [82, 55, 40]),
+        (named(&reg, "spruce_log_medium"), [92, 63, 47]),
+        (named(&reg, "spruce_log_thin"), [102, 71, 54]),
         (named(&reg, "leaves"), [40, 110, 30]),
         (named(&reg, "spruce_leaves"), [25, 80, 50]),
         (named(&reg, "coal_ore"), [20, 20, 24]),

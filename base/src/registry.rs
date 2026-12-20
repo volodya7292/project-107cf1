@@ -88,6 +88,7 @@ impl Registry {
             sky_light_state: Default::default(),
             liquid_state: Default::default(),
             active: false,
+            variant: Default::default(),
         });
 
         registry

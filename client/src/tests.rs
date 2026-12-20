@@ -1,7 +1,6 @@
-use approx::{AbsDiff, abs_diff_eq, assert_abs_diff_eq};
 use common::nalgebra as na;
 use engine::module::main_renderer::vertex_mesh::{VAttributes, VertexMeshCreate};
-use engine::{attributes_impl, vertex_impl_position, vkw, winit};
+use engine::{attributes_impl, vertex_impl_position, vkw};
 use std::sync::Arc;
 
 #[derive(Default, Copy, Clone, PartialEq)]
@@ -38,7 +37,7 @@ fn test_vertex_mesh(device: &Arc<vkw::Device>) {
         start_indices.push((i * 3 + 16) % 4096);
     }
 
-    let mut mesh = device
+    let mesh = device
         .create_vertex_mesh::<Vertex>(VAttributes::Slice(&start_vertices), Some(&start_indices))
         .unwrap();
 

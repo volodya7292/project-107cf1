@@ -1,7 +1,7 @@
 use crate::main_registry::MainRegistry;
+use crate::overworld::block::BlockVariant;
 use crate::overworld::block_model::Quad;
 use crate::overworld::facing::Facing;
-use crate::overworld::interface::local_interface;
 use crate::overworld::position::{ClusterBlockPos, RelativeBlockPos};
 use crate::overworld::raw_cluster::{BlockDataImpl, RawCluster, deserialize_cluster, serialize_cluster};
 use approx::assert_abs_diff_eq;
@@ -16,7 +16,9 @@ fn cluster_serialization() {
     let mut cluster = RawCluster::new();
 
     cluster.get_mut(&ClusterBlockPos::new(1, 4, 9)).set({
-        let mut s = main_registry.block_test_stateful;
+        let mut s = main_registry
+            .block_test_stateful
+            .with_variant(BlockVariant::from_raw(21));
         s.components.go = 3;
         s.components.go2 = 2353;
         s
@@ -33,6 +35,7 @@ fn cluster_serialization() {
     let cluster = deserialize_cluster(main_registry.registry(), &mut deser).unwrap();
 
     let b_data = cluster.get(&ClusterBlockPos::new(1, 4, 9));
+    assert_eq!(b_data.variant(), BlockVariant::from_raw(21));
     assert_eq!(*b_data.get::<u32>().unwrap(), 3);
     assert_eq!(*b_data.get::<u64>().unwrap(), 2353)
 }

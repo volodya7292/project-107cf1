@@ -112,6 +112,20 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     [r, g, b].map(|c| c + v - chroma)
 }
 
+/// Shifts a `0xRRGGBB` color in hue (in turns) and relative brightness, for subtle natural shade
+/// variants (e.g. per-tree foliage tones).
+pub fn shift_color(rgb: u32, hue_shift: f32, brightness_shift: f32) -> u32 {
+    let channels = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8].map(|c| c as f32 / 255.0);
+    let (h, s, v) = rgb_to_hsv(channels);
+    let out = hsv_to_rgb(
+        (h + hue_shift).rem_euclid(1.0),
+        s.clamp(0.0, 1.0),
+        (v * (1.0 + brightness_shift)).clamp(0.0, 1.0),
+    )
+    .map(|c| (c * 255.0).round() as u32);
+    (out[0] << 16) | (out[1] << 8) | out[2]
+}
+
 /// A rendered square RGBA8 image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextureImage {

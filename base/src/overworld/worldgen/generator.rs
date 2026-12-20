@@ -17,7 +17,7 @@ use super::deposit::{DepositDef, PocketGrid};
 use super::hash;
 use super::material::{CompiledMaterials, MatId, Material, MaterialCompiler, MaterialCtx};
 use super::pos::SamplePos;
-use super::prop::{PlacementRule, Positions, Prop, PropBounds, PropRng, PropSink, Replace};
+use super::prop::{PlacementRule, Positions, Prop, PropBounds, PropRng, PropSink, PropSite, Replace};
 use super::world_structure::{WorldSettings, WorldStructure};
 use crate::overworld::block::BlockState;
 use crate::overworld::light_state::LightLevel;
@@ -1180,7 +1180,13 @@ impl WorldGen {
                 anchor: inst.anchor,
                 shade: &mut shade,
             };
-            inst.prop.prop.place(&mut PropRng::new(inst.seed), &mut sink);
+            let site = PropSite {
+                anchor: inst.anchor,
+                world_seed: self.seed,
+            };
+            inst.prop
+                .prop
+                .place(site, &mut PropRng::new(inst.seed), &mut sink);
         }
 
         shade

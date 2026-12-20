@@ -1,6 +1,8 @@
 use crate::rendering::item_visuals::ItemVisuals;
-use crate::rendering::texture_material::TextureMaterial;
-use crate::rendering::textured_block_model::{QuadMaterial, TexturedBlockModel, TexturedScatter};
+use crate::rendering::texture_material::{Opacity, TextureMaterial};
+use crate::rendering::textured_block_model::{
+    QuadMaterial, QuadTexUV, TexturedBlockModel, TexturedBranch, TexturedPresets,
+};
 use crate::rendering::ui::backgrounds;
 use crate::rendering::ui::image::ImageSource;
 use crate::resource_mapping::ResourceMapping;
@@ -14,14 +16,6 @@ use engine::module::main_renderer::MatComponent;
 use engine::module::main_renderer::TextureAtlasType;
 use engine::module::ui::color::Color;
 use std::sync::Arc;
-
-macro_rules! add_getters {
-    ($t: ty, $($name: ident)*) => ($(
-        pub fn $name(&self) -> $t {
-            self.$name
-        }
-    )*);
-}
 
 /// Atlas resolution of generated block textures; their pixel grid is upscaled to it.
 const GENERATED_TEXTURE_SIZE: u32 = 256;
@@ -50,7 +44,7 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
                 map.register_material(
                     TextureMaterial::new(MatComponent::Texture(texture))
                         .with_uv_mapped(true)
-                        .with_cutout(cutout)
+                        .with_opacity(if cutout { Opacity::Cutout } else { Opacity::Opaque })
                         .with_pixel_grid(recipe.resolution())
                         .with_sparkle(recipe.sparkles())
                         .with_orientation(recipe.orientation()),
@@ -59,10 +53,11 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
             .collect();
 
         // Quad order of a model: quads inside the block first, then the sides by facing
+        let inner_mat = materials[appearance.texture_index(None)];
         let mut quad_materials: Vec<QuadMaterial> = model
             .get_inner_quads()
             .iter()
-            .map(|_| QuadMaterial::new(materials[appearance.texture_index(None)]))
+            .map(|q| QuadMaterial::new(inner_mat).with_tex_uv(QuadTexUV::for_quad(q)))
             .collect();
         for facing in (0..6).map(Facing::from_u8) {
             let material = materials[appearance.texture_index(Some(facing))];
@@ -70,30 +65,34 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
                 model
                     .get_quads_by_facing(facing)
                     .iter()
-                    .map(|_| QuadMaterial::new(material)),
+                    .map(|q| QuadMaterial::new(material).with_tex_uv(QuadTexUV::for_quad(q))),
             );
         }
 
         // Blocks with holes keep the faces between each other, otherwise they look hollow
-        let scatter = appearance.scatter.map(|layout| {
-            let inner = appearance.texture_index(None);
-            TexturedScatter {
-                layout,
-                material_id: materials[inner] as u32,
-                uv_per_block: TEXELS_PER_BLOCK as f32 / appearance.textures()[inner].resolution() as f32,
-            }
+        let inner = appearance.texture_index(None);
+        let uv_per_block = TEXELS_PER_BLOCK as f32 / appearance.textures()[inner].resolution() as f32;
+        let shade_materials = appearance.shade_texture_indices().map(|i| materials[i] as u32);
+        let presets = appearance.presets.map(|presets| TexturedPresets {
+            presets,
+            materials: shade_materials,
+            uv_per_block,
+        });
+        let branch = appearance.branch.map(|geometry| TexturedBranch {
+            geometry,
+            side_material_id: materials[appearance.texture_index(Some(Facing::PositiveX))] as u32,
+            end_material_id: materials[appearance.texture_index(Some(Facing::PositiveY))] as u32,
         });
         let textured_model = TexturedBlockModel::new(model, &quad_materials, map)
             .with_merge(!has_holes)
-            .with_scatter(scatter);
+            .with_presets(presets)
+            .with_branch(branch);
         map.set_block_textured_model(block_id, textured_model);
     }
 }
 
 pub struct DefaultResourceMapping {
     mapping: Arc<ResourceMapping>,
-    material_lawn: u16,
-    material_water: u16,
 }
 
 impl DefaultResourceMapping {
@@ -119,10 +118,6 @@ impl DefaultResourceMapping {
             TextureAtlasType::ALBEDO,
             resources.file().get("textures/glow_texture.basis").unwrap(),
         );
-        let _tex_water = map.register_texture(
-            TextureAtlasType::ALBEDO,
-            resources.file().get("textures/water.basis").unwrap(),
-        );
 
         // Materials
         let material_lawn = map.register_material(TextureMaterial::new(MatComponent::Texture(tex_lawn)));
@@ -131,12 +126,9 @@ impl DefaultResourceMapping {
                 .with_emission(Vec4::new(2.2, 1.65, 0.85, 1.0)),
         );
         let material_water = map.register_material(
-            TextureMaterial::new(
-                // MatComponent::Texture(tex_water),
-                MatComponent::Color(Color::from_hex(0x1a5f8aff).with_alpha(0.74)),
-            )
-            .with_translucent(true)
-            .with_waves(true),
+            TextureMaterial::new(MatComponent::Color(Color::from_hex(0x1f6e8aff).with_alpha(0.78)))
+                .with_opacity(Opacity::Translucent)
+                .with_waves(true),
         );
 
         map.set_block_textured_model(
@@ -170,14 +162,10 @@ impl DefaultResourceMapping {
 
         Arc::new(Self {
             mapping: Arc::new(map),
-            material_water,
-            material_lawn,
         })
     }
 
     pub fn storage(&self) -> &Arc<ResourceMapping> {
         &self.mapping
     }
-
-    add_getters! { u16, material_lawn material_water }
 }

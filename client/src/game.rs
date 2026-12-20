@@ -45,7 +45,7 @@ use common::threading::SafeThreadPool;
 use common::{glm, image};
 use engine::event::{WSIEvent, WSIKeyboardInput};
 use engine::module::input::Input;
-use engine::module::main_renderer::vertex_mesh::{RawVertexMesh, VertexMeshCreate};
+use engine::module::main_renderer::vertex_mesh::VertexMeshCreate;
 use engine::module::main_renderer::{MainRenderer, PostProcess, PostProcessTarget, WrapperObject, camera};
 use engine::module::scene::Scene;
 use engine::module::text_renderer::TextRenderer;
@@ -218,7 +218,6 @@ pub struct MainApp {
     root_entity: EntityId,
     ui_reactor: Lrc<UIReactor>,
 
-    test_mesh: Arc<RawVertexMesh>,
     frametime_samples_ms: VecDeque<f64>,
     graph_max_ms: f32,
     last_debug_text_update: Instant,
@@ -515,7 +514,6 @@ impl MainApp {
             pending_command: None,
             root_entity,
             ui_reactor: Lrc::wrap(ui_reactor),
-            test_mesh: test_mesh.raw(),
             frametime_samples_ms: VecDeque::with_capacity(300),
             graph_max_ms: 25.0,
             last_debug_text_update: Instant::now() - Duration::from_secs(1),
@@ -1712,34 +1710,7 @@ impl MainApp {
 }
 
 impl EngineModule for MainApp {
-    fn on_start(&mut self, _ctx: &EngineContext) {
-        // let mut ui_ctx = UIContext::new(ctx, &self.resources);
-
-        // let mut text_renderer = ctx.module_mut::<TextRenderer>();
-        // let font_id = text_renderer.register_font(
-        //     FontSet::from_bytes(
-        //         include_bytes!("../res/fonts/Romanesco-Regular.ttf").to_vec(),
-        //         None,
-        //     )
-        //     .unwrap(),
-        // );
-        // drop(text_renderer);
-
-        // let player_pos = self.main_state.lock().player_pos;
-        // let text = ui_ctx.scene().add_object(
-        //     Some(self.root_entity),
-        //     RawTextObject::new(
-        //         TransformC::new().with_position(DVec3::new(player_pos.x, player_pos.y + 60.0, player_pos.z)),
-        //         SimpleTextC::new(self.material_pipelines.text_3d)
-        //             .with_text(StyledString::new(
-        //                 "Govno, my is Gmine",
-        //                 TextStyle::new().with_font(font_id).with_font_size(0.5),
-        //             ))
-        //             .with_max_width(3.0)
-        //             .with_h_align(TextHAlign::LEFT),
-        //     ),
-        // );
-    }
+    fn on_start(&mut self, _ctx: &EngineContext) {}
 
     fn on_update(&mut self, delta_time: f64, ctx: &EngineContext) {
         self.update_binding_capture();
@@ -1759,7 +1730,11 @@ impl EngineModule for MainApp {
             .root_state(&ui_root_states::MENU_VISIBLE)
             .is_some();
         if ui_ready && let Some(world_name) = self.dev_config.autoload_world.take() {
-            ctx.dispatch_callback(move |ctx, _| ui::actions::load_overworld(ctx, &world_name));
+            if self.get_world_name_list().contains(&world_name) {
+                ctx.dispatch_callback(move |ctx, _| ui::actions::load_overworld(ctx, &world_name));
+            } else {
+                common::log::warn!("autoload_world: there is no world \"{world_name}\"");
+            }
         }
 
         if self.is_in_game() {

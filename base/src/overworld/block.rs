@@ -5,8 +5,8 @@ use crate::overworld::occluder::Occluder;
 use crate::overworld::raw_cluster::BlockData;
 use crate::registry::Registry;
 use entity_data::{AnyState, ArchetypeState, EntityId, EntityStorage, StaticArchetype};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 #[derive(Copy, Clone)]
 pub struct Block {
@@ -163,9 +163,28 @@ impl BlockBuilder {
     }
 }
 
+/// Compact 1-byte per-cell block metadata whose meaning is defined by the block's appearance
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlockVariant(u8);
+
+impl BlockVariant {
+    pub const DEFAULT: Self = Self(0);
+
+    pub const fn from_raw(raw: u8) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+}
+
 #[derive(Copy)]
 pub struct BlockState<A: ArchetypeState> {
     pub block_id: u16,
+    pub variant: BlockVariant,
     pub components: A,
     clone_any_fn: fn(&A) -> A,
 }
@@ -195,9 +214,15 @@ impl<A: BlockStateArchetype + Clone> BlockState<A> {
     pub fn new(block_id: u16, state: A) -> Self {
         Self {
             block_id,
+            variant: BlockVariant::DEFAULT,
             components: state,
             clone_any_fn: |f: &A| f.clone(),
         }
+    }
+
+    pub fn with_variant(mut self, variant: impl Into<BlockVariant>) -> Self {
+        self.variant = variant.into();
+        self
     }
 }
 
@@ -205,6 +230,7 @@ impl<A: StaticArchetype + Clone> BlockState<A> {
     pub fn into_any(self) -> BlockState<AnyState> {
         BlockState {
             block_id: self.block_id,
+            variant: self.variant,
             components: self.components.into_any(),
             clone_any_fn: |f| f.downcast_ref::<A>().unwrap().clone().into_any(),
         }
@@ -215,6 +241,7 @@ impl<A: ArchetypeState> Clone for BlockState<A> {
     fn clone(&self) -> Self {
         Self {
             block_id: self.block_id,
+            variant: self.variant,
             components: (self.clone_any_fn)(&self.components),
             clone_any_fn: self.clone_any_fn,
         }
@@ -231,6 +258,7 @@ impl AnyBlockState {
     {
         Some(BlockState {
             block_id: self.block_id,
+            variant: self.variant,
             components: self.components.downcast()?,
             clone_any_fn: |f| f.clone(),
         })

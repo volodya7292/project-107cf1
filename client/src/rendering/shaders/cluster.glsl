@@ -199,14 +199,13 @@ void main() {
     }
 #endif
 
-    // Liquid surfaces: shade with the slope of the same waves that move the vertices
+    // Liquid surfaces: shade with smooth swell + organic isotropic ripples
     bool waving = (materials[vs_in.material_id].flags & MATERIAL_FLAG_WAVES) != 0u && N.y > 0.5;
     float waveHeight = 0.0;
     if (waving) {
-        waveHeight = liquidWaveHeight(vs_in.world_pos.xz, info.time, LIQUID_WAVE_COUNT);
-        vec2 slope = liquidWaveSlope(vs_in.world_pos.xz, info.time);
-        // The per-pixel slope is smoother than the one-quad-per-block geometry and includes
-        // the short waves the geometry cannot show
+        vec2 wavePos = vs_in.world_pos.xz + vec2(info.origin_block.xz & 1023);
+        waveHeight = liquidSurfaceHeight(wavePos, info.time, dist);
+        vec2 slope = liquidWaveSlope(wavePos, info.time, dist);
         N = normalize(vec3(-slope.x, 1.0, -slope.y));
     }
 
@@ -247,19 +246,26 @@ void main() {
     vec3 diffuse = mat.diffuse.rgb * totalLight;
 
     if (waving) {
-        // Crests are a little lighter than troughs, and catch a glint of the sun or moon
-        diffuse *= 1.0 + 2.2 * waveHeight;
-        float glint = pow(max(dot(reflect(viewRayDir, N), toLight), 0.0), 48.0);
-        diffuse += info.light_color.rgb * glint * 0.6 * lit * open;
+        // Gentle crest tinting and a soft, cozy sunlight shimmer
+        diffuse *= 1.0 + 0.65 * waveHeight;
+        vec3 refl = reflect(viewRayDir, N);
+        float specDot = max(dot(refl, toLight), 0.0);
+        float softGlint = pow(specDot, 36.0) * 0.20;
+        float crispGlint = pow(specDot, 160.0) * 0.45 * (1.0 - smoothstep(25.0, 95.0, dist));
+        diffuse += info.light_color.rgb * (softGlint + crispGlint) * lit * open;
     }
 
-    // Subtle symmetric sky Fresnel on translucent surfaces (water)
+    // Natural sky Fresnel reflection on translucent water surfaces
     if (mat.diffuse.a < 0.99) {
         vec3 viewDir = -viewRayDir;
+        vec3 refl = reflect(viewRayDir, N);
         float oneMinusNdv = clamp(1.0 - max(dot(N, viewDir), 0.0), 0.0, 1.0);
         float f2 = oneMinusNdv * oneMinusNdv;
-        float fresnel = f2 * f2;
-        diffuse += info.ambient_color.rgb * fresnel * 0.4 * vs_in.sky_light;
+        float fresnel = 0.04 + 0.52 * (f2 * f2);
+        float sunSide = clamp(dot(normalize(vec2(refl.x, refl.z) + vec2(1e-4)), normalize(vec2(toLight.x, toLight.z) + vec2(1e-4))) * 0.5 + 0.5, 0.0, 1.0);
+        vec3 horizon = mix(info.sky_horizon_away.rgb, info.sky_horizon_sun.rgb, sunSide);
+        vec3 skyRefl = mix(horizon, info.sky_zenith.rgb, clamp(refl.y * 1.4, 0.0, 1.0));
+        diffuse = mix(diffuse, skyRefl * max(vs_in.sky_light, vec3(0.08)), fresnel * open);
     }
 
     vec4 outAlbedo = vec4(max(diffuse, 0.0), mat.diffuse.a);

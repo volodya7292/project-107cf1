@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "sky.glsl"
+#include "noise.glsl"
 
 layout(location = 0) in vec2 inUV;
 
@@ -56,10 +57,25 @@ void main() {
     float rayDirY = (mat3(info.camera.viewInverse) * viewRay).y / rayLen;
     vec3 hazeColor = info.horizon_color.rgb;
 
+    vec4 solidColor = texture(gAlbedo, inUV);
+    vec4 emission = texture(gEmissive, inUV);
+    float solidDepth = texture(gDepth, inUV).r;
+    float solidDist = solidDepth > 0.0 ? surfaceDistance(solidDepth, rayLen) : 1e9;
+
     vec3 transpPremul = vec3(0.0);
     float transpVisAlpha = 0.0;
     float transpAlpha = 0.0;
     float lastOitDepth = 0.0;
+    bool hasTransp = false;
+
+    // Depth-based water shading when looking down onto a solid bed through translucent water:
+    // shallow water stays crystal-clear & turquoise with a soft wavy shore edge, while deeper
+    // water absorbs red/green light smoothly so blocky seabed steps dissolve naturally.
+    bool lookingIntoWater = false;
+    float waterDepth = 0.0;
+    vec3 waterTransmittance = vec3(1.0);
+    float causticBoost = 0.0;
+    float shoreSoft = 0.0;
 
     // Collect translucency front-to-back in premultiplied form, each layer in the haze and the fog
     // at its distance, so `post_sky.frag` fills the fogged remainder with exact sky color.
@@ -76,6 +92,54 @@ void main() {
         float vis = fogVisibility(dist, fogStart, fogEnd);
         float haze = fogged ? hazeTransmittance(info.haze, rayDirY, dist) : 1.0;
         vec4 nextColor = imageLoad(translucencyColorsArray, ivec3(coord, i));
+
+        if (!hasTransp) {
+            hasTransp = true;
+            if (solidDepth > 0.0 && solidDist > dist) {
+                lookingIntoWater = true;
+                float rawPath = solidDist - dist;
+                vec3 solidPos = texture(gPosition, inUV).xyz;
+                vec2 bedXZ = solidPos.xz + vec2(info.origin_block.xz & 1023);
+                // Organic shore modulation breaks up straight voxel shore edges
+                float edgeNoise = simplexPerlin2D(bedXZ * 0.52 + vec2(info.time * 0.22, -info.time * 0.16));
+                waterDepth = max(rawPath + edgeNoise * 0.22 * smoothstep(0.0, 0.5, rawPath), 0.0);
+
+                // Smooth shallow-to-deep opacity: clear turquoise near sand, rich calm blue in depth
+                float depthMix = 1.0 - exp(-waterDepth * 0.36);
+                nextColor.a = mix(0.14, 0.94, depthMix);
+
+                // Warm turquoise tint in shallows transitioning to deep water color
+                vec3 shallowTint = nextColor.rgb * vec3(1.10, 1.24, 1.08);
+                nextColor.rgb = mix(shallowTint, nextColor.rgb, smoothstep(0.3, 3.2, waterDepth));
+
+                // Soft, subtle shore shimmer along the shallow water edge
+                float foamWave = simplexPerlin2D(bedXZ * 0.85 - vec2(info.time * 0.28, info.time * 0.19));
+                float edgeBand = (1.0 - smoothstep(0.04, 0.36 + foamWave * 0.10, rawPath))
+                    * smoothstep(0.0, 0.06, rawPath);
+                shoreSoft = edgeBand * 0.18 * (1.0 - smoothstep(20.0, 65.0, dist));
+                vec3 shoreCol = mix(info.horizon_color.rgb, vec3(0.95, 0.98, 1.0), 0.35);
+                nextColor.rgb = mix(nextColor.rgb, shoreCol, shoreSoft);
+                nextColor.a = max(nextColor.a, shoreSoft * 1.4);
+
+                // Beer-Lambert light absorption on the submerged seabed (red fades first)
+                waterTransmittance = exp(-waterDepth * vec3(0.46, 0.21, 0.12));
+
+                // Gentle sunlit caustics on shallow sand/gravel
+                float causticRange = smoothstep(0.12, 0.65, rawPath)
+                    * (1.0 - smoothstep(2.0, 4.6, rawPath))
+                    * (1.0 - smoothstep(16.0, 55.0, solidDist));
+                if (causticRange > 0.001) {
+                    float c1 = simplexPerlin2D(bedXZ * 0.72 + vec2(info.time * 0.28, -info.time * 0.18));
+                    float c2 = simplexPerlin2D(bedXZ * 0.95 + vec2(-info.time * 0.20, info.time * 0.25));
+                    float pattern = smoothstep(0.18, 0.75, 1.0 - abs(c1 + c2 * 0.7));
+                    causticBoost = pattern * causticRange * 0.16;
+                }
+            } else if (solidDepth == 0.0 && rayDirY < 0.0) {
+                // Deep distant water beyond loaded seabed
+                nextColor.a = max(nextColor.a, 0.90);
+            }
+        }
+
         float weight = nextColor.a * (1.0 - transpAlpha);
         transpPremul += mix(hazeColor, nextColor.rgb, haze) * (weight * vis);
         transpVisAlpha += weight * vis;
@@ -85,16 +149,19 @@ void main() {
         imageStore(translucencyColorsArray, ivec3(coord, i), vec4(0));
     }
 
-    vec4 solidColor = texture(gAlbedo, inUV);
-    vec4 emission = texture(gEmissive, inUV);
-    float solidDepth = texture(gDepth, inUV).r;
     float effectiveDepth = solidDepth > 0.0 ? solidDepth : lastOitDepth;
-    float solidDist = surfaceDistance(effectiveDepth, rayLen);
-    float solidVis = fogVisibility(solidDist, fogStart, fogEnd);
-    float solidHaze = fogged ? hazeTransmittance(info.haze, rayDirY, solidDist) : 1.0;
+    float effectiveSolidDist = surfaceDistance(effectiveDepth, rayLen);
+    float solidVis = fogVisibility(effectiveSolidDist, fogStart, fogEnd);
+    float solidHaze = fogged ? hazeTransmittance(info.haze, rayDirY, effectiveSolidDist) : 1.0;
+
+    // Apply underwater depth absorption & soft caustics to the submerged bed
+    vec3 bedRgb = solidColor.rgb;
+    if (lookingIntoWater) {
+        bedRgb = bedRgb * waterTransmittance * (1.0 + causticBoost);
+    }
 
     // Combine solid albedo with un-clamped HDR emission, in the haze and the fog
-    vec3 solidPremul = (solidColor.rgb * solidColor.a + emission.rgb) * solidHaze
+    vec3 solidPremul = (bedRgb * solidColor.a + emission.rgb) * solidHaze
         + hazeColor * (solidColor.a * (1.0 - solidHaze));
     solidPremul *= solidVis;
 

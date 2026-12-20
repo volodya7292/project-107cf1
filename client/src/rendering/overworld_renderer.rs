@@ -1,4 +1,4 @@
-use crate::client::overworld::raw_cluster_ext::{ClusterMeshBuilder, ClusterMeshes};
+use crate::client::overworld::raw_cluster_mesher::{ClusterMeshBuilder, ClusterMeshes};
 use crate::rendering::constants::{
     IMMEDIATE_MESH_UPDATE_RADIUS_SQ, MAX_IN_FLIGHT_MESH_BUILDS, MAX_MESH_UPDATES_PER_FRAME,
     MAX_REMOVALS_PER_FRAME,
@@ -21,7 +21,7 @@ use common::rayon::prelude::*;
 use common::threading::SafeThreadPool;
 use common::tokio::sync::Notify;
 use common::types::{HashMap, HashSet};
-use common::{MO_RELAXED, glm};
+use common::{MO_ACQUIRE, MO_RELEASE, glm};
 use engine::ecs::component::{MeshRenderConfigC, TransformC, VertexMeshC};
 use engine::module::main_renderer::VertexMeshObject;
 use engine::module::scene::{ObjectEntityId, Scene};
@@ -29,8 +29,8 @@ use engine::vkw;
 use entity_data::EntityId;
 use smallvec::SmallVec;
 use std::collections::hash_map;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, atomic};
 
 pub struct OverworldRenderer {
     default_queue: Arc<SafeThreadPool>,
@@ -59,18 +59,18 @@ struct BooleanFlag {
 
 impl BooleanFlag {
     fn signal(&self) {
-        self.value.store(true, atomic::Ordering::Release);
+        self.value.store(true, MO_RELEASE);
         self.event.notify_waiters();
     }
 
     async fn wait(&self) {
         loop {
-            if self.value.load(atomic::Ordering::Acquire) {
+            if self.value.load(MO_ACQUIRE) {
                 return;
             }
             let mut notified = std::pin::pin!(self.event.notified());
             notified.as_mut().enable();
-            if self.value.load(atomic::Ordering::Acquire) {
+            if self.value.load(MO_ACQUIRE) {
                 return;
             }
             notified.await;

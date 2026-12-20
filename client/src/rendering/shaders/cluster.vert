@@ -72,7 +72,8 @@ void main() {
 
     vec4 world_pos = (model * vec4(inPosition.xyz, 1));
     if (inWaving) {
-        world_pos.y += liquidWaveHeight(world_pos.xz, info.time, LIQUID_GEOMETRY_WAVES);
+        vec2 wavePos = world_pos.xz + vec2(info.origin_block.xz & 1023);
+        world_pos.y += liquidWaveHeight(wavePos, info.time, LIQUID_GEOMETRY_WAVES);
     }
     if (inSwaying) {
         world_pos.xyz += windSway(world_pos.xyz, info.time);

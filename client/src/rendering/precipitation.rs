@@ -84,10 +84,6 @@ impl HeightMap {
         }
     }
 
-    pub fn center(&self) -> I64Vec3 {
-        self.center
-    }
-
     fn corner(&self) -> I64Vec3 {
         self.center - I64Vec3::new(GRID as i64 / 2, 0, GRID as i64 / 2)
     }
