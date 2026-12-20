@@ -1,0 +1,6 @@
+#!/bin/sh
+
+cargo fmt --all -- --check >/dev/null 2>&1 && exit 0
+cargo fmt --all
+echo "pre-commit: cargo fmt changed files; review, stage and commit again" >&2
+exit 1

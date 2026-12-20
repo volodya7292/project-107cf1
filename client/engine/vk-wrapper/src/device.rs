@@ -15,8 +15,8 @@ use crate::{
 };
 use crate::{DEPTH_FORMAT, Sampler};
 use crate::{Fence, PipelineSignature};
-use crate::{RenderPass, Shader};
 use crate::{QueryPool, Subpass};
+use crate::{RenderPass, Shader};
 use ash::vk;
 use ash::vk::Handle;
 use common::parking_lot::Mutex;
@@ -271,8 +271,9 @@ impl Device {
                 } else {
                     alloc_create_info.usage = vma::VMA_MEMORY_USAGE_UNKNOWN;
                     alloc_create_info.preferredFlags = vk::MemoryPropertyFlags::HOST_CACHED.as_raw();
-                    alloc_create_info.requiredFlags =
-                        (vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).as_raw();
+                    alloc_create_info.requiredFlags = (vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT)
+                        .as_raw();
                 }
             } else if (mem_reqs.memory_type_bits & (1u32 << self.device_memory_type_index)) != 0 {
                 alloc_create_info.pool = self.device_mem_pool;
@@ -308,9 +309,9 @@ impl Device {
                 return Err(vk::Result::from_raw(result).into());
             }
 
-            if let Err(err) = self
-                .wrapper
-                .debug_set_object_name(vk::ObjectType::BUFFER, native_buffer.as_raw(), name)
+            if let Err(err) =
+                self.wrapper
+                    .debug_set_object_name(vk::ObjectType::BUFFER, native_buffer.as_raw(), name)
             {
                 self.wrapper.native.destroy_buffer(native_buffer, None);
                 vma::vmaFreeMemory(self.allocator, allocation);
@@ -491,9 +492,9 @@ impl Device {
                 return Err(vk::Result::from_raw(result).into());
             }
 
-            if let Err(err) = self
-                .wrapper
-                .debug_set_object_name(vk::ObjectType::IMAGE, native_image.as_raw(), name)
+            if let Err(err) =
+                self.wrapper
+                    .debug_set_object_name(vk::ObjectType::IMAGE, native_image.as_raw(), name)
             {
                 self.wrapper.native.destroy_image(native_image, None);
                 vma::vmaFreeMemory(self.allocator, allocation);

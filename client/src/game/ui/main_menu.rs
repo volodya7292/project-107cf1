@@ -229,8 +229,10 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
         step_dec: impl Fn(&mut MainApp, &EngineContext) + Send + Sync + 'static,
         step_inc: impl Fn(&mut MainApp, &EngineContext) + Send + Sync + 'static,
     ) {
-        let on_dec = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &step_dec));
-        let on_inc = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &step_inc));
+        let on_dec =
+            Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &step_dec));
+        let on_inc =
+            Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &step_inc));
         setting_stepper_row(local_id, ctx, label, value_text, on_dec, on_inc);
     }
 
@@ -241,7 +243,8 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
         enabled: bool,
         toggle: impl Fn(&mut MainApp, &EngineContext) + Send + Sync + 'static,
     ) {
-        let on_toggle = Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &toggle));
+        let on_toggle =
+            Arc::new(move |_: &EntityId, ctx: &EngineContext, _: Vec2| change_setting(ctx, &toggle));
         setting_toggle_row(local_id, ctx, label, enabled, on_toggle);
     }
 
@@ -292,13 +295,9 @@ fn settings_view(local_id: &str, ctx: &mut UIScopeContext) {
 
             height_spacer(make_static_id!(), ctx, 10.0);
 
-            toggle_setting(
-                make_static_id!(),
-                ctx,
-                "Head Bobbing",
-                head_bobbing,
-                |app, _| app.set_head_bobbing_enabled(!app.head_bobbing_enabled()),
-            );
+            toggle_setting(make_static_id!(), ctx, "Head Bobbing", head_bobbing, |app, _| {
+                app.set_head_bobbing_enabled(!app.head_bobbing_enabled())
+            });
 
             height_spacer(make_static_id!(), ctx, 10.0);
 

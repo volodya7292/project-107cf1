@@ -335,8 +335,14 @@ mod tests {
             humidity: -0.2,
         };
         assert_eq!(desert.precipitation(1.0), LocalPrecipitation::default());
-        assert_eq!(tundra.precipitation(1.0), LocalPrecipitation { rain: 0.0, snow: 1.0 });
-        assert_eq!(plains.precipitation(1.0), LocalPrecipitation { rain: 1.0, snow: 0.0 });
+        assert_eq!(
+            tundra.precipitation(1.0),
+            LocalPrecipitation { rain: 0.0, snow: 1.0 }
+        );
+        assert_eq!(
+            plains.precipitation(1.0),
+            LocalPrecipitation { rain: 1.0, snow: 0.0 }
+        );
         // High up in the plains it snows
         assert_eq!(plains.at_height(200.0).precipitation(1.0).rain, 0.0);
     }

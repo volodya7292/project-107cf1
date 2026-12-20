@@ -362,7 +362,11 @@ fn triangles(
             ]
         });
         let faces_away = v[0].normal.dot(&(v[0].position + origin - camera.offset)) > 0.0;
-        let normal = if two_sided && faces_away { -v[0].normal } else { v[0].normal };
+        let normal = if two_sided && faces_away {
+            -v[0].normal
+        } else {
+            v[0].normal
+        };
         // Same split as the index buffer: 0 2 1 and 2 3 1
         for ids in [[0, 2, 1], [2, 3, 1]] {
             out.push(Triangle {

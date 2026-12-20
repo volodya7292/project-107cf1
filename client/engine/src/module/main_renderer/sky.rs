@@ -216,24 +216,19 @@ impl SkyLighting {
         let overcast = smoothstep(OVERCAST_START as f64, 1.0, weather.cloud_cover as f64) as f32;
         let dimming = 1.0 - STORM_DIMMING * weather.cloud_darkness;
 
-        let grey_sky = (lum(self.ambient_color) * OVERCAST_SKY_LIGHT + lum(self.light_color) * OVERCAST_SUNLIGHT)
+        let grey_sky = (lum(self.ambient_color) * OVERCAST_SKY_LIGHT
+            + lum(self.light_color) * OVERCAST_SUNLIGHT)
             * dimming;
         let grey_horizon = lum(self.horizon_color) * 0.8 * dimming;
         let flash = FLASH_LIGHT * weather.flash;
 
         Self {
-            ambient_color: self
-                .ambient_color
-                .lerp(&(OVERCAST_TINT * grey_sky), overcast)
-                + flash,
+            ambient_color: self.ambient_color.lerp(&(OVERCAST_TINT * grey_sky), overcast) + flash,
             cloud_sky_light: self
                 .cloud_sky_light
                 .lerp(&(OVERCAST_TINT * grey_sky * self.cloud_direct_light), overcast)
                 + flash,
-            horizon_color: self
-                .horizon_color
-                .lerp(&(OVERCAST_TINT * grey_horizon), overcast)
-                + flash * 0.3,
+            horizon_color: self.horizon_color.lerp(&(OVERCAST_TINT * grey_horizon), overcast) + flash * 0.3,
             ..*self
         }
     }

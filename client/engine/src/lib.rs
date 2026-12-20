@@ -275,7 +275,8 @@ impl ApplicationHandler for Engine {
         event: winit::event::DeviceEvent,
     ) {
         // Device events (e.g. mouse motion) can arrive before the window is created
-        let (Some(main_window), Some(sizing_info)) = (self.main_window.as_ref(), self.curr_sizing_info.as_ref())
+        let (Some(main_window), Some(sizing_info)) =
+            (self.main_window.as_ref(), self.curr_sizing_info.as_ref())
         else {
             return;
         };

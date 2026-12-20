@@ -11,7 +11,16 @@ use super::{TextureImage, hsv_to_rgb, rgb_to_hsv};
 const MIN_EDGE_PIECE: usize = 3;
 
 const SIDES: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-const AROUND: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+const AROUND: [(i64, i64); 8] = [
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (1, -1),
+    (-1, 1),
+    (-1, -1),
+];
 
 struct Grid {
     n: i64,
@@ -69,7 +78,10 @@ fn color(image: &TextureImage, i: usize) -> [u8; 3] {
 /// The color most of the opaque pixels among `pixels` have (the first one on a tie), and how many
 /// have it.
 fn most_common(image: &TextureImage, pixels: impl Iterator<Item = usize>) -> Option<([u8; 3], usize)> {
-    let colors: Vec<[u8; 3]> = pixels.filter(|i| opaque(image, *i)).map(|i| color(image, i)).collect();
+    let colors: Vec<[u8; 3]> = pixels
+        .filter(|i| opaque(image, *i))
+        .map(|i| color(image, i))
+        .collect();
     let mut best: Option<([u8; 3], usize)> = None;
     for c in &colors {
         let count = colors.iter().filter(|o| *o == c).count();
@@ -174,7 +186,10 @@ pub(super) fn smooth_outline(image: &mut TextureImage) {
     let grid = Grid::of(image);
     let source = image.clone();
     for i in 0..source.rgba.len() / 4 {
-        let around = grid.neighbours(i, &AROUND).filter(|j| opaque(&source, *j)).count();
+        let around = grid
+            .neighbours(i, &AROUND)
+            .filter(|j| opaque(&source, *j))
+            .count();
         let count = around + opaque(&source, i) as usize;
         if count >= 5 {
             if !opaque(&source, i) {

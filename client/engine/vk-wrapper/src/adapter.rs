@@ -221,8 +221,7 @@ impl Adapter {
             return Err(vk::Result::from_raw(result));
         }
 
-        let device_memory_heap =
-            memory_props.memory_types[device_memory_type_index as usize].heap_index;
+        let device_memory_heap = memory_props.memory_types[device_memory_type_index as usize].heap_index;
         let device_memory_size = memory_props.memory_heaps[device_memory_heap as usize].size;
 
         let mut device_pool_info: vma::VmaPoolCreateInfo = unsafe { mem::zeroed() };
@@ -366,8 +365,8 @@ impl Adapter {
     pub fn is_surface_valid(&self, surface: &Surface) -> Result<bool, vk::Result> {
         let capabs = self.get_surface_capabilities(surface)?;
         let cur = capabs.current_extent;
-        let cur_valid = (cur.width == u32::MAX && cur.height == u32::MAX)
-            || (cur.width > 0 && cur.height > 0);
+        let cur_valid =
+            (cur.width == u32::MAX && cur.height == u32::MAX) || (cur.width > 0 && cur.height > 0);
         Ok(cur_valid && capabs.max_image_extent.width > 0 && capabs.max_image_extent.height > 0)
     }
 

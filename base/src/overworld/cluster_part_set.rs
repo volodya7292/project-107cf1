@@ -26,7 +26,8 @@ impl ClusterPartSet {
 
         xs.flat_map(move |x| {
             let zs = zs.clone();
-            ys.clone().flat_map(move |y| zs.clone().map(move |z| x * 9 + y * 3 + z))
+            ys.clone()
+                .flat_map(move |y| zs.clone().map(move |z| x * 9 + y * 3 + z))
         })
     }
 

@@ -56,7 +56,10 @@ impl Color {
     }
 
     pub fn into_raw_linear(self) -> Vec4 {
-        let rgb = self.0.xyz().map(|v| if v < 1.0 { v.powf(srgb::GAMMA) } else { v });
+        let rgb = self
+            .0
+            .xyz()
+            .map(|v| if v < 1.0 { v.powf(srgb::GAMMA) } else { v });
         rgb.push(self.alpha())
     }
 }

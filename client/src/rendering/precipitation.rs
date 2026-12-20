@@ -60,12 +60,7 @@ impl PrecipitationUniforms {
 
     pub fn set_height_map(&mut self, map: &HeightMap) {
         let corner = map.corner();
-        self.grid = [
-            corner.x as i32,
-            corner.z as i32,
-            map.center.y as i32,
-            0,
-        ];
+        self.grid = [corner.x as i32, corner.z as i32, map.center.y as i32, 0];
         for (word, pair) in self.heights.iter_mut().zip(map.heights.chunks_exact(2)) {
             *word = (pair[0] as u16 as u32) | ((pair[1] as u16 as u32) << 16);
         }
@@ -116,7 +111,8 @@ impl HeightMap {
                 });
                 if let Some(y) = sheltered_at {
                     // Down to the top of the sheltering cell
-                    map.heights[z * GRID + x] = (y + 1 - center.y).clamp(i16::MIN as i64 + 1, i16::MAX as i64) as i16;
+                    map.heights[z * GRID + x] =
+                        (y + 1 - center.y).clamp(i16::MIN as i64 + 1, i16::MAX as i64) as i16;
                 }
             }
         }

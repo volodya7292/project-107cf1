@@ -334,7 +334,12 @@ impl OverworldRenderer {
         let building = self
             .r_clusters
             .values()
-            .filter(|cluster| cluster.build_mesh_task.as_ref().is_some_and(|task| !task.is_finished()))
+            .filter(|cluster| {
+                cluster
+                    .build_mesh_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+            })
             .count();
         self.to_build_meshes.len() + building + self.to_update_meshes.lock().len()
     }
@@ -395,7 +400,8 @@ impl OverworldRenderer {
                 let transform_comp = TransformC::new().with_position(glm::convert(*pos.get()));
                 let render_config_opaque = MeshRenderConfigC::new(self.cluster_opaque_mat_pipeline, false);
                 let render_config_cutout = MeshRenderConfigC::new(self.cluster_cutout_mat_pipeline, false);
-                let render_config_translucent = MeshRenderConfigC::new(self.cluster_opaque_mat_pipeline, true);
+                let render_config_translucent =
+                    MeshRenderConfigC::new(self.cluster_opaque_mat_pipeline, true);
                 let mut add = |config| {
                     scene
                         .add_object(
@@ -422,7 +428,8 @@ impl OverworldRenderer {
             }
             {
                 let mut entry = scene.entry(&entities.translucent);
-                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.translucent.raw());
+                *entry.get_mut_checked::<VertexMeshC>().unwrap() =
+                    VertexMeshC::new(&meshes.translucent.raw());
             }
         }
     }

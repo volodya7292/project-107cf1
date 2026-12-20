@@ -278,7 +278,11 @@ impl OverworldAccessor {
 
     /// Changes the block at `pos` if its cluster is loaded; `change` tells what it changed.
     /// Returns `false` if the cluster is not loaded.
-    fn modify_block<F: FnOnce(&mut BlockDataMut) -> BlockChange>(&mut self, pos: &BlockPos, change: F) -> bool {
+    fn modify_block<F: FnOnce(&mut BlockDataMut) -> BlockChange>(
+        &mut self,
+        pos: &BlockPos,
+        change: F,
+    ) -> bool {
         let cluster_pos = pos.cluster_pos();
         let Some(access) = self.cache.access_cluster_mut(&cluster_pos) else {
             return false;

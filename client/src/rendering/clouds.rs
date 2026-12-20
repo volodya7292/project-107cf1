@@ -8,8 +8,14 @@ use common::glm::DVec2;
 use super::shader_constants as header;
 
 const LAYERS: usize = 2;
-const SIZES: [usize; LAYERS] = [header::CLOUD_TABLE_SIZE_0 as usize, header::CLOUD_TABLE_SIZE_1 as usize];
-const FIRSTS: [i64; LAYERS] = [header::CLOUD_TABLE_FIRST_0 as i64, header::CLOUD_TABLE_FIRST_1 as i64];
+const SIZES: [usize; LAYERS] = [
+    header::CLOUD_TABLE_SIZE_0 as usize,
+    header::CLOUD_TABLE_SIZE_1 as usize,
+];
+const FIRSTS: [i64; LAYERS] = [
+    header::CLOUD_TABLE_FIRST_0 as i64,
+    header::CLOUD_TABLE_FIRST_1 as i64,
+];
 const CELLS: usize = SIZES[0] * SIZES[0] + SIZES[1] * SIZES[1];
 const MAX_CLOUDS: usize = header::CLOUD_TABLE_CLOUDS as usize;
 const SPHERES: usize = header::CLOUD_TABLE_SPHERES as usize;
@@ -29,7 +35,10 @@ const FIELD_SIZE: i64 = 4096;
 /// `CUMULUS_LOW_FIELDS` of `clouds.glsl`.
 const LOW_FIELDS: f32 = 0.3;
 /// Distance up to which the clouds of each layer are drawn, in blocks.
-const MAX_DISTS: [f64; LAYERS] = [header::CUMULUS_MAX_DIST_0 as f64, header::CUMULUS_MAX_DIST_1 as f64];
+const MAX_DISTS: [f64; LAYERS] = [
+    header::CUMULUS_MAX_DIST_0 as f64,
+    header::CUMULUS_MAX_DIST_1 as f64,
+];
 /// The frame's size divided by this is the size the clouds are drawn at.
 pub const RESOLUTION_DIVISOR: u32 = header::CLOUD_RESOLUTION_DIVISOR;
 
@@ -106,7 +115,8 @@ impl CloudUniforms {
                     );
                     let distance = (center + origin.map(|v| v as f64) - position).norm();
                     // Too far to be drawn, all of it
-                    let reach = (cloud.box_max[0] - cloud.box_min[0]).hypot(cloud.box_max[2] - cloud.box_min[2]);
+                    let reach =
+                        (cloud.box_max[0] - cloud.box_min[0]).hypot(cloud.box_max[2] - cloud.box_min[2]);
                     if distance - 0.5 * reach as f64 > MAX_DISTS[layer] {
                         continue;
                     }
@@ -143,16 +153,32 @@ fn sector_of(x: f32, z: f32) -> f32 {
 
 /// Adds the box of `cloud`, seen from `camera`, to the `sectors` of its layer.
 fn mark_sectors(sectors: &mut [[f32; 4]], cloud: &CloudEntry, camera: [f32; 3]) {
-    let min = [cloud.box_min[0] - camera[0] - CAMERA_MARGIN, cloud.box_min[2] - camera[2] - CAMERA_MARGIN];
-    let max = [cloud.box_max[0] - camera[0] + CAMERA_MARGIN, cloud.box_max[2] - camera[2] + CAMERA_MARGIN];
+    let min = [
+        cloud.box_min[0] - camera[0] - CAMERA_MARGIN,
+        cloud.box_min[2] - camera[2] - CAMERA_MARGIN,
+    ];
+    let max = [
+        cloud.box_max[0] - camera[0] + CAMERA_MARGIN,
+        cloud.box_max[2] - camera[2] + CAMERA_MARGIN,
+    ];
     let low = cloud.box_min[1] - camera[1] - CAMERA_MARGIN;
     let high = cloud.box_max[1] - camera[1] + CAMERA_MARGIN;
-    let corners = [[min[0], min[1]], [max[0], min[1]], [min[0], max[1]], [max[0], max[1]]];
+    let corners = [
+        [min[0], min[1]],
+        [max[0], min[1]],
+        [min[0], max[1]],
+        [max[0], max[1]],
+    ];
     let far = corners.iter().map(|c| c[0].hypot(c[1])).fold(0.0, f32::max);
 
     let mut add = |sector: usize, entry: [f32; 4]| {
         let s = &mut sectors[sector % SECTORS];
-        *s = [s[0].min(entry[0]), s[1].max(entry[1]), s[2].min(entry[2]), s[3].max(entry[3])];
+        *s = [
+            s[0].min(entry[0]),
+            s[1].max(entry[1]),
+            s[2].min(entry[2]),
+            s[3].max(entry[3]),
+        ];
     };
 
     // The camera under, over or in the box: it is in all directions, at all heights
@@ -250,7 +276,13 @@ fn cloud_random(seed: [u32; 2], salt: u32) -> [f32; 4] {
 
 /// `cumulusOfCell` and `cumulusPuffs` of `clouds.glsl` for the `cell` of `layer` whose corner is at
 /// `corner` in the table.
-fn cumulus_of_cell(layer: usize, cell: [i32; 2], corner: [f32; 2], cover: f32, darkness: f32) -> Option<CloudEntry> {
+fn cumulus_of_cell(
+    layer: usize,
+    cell: [i32; 2],
+    corner: [f32; 2],
+    cover: f32,
+    darkness: f32,
+) -> Option<CloudEntry> {
     let cell_size = CELL_SIZES[layer] as f32;
     let period = (PERIOD / CELL_SIZES[layer]) as i32;
     let seed = [cell[0] as u32, cell[1] as u32];
@@ -263,7 +295,10 @@ fn cumulus_of_cell(layer: usize, cell: [i32; 2], corner: [f32; 2], cover: f32, d
         return None;
     }
     let field = cloud_fields(
-        [(cell[0] as f32 + 0.5) * cell_size, (cell[1] as f32 + 0.5) * cell_size],
+        [
+            (cell[0] as f32 + 0.5) * cell_size,
+            (cell[1] as f32 + 0.5) * cell_size,
+        ],
         cover,
         if big { 0.0 } else { LOW_FIELDS },
     );
@@ -280,7 +315,11 @@ fn cumulus_of_cell(layer: usize, cell: [i32; 2], corner: [f32; 2], cover: f32, d
         mix(70.0, 160.0, r0[1])
     };
     radius *= mix(0.4, 1.0, grow) * mix(0.6, 1.0, field);
-    let tower_range = if big { mix(0.7, 1.3, r1[1]) } else { mix(0.2, 0.7, r1[1]) };
+    let tower_range = if big {
+        mix(0.7, 1.3, r1[1])
+    } else {
+        mix(0.2, 0.7, r1[1])
+    };
     let t = ((1.0 + 0.4 * darkness) * tower_range).min(1.5);
     let stretch = mix(0.85, 1.3, r1[2]);
     // The clouds stay inside their cells: this is the most they reach to the sides
@@ -315,7 +354,10 @@ fn cumulus_of_cell(layer: usize, cell: [i32; 2], corner: [f32; 2], cover: f32, d
         ]
     };
     let lean = [(r3[0] - 0.5) * 0.6, (r3[1] - 0.5) * 0.6];
-    let turret = [if r3[2] < 0.5 { 0.5 } else { -0.5 } * stretch, (r3[3] - 0.5) * 0.5];
+    let turret = [
+        if r3[2] < 0.5 { 0.5 } else { -0.5 } * stretch,
+        (r3[3] - 0.5) * 0.5,
+    ];
     let spheres = [
         puff(0.0, 0.0, 0.34, 0.58 * mix(0.9, 1.1, r1[2])),
         puff(along, 0.0, 0.24, 0.42 * mix(0.85, 1.15, r1[3])),
@@ -343,7 +385,12 @@ fn cumulus_of_cell(layer: usize, cell: [i32; 2], corner: [f32; 2], cover: f32, d
     }
 
     // The billows of each cloud are laid out differently
-    let offset = [cloud_seed & 255, (cloud_seed >> 8) & 255, (cloud_seed >> 16) & 255].map(|v| v as f32 * r);
+    let offset = [
+        cloud_seed & 255,
+        (cloud_seed >> 8) & 255,
+        (cloud_seed >> 16) & 255,
+    ]
+    .map(|v| v as f32 * r);
     Some(CloudEntry {
         box_min,
         box_max,
@@ -364,7 +411,11 @@ mod tests {
             let mut table = Box::new(CloudUniforms::default());
             table.fill(position, height, 0.6, 0.3);
             let origin = position.map(|v| (v / CELL_SIZES[0] as f64).floor() * CELL_SIZES[0] as f64);
-            let camera = [(position.x - origin.x) as f32, height, (position.y - origin.y) as f32];
+            let camera = [
+                (position.x - origin.x) as f32,
+                height,
+                (position.y - origin.y) as f32,
+            ];
 
             let mut cells_start = 0;
             let mut checked = 0;
@@ -378,15 +429,26 @@ mod tests {
                     for s in cloud.spheres {
                         // Points around the sphere, above the flat base
                         for k in 0..26 {
-                            let d = [(k % 3) as f32 - 1.0, (k / 3 % 3) as f32 - 1.0, (k / 9) as f32 - 1.0];
+                            let d = [
+                                (k % 3) as f32 - 1.0,
+                                (k / 3 % 3) as f32 - 1.0,
+                                (k / 9) as f32 - 1.0,
+                            ];
                             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
                             let mut p = [0, 1, 2].map(|a| s[a] + d[a] / len * s[3]);
                             p[1] = p[1].max(cloud.box_min[1]);
                             let p = [0, 1, 2].map(|a| p[a] - camera[a]);
                             let flat = p[0].hypot(p[2]);
-                            let sector = table.sectors[layer * SECTORS + sector_of(p[0], p[2]) as usize % SECTORS];
-                            assert!(p[1] >= sector[0] * flat && p[1] <= sector[1] * flat, "height {p:?} {sector:?}");
-                            assert!(flat >= sector[2] - 1e-3 && flat <= sector[3] + 1e-3, "distance {p:?} {sector:?}");
+                            let sector =
+                                table.sectors[layer * SECTORS + sector_of(p[0], p[2]) as usize % SECTORS];
+                            assert!(
+                                p[1] >= sector[0] * flat && p[1] <= sector[1] * flat,
+                                "height {p:?} {sector:?}"
+                            );
+                            assert!(
+                                flat >= sector[2] - 1e-3 && flat <= sector[3] + 1e-3,
+                                "distance {p:?} {sector:?}"
+                            );
                             checked += 1;
                         }
                     }
@@ -407,7 +469,10 @@ mod tests {
         let mut cells_start = 0;
         for layer in 0..LAYERS {
             let (size, cell_size) = (SIZES[layer], CELL_SIZES[layer] as f32);
-            for (i, &index) in table.cells[cells_start..cells_start + size * size].iter().enumerate() {
+            for (i, &index) in table.cells[cells_start..cells_start + size * size]
+                .iter()
+                .enumerate()
+            {
                 if index == 0 {
                     continue;
                 }
@@ -434,7 +499,8 @@ mod tests {
         let mut moved = Box::new(CloudUniforms::default());
         moved.fill(position + DVec2::new(CELL_SIZES[0] as f64, 0.0), -200.0, 0.6, 0.0);
         assert!(moved.clouds.iter().any(|c| {
-            (c.box_min[0] + CELL_SIZES[0] as f32 - first.box_min[0]).abs() < 0.01 && c.box_min[2] == first.box_min[2]
+            (c.box_min[0] + CELL_SIZES[0] as f32 - first.box_min[0]).abs() < 0.01
+                && c.box_min[2] == first.box_min[2]
         }));
     }
 }

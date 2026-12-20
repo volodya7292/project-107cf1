@@ -93,6 +93,14 @@ cargo build --release
 cargo run --release
 ```
 
+### Git Hooks
+
+A pre-commit hook that formats all Rust files with `cargo fmt`.
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## License
 
 See [LICENSE](LICENSE) for details.

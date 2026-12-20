@@ -197,7 +197,14 @@ impl CapturedFrame {
         };
         self.halves
             .chunks_exact(CAPTURE_PIXEL_SIZE as usize)
-            .flat_map(|pixel| [to_byte(&pixel[0..2]), to_byte(&pixel[2..4]), to_byte(&pixel[4..6]), u8::MAX])
+            .flat_map(|pixel| {
+                [
+                    to_byte(&pixel[0..2]),
+                    to_byte(&pixel[2..4]),
+                    to_byte(&pixel[4..6]),
+                    u8::MAX,
+                ]
+            })
             .collect()
     }
 }
@@ -749,7 +756,9 @@ impl MainRenderer {
         let weather = &self.weather;
         let origin_block = self.camera_pos_pivot.map(f64::floor);
         let origin_offset: Vec3 = glm::convert(self.camera_pos_pivot - origin_block);
-        let cloud_offset = weather.cloud_offset.map(|v| v.rem_euclid(shader_ids::CLOUD_PERIOD as f64));
+        let cloud_offset = weather
+            .cloud_offset
+            .map(|v| v.rem_euclid(shader_ids::CLOUD_PERIOD as f64));
         let bolt = weather.bolt.map_or(Vec4::zeros(), |bolt| {
             Vec4::new(0.0, bolt.azimuth, bolt.seed, bolt.brightness)
         });
@@ -966,7 +975,10 @@ impl MainRenderer {
                 CaptureTarget {
                     buffer: self
                         .device
-                        .create_host_buffer(vkw::BufferUsageFlags::TRANSFER_DST, size.x as u64 * size.y as u64 * CAPTURE_PIXEL_SIZE)
+                        .create_host_buffer(
+                            vkw::BufferUsageFlags::TRANSFER_DST,
+                            size.x as u64 * size.y as u64 * CAPTURE_PIXEL_SIZE,
+                        )
                         .unwrap(),
                     hide_ui,
                 }

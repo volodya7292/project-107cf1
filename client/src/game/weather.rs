@@ -7,9 +7,9 @@ use base::overworld::Overworld;
 use base::overworld::position::BlockPos;
 use base::overworld::weather::{LocalClimate, LocalPrecipitation, WeatherLevels};
 use common::glm::{DVec2, DVec3, I64Vec3, Vec2};
-use engine::module::main_renderer::sky::{CLEAR_HAZE_DENSITY, HAZE_HEIGHT};
 use common::parking_lot::Mutex;
 use common::threading::SafeThreadPool;
+use engine::module::main_renderer::sky::{CLEAR_HAZE_DENSITY, HAZE_HEIGHT};
 use engine::module::main_renderer::sky::{LightningBolt, SkyWeather};
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -188,14 +188,12 @@ impl WeatherEffects {
         let haze = sea_level_haze * (-height / HAZE_HEIGHT).exp();
 
         let cloud_darkness = (0.5 * levels.precipitation + 0.45 * levels.storm).min(1.0);
-        self.cloud_uniforms
-            .lock()
-            .fill(
-                position.xz() + self.cloud_offset,
-                (position.y - sea_level - CLOUD_ALTITUDE) as f32,
-                levels.clouds,
-                cloud_darkness,
-            );
+        self.cloud_uniforms.lock().fill(
+            position.xz() + self.cloud_offset,
+            (position.y - sea_level - CLOUD_ALTITUDE) as f32,
+            levels.clouds,
+            cloud_darkness,
+        );
 
         SkyWeather {
             cloud_cover: levels.clouds,

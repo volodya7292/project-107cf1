@@ -96,7 +96,8 @@ impl Vertex {
             0.0,
             254.0,
         ));
-        let enc_tex_uv: U32Vec2 = glm::convert_unchecked((self.tex_uv * TEX_UV_STEPS_PER_UNIT).map(f32::round));
+        let enc_tex_uv: U32Vec2 =
+            glm::convert_unchecked((self.tex_uv * TEX_UV_STEPS_PER_UNIT).map(f32::round));
 
         let pack1_0 = ((enc_pos[0] & 0xffff) << 16) | (enc_pos[1] & 0xffff);
         let pack1_1 = ((enc_pos[2] & 0xffff) << 16) | ((enc_normal[0] & 0xff) << 8) | (enc_normal[1] & 0xff);

@@ -62,7 +62,8 @@ impl MainRegistry {
         ));
 
         // Plants: crossed sprites without collision
-        let model_cross = reg.register_block_model(BlockModel::new(&block_model::cross_quads(), &[]).two_sided());
+        let model_cross =
+            reg.register_block_model(BlockModel::new(&block_model::cross_quads(), &[]).two_sided());
 
         // Foliage: a full collision box without quads of its own
         let model_foliage = reg.register_block_model(BlockModel::new(

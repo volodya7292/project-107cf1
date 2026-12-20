@@ -137,9 +137,7 @@ unsafe extern "system" fn vk_debug_callback(
                 VALIDATION_ERROR_COUNT.fetch_add(1, Ordering::SeqCst);
                 VALIDATION_ERRORS.lock().push(format!("[{}] {}", msg_type, msg));
                 error!(target: "vulkan", "[{}] {:?}", msg_type, msg);
-                if VALIDATION_ABORT_ON_ERROR.load(Ordering::SeqCst)
-                    && !env_flag("VKW_VALIDATION_CONTINUE")
-                {
+                if VALIDATION_ABORT_ON_ERROR.load(Ordering::SeqCst) && !env_flag("VKW_VALIDATION_CONTINUE") {
                     error!(
                         target: "vulkan",
                         "Aborting due to Vulkan validation error (set VKW_VALIDATION_CONTINUE=1 to continue)."
@@ -373,8 +371,8 @@ impl Entry {
             )
             .pfn_user_callback(Some(vk_debug_callback));
 
-        let mut validation_features = vk::ValidationFeaturesEXT::builder()
-            .enabled_validation_features(&validation_enables);
+        let mut validation_features =
+            vk::ValidationFeaturesEXT::builder().enabled_validation_features(&validation_enables);
 
         // MoltenVK encodes Metal commands inside vkQueueSubmit on the calling thread by default,
         // including the wait for the next drawable. Asynchronous submits move that to its own thread.

@@ -267,9 +267,7 @@ fn locate(app: &mut MainApp, _: &EngineContext, args: &[&str]) -> Result<String,
         let state = app.game_state.as_ref().ok_or("No world is open")?.lock();
         state.overworld.interface().generator().clone()
     };
-    let names = generator
-        .biome_names_at(block)
-        .ok_or("There is no world here")?;
+    let names = generator.biome_names_at(block).ok_or("There is no world here")?;
 
     let (biome, teleport) = match args {
         [] => {

@@ -7,7 +7,9 @@ use crate::module::main_renderer::resources::MaterialPipelineParams;
 use common::glm::Vec3;
 use entity_data::EntityId;
 use std::sync::Arc;
-use vk_wrapper::{CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, HostBuffer, Swapchain, SwapchainImage};
+use vk_wrapper::{
+    CmdList, DescriptorPool, DescriptorSet, DeviceBuffer, HostBuffer, Swapchain, SwapchainImage,
+};
 
 pub mod compose;
 pub mod depth;

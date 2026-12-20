@@ -636,7 +636,9 @@ impl PostProcessStage {
                 let sampled = ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED);
                 let mods = [(0, sampled.clone()), (1, sampled)];
                 let attachments = if *target == PostProcessTarget::Frame { 1 } else { 2 };
-                render_pass.create_framebuffer(*size, &mods[..attachments]).unwrap()
+                render_pass
+                    .create_framebuffer(*size, &mods[..attachments])
+                    .unwrap()
             });
 
             let custom_ub_present = !uniform_data.lock().as_raw().is_empty();
@@ -686,7 +688,11 @@ impl PostProcessStage {
                 }
                 if let Some(side_images) = &side_images {
                     for (id, image) in (5..).zip(side_images) {
-                        if pipeline.signature().bindings().contains_key(&BindingLoc::new(0, id)) {
+                        if pipeline
+                            .signature()
+                            .bindings()
+                            .contains_key(&BindingLoc::new(0, id))
+                        {
                             bindings.push(resources_desc.create_binding(
                                 id,
                                 0,
@@ -1015,7 +1021,9 @@ impl PostProcessStage {
                         &[(
                             0,
                             // Captures read the image back
-                            ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED | ImageUsageFlags::TRANSFER_SRC),
+                            ImageMod::AdditionalUsage(
+                                ImageUsageFlags::SAMPLED | ImageUsageFlags::TRANSFER_SRC,
+                            ),
                         )],
                     )
                     .unwrap()

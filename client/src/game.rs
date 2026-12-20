@@ -9,14 +9,14 @@ use crate::dev_config::{CommandsFile, DevConfig};
 use crate::frame_timings_log::FrameTimingsLog;
 use crate::game::console::{Console, KeyResult};
 use crate::game::controls::{Action, Binding, BindingCapture, CAPTURE_CANCEL_KEY, CaptureResult, Controls};
+use crate::game::weather::WeatherEffects;
 use crate::rendering::block_outline::BlockOutline;
 use crate::rendering::clouds::CloudUniforms;
-use crate::rendering::{self, material_pipelines};
 use crate::rendering::material_pipelines::MaterialPipelines;
-use crate::game::weather::WeatherEffects;
 use crate::rendering::overworld_renderer::OverworldRenderer;
 use crate::rendering::precipitation::PrecipitationUniforms;
 use crate::rendering::ui::register_ui_elements;
+use crate::rendering::{self, material_pipelines};
 use crate::resource_mapping::TextureSource;
 use approx::AbsDiffEq;
 use base::check_block;
@@ -504,7 +504,11 @@ impl MainApp {
             selected_hotbar_slot: 0,
             post_distortions_uniforms,
             post_distortions_enabled,
-            weather_effects: WeatherEffects::new(precipitation_uniforms, precipitation_enabled, cloud_uniforms),
+            weather_effects: WeatherEffects::new(
+                precipitation_uniforms,
+                precipitation_enabled,
+                cloud_uniforms,
+            ),
             cursor_grab: false,
             binding_capture: None,
             console: Console::default(),
@@ -630,7 +634,8 @@ impl MainApp {
         let dist = dist.clamp(RENDER_DISTANCE_RANGE.0, RENDER_DISTANCE_RANGE.1);
         self.settings.render_distance = dist;
         let (fog_start, fog_end) = fog_range_for_render_distance(dist);
-        ctx.module_mut::<MainRenderer>().set_fog_distance(fog_start, fog_end);
+        ctx.module_mut::<MainRenderer>()
+            .set_fog_distance(fog_start, fog_end);
         if let Some(game_state) = self.game_state.as_ref() {
             let state = game_state.lock();
             if let Some(orchestrator) = state.overworld_orchestrator.as_ref() {
@@ -1161,7 +1166,8 @@ impl MainApp {
         };
 
         if !self.console.is_open() {
-            let open_requested = key.is_some_and(|(_, pressed, ch)| pressed && ch == Some(console::OPEN_CHAR));
+            let open_requested =
+                key.is_some_and(|(_, pressed, ch)| pressed && ch == Some(console::OPEN_CHAR));
             let inventory_open = self
                 .ui_reactor
                 .borrow()
@@ -1931,7 +1937,10 @@ impl EngineModule for MainApp {
         if let Some(state) = &self.game_state {
             let (overworld, persisted) = {
                 let state = state.lock();
-                (Arc::clone(&state.overworld), state.overworld.interface().persisted_state())
+                (
+                    Arc::clone(&state.overworld),
+                    state.overworld.interface().persisted_state(),
+                )
             };
             let sky_weather = persisted.player_state().position().map(|position| {
                 self.weather_effects.update(
