@@ -70,9 +70,9 @@ impl GBufferStage {
                         final_layout: ImageLayout::SHADER_READ,
                         load_store: LoadStore::InitClearFinalStore,
                     },
-                    // Specular
+                    // Specular / unshadowed direct sunlight (float for HDR)
                     Attachment {
-                        format: Format::RGBA8_UNORM,
+                        format: Format::RGBA16_FLOAT,
                         init_layout: ImageLayout::UNDEFINED,
                         final_layout: ImageLayout::SHADER_READ,
                         load_store: LoadStore::InitClearFinalStore,
@@ -446,7 +446,9 @@ impl RenderStage for GBufferStage {
                             (
                                 4,
                                 ImageMod::AdditionalUsage(
-                                    ImageUsageFlags::INPUT_ATTACHMENT | ImageUsageFlags::SAMPLED,
+                                    ImageUsageFlags::INPUT_ATTACHMENT
+                                        | ImageUsageFlags::SAMPLED
+                                        | ImageUsageFlags::TRANSFER_SRC,
                                 ),
                             ),
                             (5, ImageMod::OverrideImage(Arc::clone(depth_image))),

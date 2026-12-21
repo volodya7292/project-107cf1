@@ -6,7 +6,7 @@ use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, Pipel
 use crate::module::main_renderer::resource_manager::{CmdListParams, ResourceManagementScope};
 use crate::module::main_renderer::resources::MaterialPipelineParams;
 use crate::module::main_renderer::stage::{FrameInfoSlot, FrameView, RenderStage, StageRegistry};
-use common::glm::{Mat4, Vec3};
+use common::glm::{DVec3, Mat4, Vec3};
 use common::rayon;
 use common::rayon::prelude::*;
 use shader_ids::shader_variant;
@@ -21,16 +21,16 @@ use vk_wrapper::{
 
 pub(crate) const SHADOW_MAP_SIZE: u32 = 2048;
 /// Half the width of the area around the camera each cascade covers, in blocks.
-/// The first one has about 25 shadow texels per block, close to the 32 texture texels.
+/// Three evenly spaced cascades keep near and mid-range shadows sharp and stable.
 const CASCADE_RADII: [f32; N_SHADOW_CASCADES] = [40.0, 192.0];
 /// Casters this far towards the light from the camera still cast shadows into the cascades.
 const REACH_TOWARDS_LIGHT: f32 = 384.0;
 
-/// World (relative to the camera origin) to clip space of each cascade, and the size of
-/// a shadow map texel in blocks. `to_light` points towards the light; `path_axis` is the axis the
-/// light turns around over the day.
+/// World (relative to `camera_pivot`) to clip space of each cascade, and the size of a shadow map
+/// texel in blocks.
 pub(crate) fn cascades(
     camera_pos: Vec3,
+    camera_pivot: DVec3,
     to_light: Vec3,
     path_axis: Vec3,
 ) -> ([Mat4; N_SHADOW_CASCADES], [f32; N_SHADOW_CASCADES]) {
@@ -51,6 +51,10 @@ pub(crate) fn cascades(
     };
     let up = right.cross(&forward);
 
+    let world_pos = camera_pivot + DVec3::new(camera_pos.x as f64, camera_pos.y as f64, camera_pos.z as f64);
+    let right64 = DVec3::new(right.x as f64, right.y as f64, right.z as f64);
+    let up64 = DVec3::new(up.x as f64, up.y as f64, up.z as f64);
+
     let texel_sizes = CASCADE_RADII.map(|radius| 2.0 * radius / SHADOW_MAP_SIZE as f32);
     let matrices = std::array::from_fn(|i| {
         let radius = CASCADE_RADII[i];
@@ -58,11 +62,15 @@ pub(crate) fn cascades(
         // ones use the next cascade. Deeper casters (caves under the ground) are left out.
         let reach_away = radius;
         let depth_range = REACH_TOWARDS_LIGHT + reach_away;
-        // Move the cascade in whole texels, so its texels stay on the same spots of the world
-        // and the shadow edges do not shimmer while the camera moves
-        let snap = |v: f32| (v / texel_sizes[i]).round() * texel_sizes[i];
-        let x = snap(camera_pos.dot(&right));
-        let y = snap(camera_pos.dot(&up));
+        // Snap in absolute world coordinates (f64) before converting back to pivot-relative space,
+        // so texels stay locked to the same world points both while walking and across pivot resets
+        let texel = texel_sizes[i] as f64;
+        let snap_rel = |axis: DVec3| -> f32 {
+            let snapped_world = (world_pos.dot(&axis) / texel).round() * texel;
+            (snapped_world - camera_pivot.dot(&axis)) as f32
+        };
+        let x = snap_rel(right64);
+        let y = snap_rel(up64);
         let d = camera_pos.dot(&forward);
         // Reversed depth like the camera: 1 nearest to the light, 0 farthest
         #[rustfmt::skip]
@@ -89,6 +97,8 @@ pub struct ShadowStage {
 }
 
 impl ShadowStage {
+    pub const RES_SHADOW_MAP_PREFIX: &'static str = "shadow_map_";
+
     pub fn new(device: &Arc<Device>, registry: &mut StageRegistry) -> Self {
         let render_pass = device
             .create_render_pass(
@@ -241,6 +251,61 @@ impl RenderStage for ShadowStage {
             cl.execute_secondary(cmd_lists.lock().iter());
             cl.end_render_pass();
             cl.end_label();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::glm::Vec4;
+
+    /// Shadow texel coordinates of a fixed world point must only shift by whole texels when the
+    /// camera moves, and must not shift at all when `camera_pos_pivot` is reset.
+    #[test]
+    fn cascades_stay_locked_across_camera_motion_and_pivot_resets() {
+        let to_light = Vec3::new(0.4, 0.8, 0.45).normalize();
+        let path_axis = Vec3::new(0.0, -0.56, 0.83).normalize();
+        let world_point = DVec3::new(138_090.25, 125_341.0, 116_160.75);
+
+        let pivot_a = DVec3::new(138_084.88, 125_339.39, 116_155.75);
+        let cam_a = Vec3::new(1.37, 0.42, -2.19);
+        let (mats_a, _) = cascades(cam_a, pivot_a, to_light, path_axis);
+
+        // Camera walks a fractional distance
+        let cam_b = cam_a + Vec3::new(3.1415, -0.73, 5.2718);
+        let (mats_b, _) = cascades(cam_b, pivot_a, to_light, path_axis);
+
+        // Pivot resets to the exact same world camera position as B
+        let pivot_c = pivot_a + DVec3::new(cam_b.x as f64, cam_b.y as f64, cam_b.z as f64);
+        let (mats_c, _) = cascades(Vec3::zeros(), pivot_c, to_light, path_axis);
+
+        let to_texels = |m: &Mat4, pivot: DVec3| -> (f32, f32) {
+            let rel = world_point - pivot;
+            let clip = m * Vec4::new(rel.x as f32, rel.y as f32, rel.z as f32, 1.0);
+            let half = SHADOW_MAP_SIZE as f32 * 0.5;
+            (clip.x * half, clip.y * half)
+        };
+
+        for i in 0..N_SHADOW_CASCADES {
+            let (ax, ay) = to_texels(&mats_a[i], pivot_a);
+            let (bx, by) = to_texels(&mats_b[i], pivot_a);
+            let (cx, cy) = to_texels(&mats_c[i], pivot_c);
+
+            // Moving the camera shifts texels by an exact integer
+            assert!(
+                ((bx - ax) - (bx - ax).round()).abs() < 1e-3,
+                "cascade {i} x drifted: {}",
+                bx - ax
+            );
+            assert!(
+                ((by - ay) - (by - ay).round()).abs() < 1e-3,
+                "cascade {i} y drifted: {}",
+                by - ay
+            );
+            // Resetting the pivot preserves the exact same texel position
+            assert!((cx - bx).abs() < 1e-3, "cascade {i} pivot reset x: {cx} vs {bx}");
+            assert!((cy - by).abs() < 1e-3, "cascade {i} pivot reset y: {cy} vs {by}");
         }
     }
 }

@@ -222,15 +222,6 @@ void main() {
     // Direct light of the sun or moon. Closed caves get none, also where no shadow cascade reaches.
     float skyLevel = dot(vs_in.sky_light, vec3(0.2126, 0.7152, 0.0722));
     float open = smoothstep(0.02, 0.2, skyLevel);
-    float lit = 0.0;
-    if (lambert > 0.0 && open > 0.0) {
-        // Per pixel, not per texel: snapped to texels, the edge would jump a texel at a time with the sun
-        lit = directLightVisibility(vs_in.world_pos, NdotL >= 0.0 ? N : -N);
-        if (lit > 0.0) {
-            lit *= cloudShadow(vs_in.world_pos, toLight, info.origin_block, info.origin_offset, info.clouds);
-        }
-    }
-    vec3 direct = info.light_color.rgb * (lambert * lit * open) * mix(1.0, ao, 0.4);
 
     // Sky light comes mostly from above; its color follows the sky (blue by day, violet at dusk)
     float skyFacing = N.y >= 0.0 ? mix(0.8, 1.0, N.y) : mix(0.8, 0.55, -N.y);
@@ -242,6 +233,30 @@ void main() {
     // Subtle cave ambient floor so unlit caves retain readable silhouettes
     vec3 caveFloor = vec3(0.035, 0.04, 0.05) * mix(0.85, 1.0, N.y * 0.5 + 0.5);
 
+    // Real HDR material emission (attenuated by distance fog in the post-process merge pass)
+    vec3 emission = mat.emission * (0.35 + 0.65 * mat.diffuse.rgb);
+
+#if RENDER_GBUFFER_TRANSPARENCY == 0
+    vec3 diffuse = mat.diffuse.rgb * (max(ambient, caveFloor) + blockLight);
+    vec3 directUnshadowed = mat.diffuse.rgb * (info.light_color.rgb * (lambert * open) * mix(1.0, ao, 0.4));
+
+    if ((flags & MATERIAL_FLAG_SPARKLE) != 0u && NdotL > 0.0 && dist < 28.0) {
+        float glint = sparkle(texelId, N, toLight, -viewRayDir) * open * (1.0 - smoothstep(14.0, 28.0, dist));
+        directUnshadowed += info.light_color.rgb * glint * 2.0;
+    }
+
+    vec4 outAlbedo = vec4(max(diffuse, 0.0), mat.diffuse.a);
+    vec4 outDirect = vec4(max(directUnshadowed, 0.0), foliage ? 1.0 : 0.0);
+    writeOutput(vs_in.world_pos, outAlbedo, outDirect, emission, N);
+#else
+    float lit = 0.0;
+    if (lambert > 0.0 && open > 0.0) {
+        lit = directLightVisibility(vs_in.world_pos, NdotL >= 0.0 ? N : -N);
+        if (lit > 0.0) {
+            lit *= cloudShadow(vs_in.world_pos, toLight, info.origin_block, info.origin_offset, info.clouds);
+        }
+    }
+    vec3 direct = info.light_color.rgb * (lambert * lit * open) * mix(1.0, ao, 0.4);
     vec3 totalLight = max(direct + ambient, caveFloor) + blockLight;
     vec3 diffuse = mat.diffuse.rgb * totalLight;
 
@@ -269,15 +284,6 @@ void main() {
     }
 
     vec4 outAlbedo = vec4(max(diffuse, 0.0), mat.diffuse.a);
-
-    // Real HDR material emission (attenuated by distance fog in the post-process merge pass)
-    vec3 emission = mat.emission * (0.35 + 0.65 * mat.diffuse.rgb);
-
-    // Glints fade out before their texels get smaller than a pixel
-    if ((flags & MATERIAL_FLAG_SPARKLE) != 0u && NdotL > 0.0 && dist < 28.0) {
-        float glint = sparkle(texelId, N, toLight, -viewRayDir) * lit * open * (1.0 - smoothstep(14.0, 28.0, dist));
-        emission += info.light_color.rgb * glint * 2.0;
-    }
-
     writeOutput(vs_in.world_pos, outAlbedo, mat.specular, emission, N);
+#endif
 }

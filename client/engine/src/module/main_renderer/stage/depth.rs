@@ -209,7 +209,8 @@ impl RenderStage for DepthStage {
                 Format::D32_FLOAT,
                 ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                     | ImageUsageFlags::INPUT_ATTACHMENT
-                    | ImageUsageFlags::SAMPLED,
+                    | ImageUsageFlags::SAMPLED
+                    | ImageUsageFlags::TRANSFER_SRC,
                 ctx.render_size,
             ),
         );

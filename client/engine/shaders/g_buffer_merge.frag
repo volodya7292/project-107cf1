@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "sky.glsl"
 #include "noise.glsl"
+#include "clouds.glsl"
 
 layout(location = 0) in vec2 inUV;
 
@@ -22,6 +23,7 @@ layout(binding = 7, std430) buffer TranslucentDepthsArray {
     uint depthsArray[];
 };
 layout(binding = 8, rgba16f) uniform image2DArray translucencyColorsArray;
+layout(binding = 9) uniform sampler2D gShadowMask;
 
 /// Distance along the pixel's ray to a surface of reversed depth `ndcDepth` (0 is the sky).
 /// `rayLen`: length of the ray per unit of view depth.
@@ -61,6 +63,22 @@ void main() {
     vec4 emission = texture(gEmissive, inUV);
     float solidDepth = texture(gDepth, inUV).r;
     float solidDist = solidDepth > 0.0 ? surfaceDistance(solidDepth, rayLen) : 1e9;
+
+    if (solidDepth > 0.0) {
+        vec3 solidDirect = texture(gSpecular, inUV).rgb;
+        if (any(greaterThan(solidDirect, vec3(0.0)))) {
+            vec3 solidPos = texture(gPosition, inUV).xyz;
+            float shadowVis = texture(gShadowMask, inUV).r;
+            float cloudVis = cloudShadow(
+                solidPos,
+                info.light_dir.xyz,
+                info.origin_block,
+                info.origin_offset,
+                info.clouds
+            );
+            solidColor.rgb += solidDirect * (shadowVis * cloudVis);
+        }
+    }
 
     vec3 transpPremul = vec3(0.0);
     float transpVisAlpha = 0.0;

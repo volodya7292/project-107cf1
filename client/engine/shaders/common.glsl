@@ -82,6 +82,10 @@ struct FrameInfo {
     vec4 sky_zenith;
     vec4 sky_horizon_sun;
     vec4 sky_horizon_away;
+    // Shared temporal reprojection state
+    mat4 prev_proj_view; // previous frame's camera.proj_view
+    vec4 temporal_reproj; // .xyz: current pivot - previous pivot, .w: 1.0 if history is valid
+    uvec4 temporal_frame; // .x: monotonic frame counter
 };
 
 /// Optical depth of the haze along a ray from the camera over `dist` blocks; `dirY` is the Y of the

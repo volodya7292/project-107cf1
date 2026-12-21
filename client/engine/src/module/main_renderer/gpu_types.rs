@@ -64,6 +64,10 @@ pub(crate) struct FrameInfo {
     pub(crate) sky_zenith: Vec4,
     pub(crate) sky_horizon_sun: Vec4,
     pub(crate) sky_horizon_away: Vec4,
+    pub(crate) prev_proj_view: Mat4,
+    /// `.xyz`: current pivot - previous pivot, `.w`: `1.0` if history is valid.
+    pub(crate) temporal_reproj: Vec4,
+    pub(crate) temporal_frame: U32Vec4,
 }
 
 /// The diffuse texture is mapped with the quads' own UVs, once per quad, instead of the

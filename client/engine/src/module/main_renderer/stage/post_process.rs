@@ -4,6 +4,7 @@ use crate::module::main_renderer::gpu_types::FrameInfo;
 use crate::module::main_renderer::resource_manager::ResourceManagementScope;
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
+use crate::module::main_renderer::stage::temporal::TemporalStage;
 use crate::module::main_renderer::stage::{FrameView, RenderStage};
 use common::glm;
 use common::glm::Vec2;
@@ -506,6 +507,8 @@ impl PostProcessStage {
         let translucency_depths_image: Arc<DeviceBuffer> =
             resources.get(DepthStage::RES_TRANSLUCENCY_DEPTHS_IMAGE);
         let translucency_colors_image: Arc<Image> = resources.get(DepthStage::RES_TRANSLUCENCY_COLORS_IMAGE);
+        let shadow_mask_image: Arc<Image> =
+            resources.get_image(TemporalStage::shadow_mask_name(ctx.temporal_frame));
 
         let g_position = g_framebuffer
             .get_image(GBufferStage::POSITION_ATTACHMENT_ID)
@@ -577,6 +580,11 @@ impl PostProcessStage {
                         8,
                         0,
                         BindingRes::Image(Arc::clone(&translucency_colors_image), None, ImageLayout::GENERAL),
+                    ),
+                    merge_descriptor.create_binding(
+                        9,
+                        0,
+                        BindingRes::Image(shadow_mask_image, None, ImageLayout::SHADER_READ),
                     ),
                 ],
             )

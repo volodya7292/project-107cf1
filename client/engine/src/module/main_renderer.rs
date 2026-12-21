@@ -58,6 +58,7 @@ use crate::module::main_renderer::stage::g_buffer::GBufferStage;
 use crate::module::main_renderer::stage::post_process::PostProcessStage;
 pub use crate::module::main_renderer::stage::post_process::PostProcessTarget;
 use crate::module::main_renderer::stage::shadow::{self, ShadowStage};
+use crate::module::main_renderer::stage::temporal::TemporalStage;
 use crate::module::main_renderer::stage::{CaptureTarget, FrameView, RenderStage, StageRegistry};
 use crate::module::main_renderer::stage_manager::StageManager;
 use crate::module::main_renderer::upload::{BufferRegionsWrite, BufferUpdate, BufferWrite, StagingUploader};
@@ -105,6 +106,14 @@ pub struct MainRenderer {
     overlay_camera: OrthoCamera,
     camera_pos_pivot: DVec3,
     relative_camera_pos: Vec3,
+
+    /// Previous frame's view-projection and world camera state for temporal reprojection.
+    prev_proj_view: Mat4,
+    prev_camera_pivot: DVec3,
+    prev_camera_world: DVec3,
+    prev_render_size: U32Vec2,
+    temporal_frame: u32,
+    has_temporal_history: bool,
 
     presenter: Presenter,
     render_size: U32Vec2,
@@ -271,6 +280,7 @@ impl MainRenderer {
             Box::new(DepthStage::new(&device, &mut registry)),
             Box::new(ShadowStage::new(&device, &mut registry)),
             Box::new(GBufferStage::new(&device, &mut registry)),
+            Box::new(TemporalStage::new(&device)),
             {
                 let mut stage = Box::new(PostProcessStage::new(&device));
                 for process in post_processes {
@@ -301,6 +311,12 @@ impl MainRenderer {
             overlay_camera,
             camera_pos_pivot: Default::default(),
             relative_camera_pos: Default::default(),
+            prev_proj_view: Mat4::identity(),
+            prev_camera_pivot: Default::default(),
+            prev_camera_world: Default::default(),
+            prev_render_size: U32Vec2::zeros(),
+            temporal_frame: 0,
+            has_temporal_history: false,
             presenter: Presenter::new(surface, curr_size),
             render_size: scaled_render_size(glm::convert_unchecked(curr_size.real()), settings.render_scale),
             settings,
@@ -726,10 +742,30 @@ impl MainRenderer {
         let bolt = weather.bolt.map_or(Vec4::zeros(), |bolt| {
             Vec4::new(0.0, bolt.azimuth, bolt.seed, bolt.brightness)
         });
-        let (shadow_cascades, shadow_texel_sizes) =
-            shadow::cascades(cam_pos, light.light_dir, self.sun_path_axis);
+        let (shadow_cascades, shadow_texel_sizes) = shadow::cascades(
+            cam_pos,
+            self.camera_pos_pivot,
+            light.light_dir,
+            self.sun_path_axis,
+        );
         let mut texel_sizes = Vec4::zeros();
         texel_sizes.as_mut_slice()[..shadow_texel_sizes.len()].copy_from_slice(&shadow_texel_sizes);
+
+        let world_cam = *camera.position();
+        let history_valid = self.has_temporal_history
+            && self.render_size == self.prev_render_size
+            && (world_cam - self.prev_camera_world).norm() < 64.0;
+        let pivot_delta: Vec3 = if history_valid {
+            glm::convert(self.camera_pos_pivot - self.prev_camera_pivot)
+        } else {
+            Vec3::zeros()
+        };
+        let temporal_reproj = Vec4::new(
+            pivot_delta.x,
+            pivot_delta.y,
+            pivot_delta.z,
+            if history_valid { 1.0 } else { 0.0 },
+        );
 
         FrameInfo {
             camera: CameraInfo {
@@ -772,6 +808,9 @@ impl MainRenderer {
             sky_zenith: light.sky_zenith.push(0.0),
             sky_horizon_sun: light.sky_horizon_sun.push(0.0),
             sky_horizon_away: light.sky_horizon_away.push(0.0),
+            prev_proj_view: self.prev_proj_view,
+            temporal_reproj,
+            temporal_frame: U32Vec4::new(self.temporal_frame, 0, 0, 0),
         }
     }
 
@@ -816,6 +855,7 @@ impl MainRenderer {
             per_frame_pool: &self.res.per_frame_pool,
             per_frame_set: self.res.per_frame_sets[frame.slot()],
             frame_slot: frame.slot(),
+            temporal_frame: self.temporal_frame,
             per_frame_ub: &self.res.per_frame_ub,
             render_size: (self.render_size.x, self.render_size.y),
             surface_size: (surface_size.x, surface_size.y),
@@ -859,6 +899,15 @@ impl MainRenderer {
                 frame_done,
             )
             .unwrap();
+
+        // Advance shared temporal state after the frame has been submitted
+        self.prev_proj_view = main_frame_info.camera.proj_view;
+        self.prev_camera_pivot = self.camera_pos_pivot;
+        self.prev_camera_world = *self.active_camera.position();
+        self.prev_render_size = self.render_size;
+        self.has_temporal_history = true;
+        self.temporal_frame = self.temporal_frame.wrapping_add(1);
+
         let t1 = Instant::now();
 
         timings.stages.push(("draw_list".to_owned(), draw_list_time));

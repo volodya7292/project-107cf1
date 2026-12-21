@@ -16,6 +16,7 @@ pub mod depth;
 pub mod g_buffer;
 pub mod post_process;
 pub mod shadow;
+pub mod temporal;
 
 /// Where a frame that is captured leaves its pixels.
 pub(crate) struct CaptureTarget {
@@ -37,6 +38,8 @@ pub(crate) struct FrameView<'a> {
     pub per_frame_set: DescriptorSet,
     /// Slot of the frame being recorded, for state the CPU keeps per frame in flight.
     pub frame_slot: usize,
+    /// Monotonic frame index (for ping-pong temporal buffers).
+    pub temporal_frame: u32,
     pub per_frame_ub: &'a DeviceBuffer,
     /// Size of the scene images.
     pub render_size: (u32, u32),

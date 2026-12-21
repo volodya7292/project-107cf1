@@ -155,16 +155,14 @@ vec4 cloudDeckLayer(vec3 camWorld, vec3 rayDir, float tMin, float tMax, float pi
 /// Signed distance from `p` to cloud `index` of the table with the edges between its puffs and
 /// its flat base rounded off with the radius `rounding`.
 float cumulusBaseDistance(uint index, vec3 p, float rounding) {
-    float base = tableClouds[index].boxMin.y;
-    float nearest = 1e30;
+    float nearestSphere = 1e30;
     for (int i = 0; i < CLOUD_TABLE_SPHERES; i++) {
         vec4 s = tableClouds[index].spheres[i];
-        vec2 inside = vec2(length(p - s.xyz) - s.w, base - p.y) + rounding;
-        vec2 outside = max(inside, vec2(0.0));
-        float d = length(outside) + min(max(inside.x, inside.y), 0.0) - rounding;
-        nearest = min(nearest, d);
+        nearestSphere = min(nearestSphere, length(p - s.xyz) - s.w);
     }
-    return nearest;
+    vec2 inside = vec2(nearestSphere, tableClouds[index].boxMin.y - p.y) + rounding;
+    vec2 outside = max(inside, vec2(0.0));
+    return length(outside) + min(max(inside.x, inside.y), 0.0) - rounding;
 }
 
 /// Outward normal and puff-crease factor at `p` on the rounded base shape of cloud `index`.
@@ -183,18 +181,20 @@ void cumulusBaseNormalAndCrease(uint index, vec3 p, float rounding, out vec3 nor
         vec2 inside = vec2(len - s.w, base - p.y) + rounding;
         vec2 outside = max(inside, vec2(0.0));
         float d = length(outside) + min(max(inside.x, inside.y), 0.0) - rounding;
-        vec2 weights = outside.x + outside.y > 0.0
-            ? outside
-            : vec2(inside.x > inside.y, inside.x <= inside.y);
-        vec3 n = normalize(weights.x * toP / max(len, 1e-4) + weights.y * vec3(0.0, -1.0, 0.0));
-        if (d < d1) {
-            d2 = d1;
-            n2 = n1;
-            d1 = d;
-            n1 = n;
-        } else if (d < d2) {
-            d2 = d;
-            n2 = n;
+        if (d < d2) {
+            vec2 weights = outside.x + outside.y > 0.0
+                ? outside
+                : vec2(inside.x > inside.y, inside.x <= inside.y);
+            vec3 n = normalize(weights.x * toP / max(len, 1e-4) + weights.y * vec3(0.0, -1.0, 0.0));
+            if (d < d1) {
+                d2 = d1;
+                n2 = n1;
+                d1 = d;
+                n1 = n;
+            } else {
+                d2 = d;
+                n2 = n;
+            }
         }
     }
     // Smooth the normal and darken the crease where two puffs meet, away from the flat base
