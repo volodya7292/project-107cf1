@@ -28,7 +28,7 @@ pub fn inventory_slot(
             };
 
             let border_color = if is_selected {
-                Color::rgb(1.0, 0.86, 0.32)
+                Color::from_srgb(1.0, 0.86, 0.32)
             } else if *hovered {
                 if slot_info.is_some() {
                     Color::WHITE.with_alpha(0.75)
@@ -42,13 +42,13 @@ pub fn inventory_slot(
             };
 
             let card_bg = if is_selected {
-                Color::new(0.16, 0.19, 0.16, 0.96)
+                Color::from_srgba(0.16, 0.19, 0.16, 0.96)
             } else if *hovered && slot_info.is_some() {
-                Color::new(0.12, 0.14, 0.14, 0.94)
+                Color::from_srgba(0.12, 0.14, 0.14, 0.94)
             } else if slot_info.is_some() {
-                Color::new(0.08, 0.09, 0.10, 0.90)
+                Color::from_srgba(0.08, 0.09, 0.10, 0.90)
             } else {
-                Color::new(0.05, 0.05, 0.06, 0.72)
+                Color::from_srgba(0.05, 0.05, 0.06, 0.72)
             };
 
             let border_width = if is_selected { 3.0 } else { 2.0 };
@@ -86,9 +86,9 @@ pub fn inventory_slot(
                         |ctx, (slot_info, is_selected)| {
                             if let Some(info) = slot_info {
                                 let key_color = if is_selected {
-                                    Color::rgb(1.0, 0.90, 0.45)
+                                    Color::from_srgb(1.0, 0.90, 0.45)
                                 } else {
-                                    Color::grayscale(0.60)
+                                    Color::from_srgb_gray(0.60)
                                 };
                                 ui_text(
                                     make_static_id!(),
@@ -121,7 +121,7 @@ pub fn inventory_slot(
                                 let label_color = if is_selected {
                                     Color::WHITE
                                 } else {
-                                    Color::grayscale(0.80)
+                                    Color::from_srgb_gray(0.80)
                                 };
                                 ui_text(
                                     make_static_id!(),
@@ -254,7 +254,7 @@ pub fn game_inventory_overlay(ctx: &mut UIScopeContext) {
                         ui_text_props("Click a slot or press 1-3 / Q / E to select  |  Tab / Esc to close")
                             .style(
                                 TextStyle::new()
-                                    .with_color(Color::grayscale(0.68))
+                                    .with_color(Color::from_srgb_gray(0.68))
                                     .with_font_size(15.0),
                             )
                             .wrap(false),

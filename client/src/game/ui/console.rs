@@ -12,9 +12,9 @@ const BOTTOM_OFFSET: f32 = 148.0;
 
 fn line_color(kind: LineKind) -> Color {
     match kind {
-        LineKind::Input => Color::grayscale(0.6),
+        LineKind::Input => Color::from_srgb_gray(0.6),
         LineKind::Info => TEXT_COLOR,
-        LineKind::Error => Color::rgb(1.0, 0.45, 0.42),
+        LineKind::Error => Color::from_srgb(1.0, 0.45, 0.42),
     }
 }
 
@@ -110,7 +110,7 @@ fn input_line(local_id: &str, ctx: &mut UIScopeContext, input: String, cursor: u
                                     .with_height_constraint(Constraint::exact(line_height)),
                             )
                             .callbacks(ui_callbacks().interaction(false))
-                            .background(Some(background::solid_color(Color::grayscale(0.85)))),
+                            .background(Some(background::solid_color(Color::from_srgb_gray(0.85)))),
                         |_, ()| {},
                     );
                 },

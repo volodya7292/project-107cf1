@@ -1,11 +1,11 @@
 //! ## Overall rendering pipeline
-//! 1. Depth pass  
-//! 1.1. Render depth image of solid objects.  
-//! 1.2. Construct depth pyramid.  
-//! 1.3. Use depth pyramid to cull objects by occlusion.  
+//! 1. Depth pass
+//! 1.1. Render depth image of solid objects.
+//! 1.2. Construct depth pyramid.
+//! 1.3. Use depth pyramid to cull objects by occlusion.
 //! 1.4. Render translucent objects: find `TRANSLUCENCY_DEPTH_LAYERS` closest depths.
 //! 2. Shadow pass: depths of solid objects seen from the sun or moon, one map per cascade.
-//! 4. Render solid objects into g-buffer (with early-z testing).  
+//! 4. Render solid objects into g-buffer (with early-z testing).
 //! 5. Render translucent objects: match depths with respective colors.
 //! 6. Compose solid and translucent colors.
 
@@ -34,17 +34,6 @@ pub(crate) mod stage_manager;
 mod textures;
 mod timings;
 pub(crate) mod upload;
-
-// Notes
-// --------------------------------------------
-// Encountered causes of VK_ERROR_DEVICE_LOST:
-// - Out of bounds access:
-//   - Incorrect indices of vertex mesh.
-//
-// Swapchain creation error cause may be *out of device memory*.
-//
-// HLSL `globallycoherent` and GLSL `coherent` modifiers do not work with MoltenVK (Metal).
-//
 
 use self::shader::VkwShaderBundle;
 use crate::EngineContext;
@@ -154,49 +143,24 @@ pub struct MainRenderer {
     captured_frame: Option<CapturedFrame>,
 }
 
-/// Bytes of an RGBA half float pixel.
-const CAPTURE_PIXEL_SIZE: u64 = 8;
-
-fn half_to_f32(half: u16) -> f32 {
-    let sign = if half >> 15 == 0 { 1.0 } else { -1.0 };
-    let exponent = (half >> 10) & 0x1f;
-    let mantissa = (half & 0x3ff) as f32 / 1024.0;
-    sign * match exponent {
-        0 => mantissa * 2f32.powi(-14),
-        0x1f if mantissa == 0.0 => f32::INFINITY,
-        0x1f => f32::NAN,
-        _ => (1.0 + mantissa) * 2f32.powi(exponent as i32 - 15),
-    }
-}
-
-fn linear_to_srgb(linear: f32) -> f32 {
-    if linear <= 0.0031308 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    }
-}
-
 /// The pixels of a presented frame.
 pub struct CapturedFrame {
     pub size: U32Vec2,
-    /// The image the swapchain was given: RGBA half floats, rows from the top.
+    /// The linear HDR image before the final swapchain encode: RGBA half floats, rows from the top.
     halves: Vec<u8>,
-    /// The swapchain sRGB-encodes the values written to it.
-    srgb: bool,
 }
 
 impl CapturedFrame {
-    /// The frame as shown on screen: rows from the top, 4 bytes per pixel. Takes a while, so
-    /// call it off the main thread.
+    /// The frame as shown on screen (sRGB-encoded): rows from the top, 4 bytes per pixel.
+    /// Takes a while, so call it off the main thread.
     pub fn to_rgba(&self) -> Vec<u8> {
         let to_byte = |half: &[u8]| {
-            let linear = half_to_f32(u16::from_le_bytes([half[0], half[1]])).clamp(0.0, 1.0);
-            let shown = if self.srgb { linear_to_srgb(linear) } else { linear };
-            (shown * 255.0).round() as u8
+            let linear = crate::utils::half_to_f32(u16::from_le_bytes([half[0], half[1]]));
+            crate::utils::srgb::encode(linear)
         };
+        let pixel_size = vkw::FORMAT_SIZES[&vkw::Format::RGBA16_FLOAT] as usize;
         self.halves
-            .chunks_exact(CAPTURE_PIXEL_SIZE as usize)
+            .chunks_exact(pixel_size)
             .flat_map(|pixel| {
                 [
                     to_byte(&pixel[0..2]),
@@ -923,11 +887,9 @@ impl MainRenderer {
     /// Reads back the frame that was just submitted with `capture`. Waits for the GPU.
     fn finish_capture(&mut self, capture: CaptureTarget) {
         self.device.wait_idle().unwrap();
-        let format = self.presenter.swapchain().images()[0].format();
         self.captured_frame = Some(CapturedFrame {
             size: self.presenter.surface_size(),
             halves: capture.buffer.as_slice().to_vec(),
-            srgb: format == vkw::Format::BGRA8_SRGB || format == vkw::Format::RGBA8_SRGB,
         });
     }
 
@@ -977,7 +939,9 @@ impl MainRenderer {
                         .device
                         .create_host_buffer(
                             vkw::BufferUsageFlags::TRANSFER_DST,
-                            size.x as u64 * size.y as u64 * CAPTURE_PIXEL_SIZE,
+                            size.x as u64
+                                * size.y as u64
+                                * vkw::FORMAT_SIZES[&vkw::Format::RGBA16_FLOAT] as u64,
                         )
                         .unwrap(),
                     hide_ui,

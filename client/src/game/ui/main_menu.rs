@@ -463,7 +463,7 @@ fn binding_capture_overlay(local_id: &str, ctx: &mut UIScopeContext, action_labe
                         ui_text_props("Esc: cancel  |  Backspace: unbind")
                             .style(
                                 TextStyle::new()
-                                    .with_color(Color::grayscale(0.7))
+                                    .with_color(Color::from_srgb_gray(0.7))
                                     .with_font_size(18.0),
                             )
                             .wrap(false),

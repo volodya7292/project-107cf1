@@ -36,6 +36,7 @@ use common::rayon::prelude::*;
 use common::resource_file::{BufferedResourceReader, ResourceFile};
 use engine::module::main_renderer::MatComponent;
 use engine::module::main_renderer::sky::SkyLighting;
+use engine::utils::srgb;
 use std::collections::HashMap;
 
 const SIZE: i64 = RawCluster::SIZE as i64;
@@ -101,7 +102,6 @@ struct Textures {
 
 impl Textures {
     fn new(map: &ResourceMapping) -> Self {
-        let lut: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0).powf(2.2)).collect();
         let images = map
             .textures()
             .iter()
@@ -112,9 +112,9 @@ impl Textures {
                         .chunks_exact(4)
                         .map(|p| {
                             [
-                                lut[p[0] as usize],
-                                lut[p[1] as usize],
-                                lut[p[2] as usize],
+                                srgb::decode(p[0]),
+                                srgb::decode(p[1]),
+                                srgb::decode(p[2]),
                                 p[3] as f32 / 255.0,
                             ]
                         })
@@ -129,7 +129,7 @@ impl Textures {
 
     fn sample(&self, map: &ResourceMapping, material: u32, u: f32, v: f32) -> [f32; 4] {
         match map.get_material(material as u16).map(|m| m.diffuse()) {
-            Some(MatComponent::Color(color)) => color.into_raw_linear().into(),
+            Some(MatComponent::Color(color)) => color.to_raw_linear().into(),
             Some(MatComponent::Texture(id)) => match self.images.get(&id) {
                 Some((size, pixels)) => {
                     let x = ((u.rem_euclid(1.0) * *size as f32) as usize).min(size - 1);
@@ -551,8 +551,8 @@ fn render_scene_preview() {
                 }
             }
             for k in 0..3 {
-                let linear = (sum[k] / (SUPERSAMPLE * SUPERSAMPLE) as f32).clamp(0.0, 1.0);
-                rgb[(y * WIDTH + x) * 3 + k] = (linear.powf(1.0 / 2.2) * 255.0).round() as u8;
+                let linear = sum[k] / (SUPERSAMPLE * SUPERSAMPLE) as f32;
+                rgb[(y * WIDTH + x) * 3 + k] = srgb::encode(linear);
             }
         }
     }

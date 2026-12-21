@@ -142,9 +142,9 @@ pub fn setting_toggle_row(
             expander(make_static_id!(), ctx, 1.0);
 
             let indicator_color = if enabled {
-                Color::rgb(0.35, 0.85, 0.42)
+                Color::from_srgb(0.35, 0.85, 0.42)
             } else {
-                Color::grayscale(0.45)
+                Color::from_srgb_gray(0.45)
             };
             container(
                 make_static_id!(),
@@ -232,7 +232,7 @@ pub fn setting_binding_row(
                 }
                 let (text, color) = match binding {
                     Some(name) => (name, BUTTON_TEXT_COLOR),
-                    None => ("none".to_string(), Color::grayscale(0.55)),
+                    None => ("none".to_string(), Color::from_srgb_gray(0.55)),
                 };
                 fancy_button(
                     &make_static_id!(i),

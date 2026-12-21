@@ -108,10 +108,9 @@ pub mod ui_root_states {
     }
 }
 
-pub const TAB_TITLE_COLOR: Color = Color::rgb(0.5, 1.8, 0.5);
-// const BUTTON_TEXT_COLOR: Color = Color::rgb(3.0, 6.0, 3.0);
-pub const BUTTON_TEXT_COLOR: Color = Color::rgb(0.9, 2.0, 0.9);
-pub const TEXT_COLOR: Color = Color::grayscale(0.9);
+pub const TAB_TITLE_COLOR: Color = Color::from_linear_rgb(0.22, 1.8, 0.22);
+pub const BUTTON_TEXT_COLOR: Color = Color::from_linear_rgb(0.79, 2.0, 0.79);
+pub const TEXT_COLOR: Color = Color::from_srgb_gray_u8(230);
 
 #[derive(Copy, Clone, PartialEq)]
 pub struct HotbarSlotInfo {
@@ -124,16 +123,16 @@ pub const HOTBAR_SLOTS: [HotbarSlotInfo; 3] = [
     HotbarSlotInfo {
         key: "1",
         label: "Block",
-        accent: Color::rgb(0.36, 0.72, 0.34),
+        accent: Color::from_srgb_u8(92, 184, 87),
     },
     HotbarSlotInfo {
         key: "2",
         label: "Glow",
-        accent: Color::rgb(0.95, 0.74, 0.22),
+        accent: Color::from_srgb_u8(242, 189, 56),
     },
     HotbarSlotInfo {
         key: "3",
         label: "Water",
-        accent: Color::rgb(0.24, 0.62, 0.92),
+        accent: Color::from_srgb_u8(61, 158, 235),
     },
 ];

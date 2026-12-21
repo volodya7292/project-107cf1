@@ -269,7 +269,7 @@ impl RenderStage for DepthStage {
         let translucency_colors_image = resources.request_image(
             Self::RES_TRANSLUCENCY_COLORS_IMAGE,
             ImageParams::d2_array(
-                Format::RGBA8_UNORM,
+                Format::RGBA16_FLOAT,
                 ImageUsageFlags::STORAGE | ImageUsageFlags::TRANSFER_DST,
                 (ctx.render_size.0, ctx.render_size.1, TRANSLUCENCY_N_DEPTH_LAYERS),
             ),

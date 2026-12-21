@@ -118,11 +118,11 @@ impl MaterialInfo {
 
         match diffuse {
             MatComponent::Texture(id) => info.diffuse_tex_id = id as u32,
-            MatComponent::Color(col) => info.diffuse = col.into_raw_linear(),
+            MatComponent::Color(col) => info.diffuse = col.to_raw_linear(),
         }
         match specular {
             MatComponent::Texture(id) => info.specular_tex_id = id as u32,
-            MatComponent::Color(col) => info.specular = col.into_raw_linear(),
+            MatComponent::Color(col) => info.specular = col.to_raw_linear(),
         }
 
         info

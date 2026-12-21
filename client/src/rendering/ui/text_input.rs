@@ -296,7 +296,9 @@ pub fn ui_text_input(local_name: &str, ctx: &mut UIScopeContext, props: TextInpu
                                         .with_width_constraint(Constraint::exact(1.0))
                                         .with_height_constraint(Constraint::exact(line_height)),
                                 )
-                                .background(Some(container::background::solid_color(Color::grayscale(0.5))))
+                                .background(Some(container::background::solid_color(Color::from_srgb_gray(
+                                    0.5,
+                                ))))
                                 .opacity(*cursor_opacity.current()),
                             |_, ()| {},
                         );

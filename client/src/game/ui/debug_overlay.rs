@@ -1,8 +1,8 @@
 use super::common::*;
 
-const COL_P50: Color = Color::rgb(0.26, 0.84, 0.96);
-const COL_P95: Color = Color::rgb(0.98, 0.72, 0.18);
-const COL_P99: Color = Color::rgb(0.98, 0.28, 0.38);
+const COL_P50: Color = Color::from_srgb_u8(66, 214, 245);
+const COL_P95: Color = Color::from_srgb_u8(250, 184, 46);
+const COL_P99: Color = Color::from_srgb_u8(250, 71, 97);
 
 fn frametime_legend_item(
     local_id: &str,
@@ -93,7 +93,7 @@ fn frametime_section(ctx: &mut UIScopeContext) {
         .callbacks(ui_callbacks().interaction(false))
         .style(
             TextStyle::new()
-                .with_color(Color::grayscale(0.96))
+                .with_color(Color::from_srgb_gray(0.96))
                 .with_font_size(15.0),
         )
         .wrap(false),
@@ -131,7 +131,7 @@ fn frametime_section(ctx: &mut UIScopeContext) {
         .callbacks(ui_callbacks().interaction(false))
         .style(
             TextStyle::new()
-                .with_color(Color::grayscale(0.62))
+                .with_color(Color::from_srgb_gray(0.62))
                 .with_font_size(12.0),
         )
         .wrap(false),
@@ -206,7 +206,7 @@ pub fn debug_overlay(ctx: &mut UIScopeContext) {
                                 .callbacks(ui_callbacks().interaction(false))
                                 .style(
                                     TextStyle::new()
-                                        .with_color(Color::grayscale(0.93))
+                                        .with_color(Color::from_srgb_gray(0.93))
                                         .with_font_size(15.0),
                                 )
                                 .wrap(true),

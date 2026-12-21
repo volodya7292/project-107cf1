@@ -32,6 +32,10 @@ impl Format {
     pub const BC5_RG_UNORM: Self = Self(vk::Format::BC5_UNORM_BLOCK);
     pub const BC7_UNORM: Self = Self(vk::Format::BC7_UNORM_BLOCK);
     pub const BC7_SRGB: Self = Self(vk::Format::BC7_SRGB_BLOCK);
+
+    pub const fn is_srgb(self) -> bool {
+        matches!(self, Self::RGBA8_SRGB | Self::BGRA8_SRGB | Self::BC7_SRGB)
+    }
 }
 
 pub const BC_IMAGE_FORMATS: [Format; 4] = [

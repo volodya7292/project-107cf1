@@ -30,7 +30,7 @@ void main() {
             0.12,
             1.15
         );
-        vec3 waterDeepColor = SRGB2LIN(vec3(0.07, 0.34, 0.44)) * dayLight;
+        vec3 waterDeepColor = srgb_to_linear(vec3(0.07, 0.34, 0.44)) * dayLight;
 
         float edgeDist = max(abs(clipScreenCoord.x), abs(clipScreenCoord.y));
         float edge2 = edgeDist * edgeDist;

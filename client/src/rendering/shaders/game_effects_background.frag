@@ -21,7 +21,7 @@ layout(location = 0) in Input {
     vec2 texCoord;
 } vs_in;
 
-const vec3 PAIN_COLOR = SRGB2LIN(vec3(0.68, 0.10, 0.10));
+const vec3 PAIN_COLOR_SRGB = vec3(0.68, 0.10, 0.10);
 
 void main() {
     vec2 normScreenCoord = gl_FragCoord.xy / vec2(info.frame_size);
@@ -35,7 +35,7 @@ void main() {
     float painAlpha = clamp(vignette * pain_factor * 0.72 * pulse, 0.0, 0.75);
 
     vec4 finalColor = filter_color;
-    finalColor.rgb = mix(finalColor.rgb, PAIN_COLOR, painAlpha * (1.0 - filter_color.a * 0.75));
+    finalColor.rgb = mix(finalColor.rgb, srgb_to_linear(PAIN_COLOR_SRGB), painAlpha * (1.0 - filter_color.a * 0.75));
     finalColor.a = max(finalColor.a, painAlpha);
 
     if (vision_obstructed) {

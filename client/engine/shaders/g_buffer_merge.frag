@@ -21,7 +21,7 @@ layout(binding = 6, scalar) uniform FrameInfoBlock {
 layout(binding = 7, std430) buffer TranslucentDepthsArray {
     uint depthsArray[];
 };
-layout(binding = 8, rgba8) uniform image2DArray translucencyColorsArray;
+layout(binding = 8, rgba16f) uniform image2DArray translucencyColorsArray;
 
 /// Distance along the pixel's ray to a surface of reversed depth `ndcDepth` (0 is the sky).
 /// `rayLen`: length of the ray per unit of view depth.

@@ -24,19 +24,19 @@ layout(location = 0) in Input {
     vec2 texCoord;
 } vs_in;
 
-const vec3 BG_COLOR = SRGB2LIN(vec3(0.05, 0.06, 0.09));
-const vec3 BORDER_COLOR = SRGB2LIN(vec3(0.24, 0.28, 0.34));
-const vec3 GRID_60_COLOR = SRGB2LIN(vec3(0.50, 0.56, 0.64));
-const vec3 GRID_120_COLOR = SRGB2LIN(vec3(0.32, 0.38, 0.45));
+const vec3 BG_COLOR_SRGB = vec3(0.05, 0.06, 0.09);
+const vec3 BORDER_COLOR_SRGB = vec3(0.24, 0.28, 0.34);
+const vec3 GRID_60_COLOR_SRGB = vec3(0.50, 0.56, 0.64);
+const vec3 GRID_120_COLOR_SRGB = vec3(0.32, 0.38, 0.45);
 
-const vec3 COL_FAST = SRGB2LIN(vec3(0.20, 0.82, 0.42));   // <= 8.33 ms (120+ FPS)
-const vec3 COL_GOOD = SRGB2LIN(vec3(0.76, 0.86, 0.24));   // 16.67 ms (60 FPS)
-const vec3 COL_WARN = SRGB2LIN(vec3(0.96, 0.54, 0.16));   // 33.33 ms (30 FPS)
-const vec3 COL_SLOW = SRGB2LIN(vec3(0.92, 0.20, 0.24));   // > 33.33 ms
+const vec3 COL_FAST_SRGB = vec3(0.20, 0.82, 0.42);   // <= 8.33 ms (120+ FPS)
+const vec3 COL_GOOD_SRGB = vec3(0.76, 0.86, 0.24);   // 16.67 ms (60 FPS)
+const vec3 COL_WARN_SRGB = vec3(0.96, 0.54, 0.16);   // 33.33 ms (30 FPS)
+const vec3 COL_SLOW_SRGB = vec3(0.92, 0.20, 0.24);   // > 33.33 ms
 
-const vec3 COL_P50 = SRGB2LIN(vec3(0.26, 0.84, 0.96));    // Cyan
-const vec3 COL_P95 = SRGB2LIN(vec3(0.98, 0.72, 0.18));    // Amber
-const vec3 COL_P99 = SRGB2LIN(vec3(0.98, 0.28, 0.38));    // Coral-Red
+const vec3 COL_P50_SRGB = vec3(0.26, 0.84, 0.96);    // Cyan
+const vec3 COL_P95_SRGB = vec3(0.98, 0.72, 0.18);    // Amber
+const vec3 COL_P99_SRGB = vec3(0.98, 0.28, 0.38);    // Coral-Red
 
 float readSampleNorm(uint idx) {
     uint word = packed_samples[idx >> 2u];
@@ -46,17 +46,21 @@ float readSampleNorm(uint idx) {
 }
 
 vec3 frametimeColor(float ms) {
+    vec3 colFast = srgb_to_linear(COL_FAST_SRGB);
+    vec3 colGood = srgb_to_linear(COL_GOOD_SRGB);
+    vec3 colWarn = srgb_to_linear(COL_WARN_SRGB);
+    vec3 colSlow = srgb_to_linear(COL_SLOW_SRGB);
     if (ms <= 8.333) {
-        return COL_FAST;
+        return colFast;
     } else if (ms <= 16.667) {
         float t = (ms - 8.333) / 8.334;
-        return mix(COL_FAST, COL_GOOD, t);
+        return mix(colFast, colGood, t);
     } else if (ms <= 33.333) {
         float t = (ms - 16.667) / 16.666;
-        return mix(COL_GOOD, COL_WARN, t);
+        return mix(colGood, colWarn, t);
     } else {
         float t = clamp((ms - 33.333) / 16.667, 0.0, 1.0);
-        return mix(COL_WARN, COL_SLOW, t);
+        return mix(colWarn, colSlow, t);
     }
 }
 
@@ -77,7 +81,7 @@ void main() {
     float pxX = max(fwidth(uv.x), 0.002);
     float safeMaxMs = max(max_ms, 1.0);
 
-    vec3 color = BG_COLOR;
+    vec3 color = srgb_to_linear(BG_COLOR_SRGB);
     float alpha = 0.88;
 
     // Subtle dashed FPS reference lines (120 FPS = 8.333ms, 60 FPS = 16.667ms)
@@ -85,12 +89,12 @@ void main() {
     float y120 = 8.3333 / safeMaxMs;
     if (y120 > 0.02 && y120 < 0.98) {
         float m120 = hLineMask(uv.y, y120, pxY * 0.65, pxY * 0.6) * dash * 0.38;
-        color = mix(color, GRID_120_COLOR, m120);
+        color = mix(color, srgb_to_linear(GRID_120_COLOR_SRGB), m120);
     }
     float y60 = 16.6667 / safeMaxMs;
     if (y60 > 0.02 && y60 < 0.98) {
         float m60 = hLineMask(uv.y, y60, pxY * 0.75, pxY * 0.6) * dash * 0.55;
-        color = mix(color, GRID_60_COLOR, m60);
+        color = mix(color, srgb_to_linear(GRID_60_COLOR_SRGB), m60);
     }
 
     // 128 frametime bars (oldest left -> newest right)
@@ -131,16 +135,16 @@ void main() {
         float m95 = hLineMask(uv.y, y95, pxY * 0.95, pxY * 0.65);
         float m99 = hLineMask(uv.y, y99, pxY * 1.05, pxY * 0.65);
 
-        color = mix(color, COL_P50, m50 * 0.92);
-        color = mix(color, COL_P95, m95 * 0.92);
-        color = mix(color, COL_P99, m99 * 0.95);
+        color = mix(color, srgb_to_linear(COL_P50_SRGB), m50 * 0.92);
+        color = mix(color, srgb_to_linear(COL_P95_SRGB), m95 * 0.92);
+        color = mix(color, srgb_to_linear(COL_P99_SRGB), m99 * 0.95);
     }
 
     // Crisp subtle inner border
     float borderX = step(uv.x, pxX * 1.4) + step(1.0 - pxX * 1.4, uv.x);
     float borderY = step(uv.y, pxY * 1.4) + step(1.0 - pxY * 1.4, uv.y);
     float border = clamp(borderX + borderY, 0.0, 1.0);
-    color = mix(color, BORDER_COLOR, border * 0.75);
+    color = mix(color, srgb_to_linear(BORDER_COLOR_SRGB), border * 0.75);
 
     float edgeAlpha = smoothstep(0.0, 0.5, 1.0 - sd);
     writeOutput(vec4(color, alpha * edgeAlpha * opacity));

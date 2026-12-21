@@ -66,7 +66,7 @@ layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_SCENE_DEPTH) uniform sampl
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_TRANSPARENCY_DEPTHS, std430) coherent buffer TranslucentDepthsArray {
     uint depthsArray[];
 };
-layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_TRANSPARENCY_COLORS, rgba8) uniform image2DArray translucencyColorsArray;
+layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_TRANSPARENCY_COLORS, rgba16f) uniform image2DArray translucencyColorsArray;
 #endif
 
 #if !ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT && RENDER_DEPTH_ONLY == 0

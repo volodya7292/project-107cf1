@@ -371,7 +371,7 @@ pub fn fancy(color: Color) -> ContainerBackground {
     ContainerBackground::new_raw(
         fancy::MATERIAL_PIPE_RES_NAME,
         fancy::UniformData {
-            background_color: color.into_raw_linear(),
+            background_color: color.to_raw_linear(),
         },
         None,
         vec![],
@@ -382,7 +382,7 @@ pub fn game_effects(filter: Color, pain_factor: f32, vision_obstructed: bool) ->
     ContainerBackground::new_raw(
         game_effects::MATERIAL_PIPE_RES_NAME,
         game_effects::UniformData {
-            filter: filter.into_raw_linear(),
+            filter: filter.to_raw_linear(),
             pain_factor,
             vision_obstructed: vision_obstructed as u32,
         },
@@ -407,7 +407,7 @@ pub fn hud_popup(background_color: Color) -> ContainerBackground {
     ContainerBackground::new_raw(
         hud_popup::MATERIAL_PIPE_RES_NAME,
         hud_popup::UniformData {
-            background_color: background_color.into_raw_linear(),
+            background_color: background_color.to_raw_linear(),
         },
         None,
         vec![],
@@ -418,7 +418,7 @@ pub fn item_slot(background_color: Color) -> ContainerBackground {
     ContainerBackground::new_raw(
         item_slot::MATERIAL_PIPE_RES_NAME,
         item_slot::UniformData {
-            background_color: background_color.into_raw_linear(),
+            background_color: background_color.to_raw_linear(),
         },
         None,
         vec![],
@@ -428,9 +428,7 @@ pub fn item_slot(background_color: Color) -> ContainerBackground {
 pub fn material_item(image: ImageSource) -> ContainerBackground {
     ContainerBackground::new_raw(
         material_item::MATERIAL_PIPE_RES_NAME,
-        material_item::UniformData {
-            // background_color: background_color.into_raw_linear(),
-        },
+        material_item::UniformData {},
         None,
         vec![image.to_gpu_resource("material_item").into()],
     )
@@ -479,4 +477,4 @@ pub fn register(ctx: &EngineContext) {
     frametime_graph::register(ctx);
 }
 
-pub const DEFAULT_FANCY_COLOR: Color = Color::rgb(0.4, 0.5, 0.4);
+pub const DEFAULT_FANCY_COLOR: Color = Color::from_srgb_u8(102, 128, 102);

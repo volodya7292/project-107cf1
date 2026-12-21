@@ -178,8 +178,22 @@ void calc_trilinear_unit_coeffs(vec3 p, out float v[8]) {
 
 
 
-// Converts srgb color (usually used by devs) to linear (for correct calculations/interpolations)
-#define SRGB2LIN(rgb) pow(rgb, vec3(2.2))
+// Exact IEC 61966-2-1 sRGB <-> linear transfer functions
+vec3 srgb_to_linear(vec3 srgb) {
+    vec3 c = max(srgb, vec3(0.0));
+    bvec3 cutoff = lessThanEqual(c, vec3(0.04045));
+    vec3 low = c / 12.92;
+    vec3 high = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(high, low, cutoff);
+}
+
+vec3 linear_to_srgb(vec3 linear) {
+    vec3 c = max(linear, vec3(0.0));
+    bvec3 cutoff = lessThanEqual(c, vec3(0.0031308));
+    vec3 low = c * 12.92;
+    vec3 high = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(high, low, cutoff);
+}
 
 // Accepts signed distance field value `v` and its pixel-delta `dV` (such as fwidth).
 // Result: `v` < isoValue => 0, `v` >= isoValue => 1.

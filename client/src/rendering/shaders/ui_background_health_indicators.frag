@@ -20,10 +20,10 @@ layout(location = 0) in Input {
     vec2 texCoord;
 } vs_in;
 
-const vec3 HEALTH_COLOR = SRGB2LIN(vec3(0.84, 0.16, 0.18));
-const vec3 SATIETY_COLOR = SRGB2LIN(vec3(0.92, 0.68, 0.16));
-const vec3 EMPTY_RING_COLOR = SRGB2LIN(vec3(0.18, 0.20, 0.22));
-const vec3 INNER_BG_COLOR = SRGB2LIN(vec3(0.05, 0.06, 0.08));
+const vec3 HEALTH_COLOR_SRGB = vec3(0.84, 0.16, 0.18);
+const vec3 SATIETY_COLOR_SRGB = vec3(0.92, 0.68, 0.16);
+const vec3 EMPTY_RING_COLOR_SRGB = vec3(0.18, 0.20, 0.22);
+const vec3 INNER_BG_COLOR_SRGB = vec3(0.05, 0.06, 0.08);
 
 void main() {
     vec2 normScreenCoord = gl_FragCoord.xy / vec2(info.frame_size);
@@ -48,11 +48,11 @@ void main() {
     float isHealth = 1.0 - smoothstep(health_level - dY, health_level + dY, normCoord.y);
     float isSatiety = (1.0 - isHealth) * (1.0 - smoothstep(satiety_level - dY, satiety_level + dY, normCoord.y));
 
-    vec3 ringColor = EMPTY_RING_COLOR;
-    ringColor = mix(ringColor, SATIETY_COLOR, isSatiety);
-    ringColor = mix(ringColor, HEALTH_COLOR, isHealth);
+    vec3 ringColor = srgb_to_linear(EMPTY_RING_COLOR_SRGB);
+    ringColor = mix(ringColor, srgb_to_linear(SATIETY_COLOR_SRGB), isSatiety);
+    ringColor = mix(ringColor, srgb_to_linear(HEALTH_COLOR_SRGB), isHealth);
 
-    vec3 innerColor = mix(INNER_BG_COLOR, ringColor * 0.35, 0.28);
+    vec3 innerColor = mix(srgb_to_linear(INNER_BG_COLOR_SRGB), ringColor * 0.35, 0.28);
     float innerAlpha = 0.48 * innerBgVis;
     float ringAlpha = 0.96 * ringVis;
     float totalAlpha = clamp(innerAlpha + ringAlpha, 0.0, 1.0);

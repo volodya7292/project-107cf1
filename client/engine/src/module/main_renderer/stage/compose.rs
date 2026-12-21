@@ -9,6 +9,13 @@ use vk_wrapper::{
     SamplerMipmap, Subpass,
 };
 
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct ComposePushConstants {
+    /// Non-zero when the das Swapchain format is UNORM and needs explicit linear -> sRGB encoding.
+    encode_srgb: u32,
+}
+
 pub struct ComposeStage {
     device: Arc<Device>,
     compose_signature: Arc<PipelineSignature>,
@@ -146,6 +153,7 @@ impl RenderStage for ComposeStage {
         // -----------------------------------------------------------------------------
 
         // Compose final swapchain image
+        let encode_srgb = u32::from(!ctx.sw_image.get().format().is_srgb());
         cl.begin_label("compose");
         cl.begin_render_pass(
             &render_pass,
@@ -155,6 +163,7 @@ impl RenderStage for ComposeStage {
         );
         cl.bind_pipeline(&compose_pipeline);
         cl.bind_graphics_inputs(&self.compose_signature, 0, &[compose_desc.get(0)], &[]);
+        cl.push_constants(&self.compose_signature, &ComposePushConstants { encode_srgb });
         cl.draw(3, 0);
         cl.end_render_pass();
         cl.end_label();

@@ -81,7 +81,7 @@ impl Default for TextStyle {
             font_id: 0,
             font_size: 1.0,
             font_style: FontStyle::Normal,
-            color: Color::grayscale(1.0),
+            color: Color::WHITE,
         }
     }
 }

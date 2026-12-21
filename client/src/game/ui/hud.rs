@@ -95,7 +95,7 @@ fn crosshair_overlay(ctx: &mut UIScopeContext) {
 
 fn hotbar_slot(local_id: &str, ctx: &mut UIScopeContext, idx: u32, slot: HotbarSlotInfo, is_selected: bool) {
     let border_color = if is_selected {
-        Color::rgb(1.0, 0.90, 0.45).with_alpha(0.95)
+        Color::from_srgb(1.0, 0.90, 0.45).with_alpha(0.95)
     } else {
         Color::WHITE.with_alpha(0.18)
     };
@@ -119,9 +119,9 @@ fn hotbar_slot(local_id: &str, ctx: &mut UIScopeContext, idx: u32, slot: HotbarS
             .corner_radius(10.0),
         move |ctx, (slot, is_selected)| {
             let card_bg = if is_selected {
-                Color::new(0.14, 0.17, 0.15, 0.94)
+                Color::from_srgba(0.14, 0.17, 0.15, 0.94)
             } else {
-                Color::new(0.05, 0.06, 0.07, 0.84)
+                Color::from_srgba(0.05, 0.06, 0.07, 0.84)
             };
 
             container(
@@ -145,9 +145,9 @@ fn hotbar_slot(local_id: &str, ctx: &mut UIScopeContext, idx: u32, slot: HotbarS
                             .callbacks(ui_callbacks().interaction(false)),
                         move |ctx, (slot, is_selected)| {
                             let key_color = if is_selected {
-                                Color::rgb(1.0, 0.92, 0.55)
+                                Color::from_srgb(1.0, 0.92, 0.55)
                             } else {
-                                Color::grayscale(0.62)
+                                Color::from_srgb_gray(0.62)
                             };
                             ui_text(
                                 make_static_id!(),
@@ -180,7 +180,7 @@ fn hotbar_slot(local_id: &str, ctx: &mut UIScopeContext, idx: u32, slot: HotbarS
                     let label_color = if is_selected {
                         Color::WHITE
                     } else {
-                        Color::grayscale(0.72)
+                        Color::from_srgb_gray(0.72)
                     };
                     ui_text(
                         make_static_id!(),
@@ -276,9 +276,9 @@ fn health_satiety_panel(local_id: &str, ctx: &mut UIScopeContext) {
                     .corner_radius(10.0),
                 |ctx, (hp_pct, food_pct)| {
                     let hp_color = if hp_pct <= 35 {
-                        Color::rgb(1.0, 0.42, 0.42)
+                        Color::from_srgb(1.0, 0.42, 0.42)
                     } else {
-                        Color::rgb(0.96, 0.86, 0.86)
+                        Color::from_srgb(0.96, 0.86, 0.86)
                     };
                     ui_text(
                         make_static_id!(),
@@ -296,7 +296,7 @@ fn health_satiety_panel(local_id: &str, ctx: &mut UIScopeContext) {
                             .callbacks(ui_callbacks().interaction(false))
                             .style(
                                 TextStyle::new()
-                                    .with_color(Color::rgb(0.98, 0.86, 0.48))
+                                    .with_color(Color::from_srgb(0.98, 0.86, 0.48))
                                     .with_font_size(16.0),
                             )
                             .wrap(false),
@@ -320,7 +320,7 @@ pub fn hud_overlay(ctx: &mut UIScopeContext) {
 
     let color_filter = if player_dead {
         // death
-        Color::new(0.0, 0.0, 0.0, 0.9)
+        Color::BLACK.with_alpha(0.9)
     } else {
         Color::TRANSPARENT
     };
@@ -362,7 +362,7 @@ pub fn hud_overlay(ctx: &mut UIScopeContext) {
                                 .layout(UILayoutC::row().with_align(CrossAlign::Center))
                                 .style(
                                     TextStyle::new()
-                                        .with_color(Color::rgb(0.92, 0.22, 0.22))
+                                        .with_color(Color::from_srgb(0.92, 0.22, 0.22))
                                         .with_font_size(56.0),
                                 )
                                 .wrap(false),
@@ -375,7 +375,7 @@ pub fn hud_overlay(ctx: &mut UIScopeContext) {
                                 .layout(UILayoutC::row().with_align(CrossAlign::Center))
                                 .style(
                                     TextStyle::new()
-                                        .with_color(Color::grayscale(0.75))
+                                        .with_color(Color::from_srgb_gray(0.75))
                                         .with_font_size(20.0),
                                 )
                                 .wrap(false),

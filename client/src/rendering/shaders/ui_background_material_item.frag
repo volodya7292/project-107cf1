@@ -36,7 +36,7 @@ void main() {
     float dist = length(center);
     float density = max(0, 1 - dist);
     float noise = 0.5 + 0.5 * simplexPerlin2D(vs_in.texCoord * 6.0);
-    noise = pow(noise, 2.2); // inverse gamma correction for srgb-blending
+    noise = pow(noise, 2.2); // contrast curve for softer noise falloff
 
     col.a *= mix(noise, 1.0, pow(density, 1.5));
     col.a *= pow(density, 0.3);

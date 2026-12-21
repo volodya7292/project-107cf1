@@ -17,9 +17,9 @@ impl<T: Copy + Add<Output = Self> + Sub + Mul<f32, Output = Self>> Interpolatabl
 
 impl Interpolatable for Color {
     fn interpolate(a: Self, b: Self, f: f32) -> Self {
-        Color::from(Interpolatable::interpolate(
-            a.into_raw_linear(),
-            b.into_raw_linear(),
+        Color::from_linear_vec4(Interpolatable::interpolate(
+            a.to_raw_linear(),
+            b.to_raw_linear(),
             f,
         ))
     }
@@ -177,5 +177,33 @@ impl<T: Interpolatable> From<T> for TransitionTarget<T> {
 impl<T: Interpolatable> From<T> for AnimatedValue<T> {
     fn from(value: T) -> Self {
         Self::immediate(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_interpolation_does_not_double_linearize_or_drift() {
+        let a = Color::from_srgb(0.5, 0.25, 0.75);
+        let b = Color::from_srgb(0.9, 0.6, 0.2);
+
+        assert_eq!(Color::interpolate(a, b, 0.0), a);
+        assert_eq!(Color::interpolate(a, b, 1.0), b);
+
+        let mid = Color::interpolate(a, b, 0.5);
+        let expected = (a.to_raw_linear() + b.to_raw_linear()) * 0.5;
+        for i in 0..4 {
+            assert!((mid.to_raw_linear()[i] - expected[i]).abs() < 1e-6);
+        }
+
+        // Retargeting back and forth must land on the exact target with no gamma drift
+        let mut anim = AnimatedValue::immediate(a);
+        anim.retarget(TransitionTarget::new(b, 0.2));
+        anim.advance(0.1);
+        anim.retarget(TransitionTarget::new(a, 0.2));
+        anim.advance(0.2);
+        assert_eq!(*anim.current(), a);
     }
 }

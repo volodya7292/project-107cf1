@@ -30,14 +30,11 @@ pub fn fancy_button(
             let text_color2 = text_color.state();
             let on_cursor_enter = Arc::new(move |_: &EntityId, _: &EngineContext| {
                 const MUL_FACTOR: f32 = 3.0;
-                let mut active_color = curr_text_color.into_raw_linear();
-                active_color.x *= MUL_FACTOR;
-                active_color.y *= MUL_FACTOR;
-                active_color.z *= MUL_FACTOR;
+                let active_color = curr_text_color.with_brightness(MUL_FACTOR);
 
                 text_color2.update_with(move |prev| {
                     let mut new = *prev;
-                    new.retarget(TransitionTarget::new(active_color.into(), 0.2));
+                    new.retarget(TransitionTarget::new(active_color, 0.2));
                     new
                 });
             });
