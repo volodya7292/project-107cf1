@@ -67,18 +67,22 @@ const float CUMULUS_MAX_DISTS[CUMULUS_LAYERS] = float[](float(CUMULUS_MAX_DIST_0
 #define CLOUD_DECK_MAX_DIST 4000.0
 /// Most cumulus cells a ray passes in a layer
 #define CUMULUS_MAX_CELLS 20
-/// How much faster than the haze hides the clouds' colors it dissolves them into the sky
+/// How much faster than the haze hides the clouds' colors it dissolves them into the sky (used in `post_sky.frag`)
 #define CLOUD_HAZE_FADE 2.5
+/// Haze depth below which clouds stay fully opaque before dissolving into the distant sky
+#define CLOUD_HAZE_FADE_START 0.35
 /// Depth of the haze from which it has dissolved the clouds to less than a hundredth
-#define CLOUD_HAZE_HIDDEN (4.6 / CLOUD_HAZE_FADE)
+#define CLOUD_HAZE_HIDDEN (CLOUD_HAZE_FADE_START + 4.6 / CLOUD_HAZE_FADE)
 /// Clouds smaller than this many pixels (in radius) fade out
 #define CUMULUS_MIN_PIXELS 3.0
 /// Height above the flat bases up to which the direct light fades out, in radii
 #define CUMULUS_BASE_EDGE 0.3
 /// Radius of the rounded edge between the flat bases and the puffs, in radii
 #define CUMULUS_BASE_ROUNDING 0.12
-/// Most steps along a ray through the part of the puffs that is cut away at that edge
-#define CUMULUS_ROUNDING_STEPS 8
+/// Most sphere-tracing steps through the billowed shell of a cumulus cloud
+#define CUMULUS_MARCH_STEPS 48
+/// Binary refinement steps once the ray enters the displaced cumulus surface
+#define CUMULUS_REFINE_STEPS 4
 /// The billows on the puffs bulge at most this many radii out of them
 #define CUMULUS_BILLOW_REACH 0.14
 
@@ -148,11 +152,29 @@ vec4 cloudDeckLayer(vec3 camWorld, vec3 rayDir, float tMin, float tMax, float pi
     return vec4(color * alpha, alpha);
 }
 
-/// Distance from `p` to cloud `index` of the table with the edges between its puffs and its flat
-/// base rounded off with the radius `rounding`. `normal`: of the surface nearest to `p`.
-float cumulusRounded(uint index, vec3 p, float rounding, out vec3 normal) {
+/// Signed distance from `p` to cloud `index` of the table with the edges between its puffs and
+/// its flat base rounded off with the radius `rounding`.
+float cumulusBaseDistance(uint index, vec3 p, float rounding) {
     float base = tableClouds[index].boxMin.y;
     float nearest = 1e30;
+    for (int i = 0; i < CLOUD_TABLE_SPHERES; i++) {
+        vec4 s = tableClouds[index].spheres[i];
+        vec2 inside = vec2(length(p - s.xyz) - s.w, base - p.y) + rounding;
+        vec2 outside = max(inside, vec2(0.0));
+        float d = length(outside) + min(max(inside.x, inside.y), 0.0) - rounding;
+        nearest = min(nearest, d);
+    }
+    return nearest;
+}
+
+/// Outward normal and puff-crease factor at `p` on the rounded base shape of cloud `index`.
+void cumulusBaseNormalAndCrease(uint index, vec3 p, float rounding, out vec3 normal, out float crease) {
+    float base = tableClouds[index].boxMin.y;
+    float R = tableClouds[index].boxMin.w;
+    float d1 = 1e30;
+    float d2 = 1e30;
+    vec3 n1 = vec3(0.0, 1.0, 0.0);
+    vec3 n2 = vec3(0.0, 1.0, 0.0);
     for (int i = 0; i < CLOUD_TABLE_SPHERES; i++) {
         vec4 s = tableClouds[index].spheres[i];
         vec3 toP = p - s.xyz;
@@ -161,33 +183,79 @@ float cumulusRounded(uint index, vec3 p, float rounding, out vec3 normal) {
         vec2 inside = vec2(len - s.w, base - p.y) + rounding;
         vec2 outside = max(inside, vec2(0.0));
         float d = length(outside) + min(max(inside.x, inside.y), 0.0) - rounding;
-        if (d < nearest) {
-            nearest = d;
-            vec2 weights = outside.x + outside.y > 0.0 ? outside : vec2(inside.x > inside.y, inside.x <= inside.y);
-            normal = weights.x * toP / max(len, 1e-4) + weights.y * vec3(0.0, -1.0, 0.0);
+        vec2 weights = outside.x + outside.y > 0.0
+            ? outside
+            : vec2(inside.x > inside.y, inside.x <= inside.y);
+        vec3 n = normalize(weights.x * toP / max(len, 1e-4) + weights.y * vec3(0.0, -1.0, 0.0));
+        if (d < d1) {
+            d2 = d1;
+            n2 = n1;
+            d1 = d;
+            n1 = n;
+        } else if (d < d2) {
+            d2 = d;
+            n2 = n;
         }
     }
-    normal = normalize(normal);
-    return nearest;
+    // Smooth the normal and darken the crease where two puffs meet, away from the flat base
+    float baseMask = smoothstep(0.0, rounding, p.y - base);
+    float w = baseMask * exp(-max(d2 - d1, 0.0) / (0.04 * R));
+    normal = normalize(n1 + w * n2);
+    crease = 1.0 - 0.85 * w;
 }
 
-/// How much of the direct light reaches `p` on cloud `index` of the table past its other spheres, softly.
-float cumulusSunlit(uint index, vec3 p, vec3 toLight) {
-    float lit = 1.0;
+/// Outward billow displacement (in blocks) at `p` on cloud `index`. Tapers smoothly to zero at
+/// the flat condensation base so the base stays flat within the cloud's box.
+float cumulusBillowDisp(uint index, vec3 p, float R, float base, float sizePixels) {
+    float baseFade = smoothstep(0.0, 0.25 * R, p.y - base);
+    if (baseFade <= 0.0) {
+        return 0.0;
+    }
+    vec3 q = (p - tableClouds[index].billowOrigin.xyz) / R;
+    float bulge = 0.1 * cloudBillow(q / 0.36).w;
+    if (sizePixels > 70.0) {
+        bulge += 0.032 * cloudBillow(q.zxy / 0.13).w;
+    }
+    return bulge * baseFade * R;
+}
+
+/// Direct light reaching `p` on cloud `index` past its other spheres (`lit`), and minimum
+/// normalized optical thickness through the cloud's spheres along `toLight` or `rayDir` (`tau`,
+/// in cloud radii) for backlighting and silver lining.
+void cumulusLightPath(uint index, vec3 p, vec3 toLight, vec3 rayDir, out float lit, out float tau) {
+    float R = tableClouds[index].boxMin.w;
+    lit = 1.0;
+    float depthLight = 0.0;
+    float depthView = 0.0;
     for (int i = 0; i < CLOUD_TABLE_SPHERES; i++) {
         vec4 s = tableClouds[index].spheres[i];
         vec3 oc = s.xyz - p;
+        float oc2 = dot(oc, oc);
+
         float tc = dot(oc, toLight);
+        float d2 = oc2 - tc * tc;
         if (tc > 0.0) {
-            float d = sqrt(max(dot(oc, oc) - tc * tc, 0.0));
+            float d = sqrt(max(d2, 0.0));
             lit = min(lit, smoothstep(0.55 * s.w, s.w, d));
         }
+        float h2 = s.w * s.w - d2;
+        if (h2 > 0.0) {
+            float h = sqrt(h2);
+            depthLight += max(tc + h, 0.0) - max(tc - h, 0.0);
+        }
+
+        float tv = dot(oc, rayDir);
+        float hv2 = s.w * s.w - (oc2 - tv * tv);
+        if (hv2 > 0.0) {
+            float hv = sqrt(hv2);
+            depthView += max(tv + hv, 0.0) - max(tv - hv, 0.0);
+        }
     }
-    return lit;
+    tau = min(depthLight, depthView) / R;
 }
 
 /// Painted look: white where the light falls, light blue-grey shade lit by the sky, darker creases
-/// between the puffs and flat bases, and a bright lining at the edges facing the sun.
+/// between the puffs and flat bases, and a bright silver lining at thin backlit edges.
 /// `n`: normal at `p` on cloud `index` of the table; `crease`: 0 in a crease, 1 away from them.
 vec3 shadeCumulus(uint index, vec3 p, vec3 n, vec3 rayDir, float crease) {
     vec3 toLight = info.light_dir.xyz;
@@ -199,9 +267,19 @@ vec3 shadeCumulus(uint index, vec3 p, vec3 n, vec3 rayDir, float crease) {
 
     // A soft, wide terminator, as in painted clouds
     float diffuse = smoothstep(-0.35, 0.8, dot(n, toLight));
-    float lit = cumulusSunlit(index, p, toLight) * smoothstep(-0.05, 0.1, toLight.y) * (1.0 - 0.8 * deck);
+    float sunVisibility = smoothstep(-0.05, 0.1, toLight.y) * (1.0 - 0.8 * deck);
+    float sunlit;
+    float tau;
+    cumulusLightPath(index, p, toLight, rayDir, sunlit, tau);
+    float lit = sunlit * sunVisibility;
     // The base is in the shade of the cloud, and the flanks pass over into it
     lit *= smoothstep(0.0, CUMULUS_BASE_EDGE * R, p.y - base);
+
+    // Thin silhouette edges transmit forward-scattered sunlight even when the cloud body itself
+    // is backlit; thick cores directly in front of the sun read deeper in contrast.
+    float thinEdge = exp(-3.8 * tau);
+    float sunCos = max(dot(rayDir, toLight), 0.0);
+    float backlit = pow(sunCos, 4.0) * sunVisibility;
 
     // Sky light from above, more of it on the high parts; the shade leans to blue, which sets off
     // the white. Light scattered inside the cloud keeps the shade bright.
@@ -209,13 +287,18 @@ vec3 shadeCumulus(uint index, vec3 p, vec3 n, vec3 rayDir, float crease) {
     float height = clamp((p.y - base) / (top - base), 0.0, 1.0);
     vec3 shade = info.cloud_light.rgb * vec3(0.86, 1.0, 1.1) * (mix(0.8, 1.15, up) * mix(0.8, 1.0, sqrt(height)))
         + directLight * (0.15 * lit);
+    shade *= 1.0 - 0.25 * (1.0 - thinEdge) * backlit;
 
     vec3 color = shade * mix(0.7, 1.0, crease) + directLight * (1.4 * diffuse * lit * mix(0.85, 1.0, crease));
 
-    // Thin edges glow when the sun is behind them
-    float sunward = pow(max(dot(rayDir, toLight), 0.0), 6.0);
-    float rim = pow(1.0 - abs(dot(n, rayDir)), 3.0);
-    color += directLight * rim * (0.04 + 1.5 * sunward) * lit;
+    // Silver lining: forward scattering through thin outer cloud edges facing the sun, plus a
+    // subtle sunlit rim elsewhere
+    float forward = 0.55 * pow(sunCos, 6.0) + 2.8 * pow(sunCos, 24.0);
+    float rim = pow(1.0 - abs(dot(n, rayDir)), 2.0);
+    color += directLight * (
+        thinEdge * forward * mix(0.35, 1.0, rim) * sunVisibility
+        + 0.04 * rim * lit
+    );
 
     // Rain clouds are grey and storm clouds dark, most at their bases
     color *= 1.0 - info.clouds.y * mix(0.75, 0.45, smoothstep(base, base + R, p.y));
@@ -293,130 +376,122 @@ vec4 cumulusClouds(int layer, vec3 o, vec3 rayDir, float tMin, float tMax, float
             float R = boxMin.w;
             float sizePixels = R / (max(tEnter, 1.0) * pixelAngle);
             if (tEnter < tExit && sizePixels > CUMULUS_MIN_PIXELS) {
-                // The first sphere the ray enters above the base and the one behind it, or the
-                // sphere it passes closest
-                float tHit = 1e30;
-                float tSecond = 1e30;
-                int first = 0;
-                int second = 0;
-                float miss = 1e30;
-                float tMiss = tEnter;
-                int nearest = 0;
+                bool hasBillows = sizePixels > 20.0;
+                float reach = hasBillows ? CUMULUS_BILLOW_REACH * R : 0.0;
+                float aaPad = max(0.008 * R, 2.0 * tEnter * pixelAngle);
+
+                // Tight ray interval across the inflated spheres (including billow reach + AA edge)
+                float tStart = 1e30;
+                float tEnd = -1e30;
                 for (int s = 0; s < CLOUD_TABLE_SPHERES; s++) {
                     vec4 sphere = tableClouds[index].spheres[s];
+                    float rad = sphere.w + reach + aaPad;
                     vec3 oc = sphere.xyz - o;
                     float tc = dot(oc, rayDir);
-                    float h2 = sphere.w * sphere.w - (dot(oc, oc) - tc * tc);
-                    float h = sqrt(max(h2, 0.0));
-                    float enter = max(tc - h, tEnter);
-                    if (h2 > 0.0 && enter < min(tc + h, tExit)) {
-                        if (enter < tHit) {
-                            tSecond = tHit;
-                            second = first;
-                            tHit = enter;
-                            first = s;
-                        } else if (enter < tSecond) {
-                            tSecond = enter;
-                            second = s;
-                        }
-                    } else {
-                        float tNear = clamp(tc, tEnter, tExit);
-                        float m = length(oc - rayDir * tNear) - sphere.w;
-                        if (m < miss) {
-                            miss = m;
-                            tMiss = tNear;
-                            nearest = s;
+                    float h2 = rad * rad - (dot(oc, oc) - tc * tc);
+                    if (h2 > 0.0) {
+                        float h = sqrt(h2);
+                        float enter = max(tc - h, tEnter);
+                        float exit = min(tc + h, tExit);
+                        if (enter < exit) {
+                            tStart = min(tStart, enter);
+                            tEnd = max(tEnd, exit);
                         }
                     }
                 }
 
-                // The point on the surface the ray meets, or passes closest
-                vec3 normal;
-                float crease = 1.0;
-                bool hit = tHit < 1e30;
-                if (hit) {
-                    vec4 sphere = tableClouds[index].spheres[first];
-                    vec3 p = o + rayDir * tHit;
-                    bool onBase = tHit <= tEnter;
-                    normal = onBase ? vec3(0.0, -1.0, 0.0) : (p - sphere.xyz) / sphere.w;
-                    // A sphere the ray enters just behind rounds the normal off towards its own,
-                    // and darkens the crease between them
-                    float w = onBase ? 0.0 : exp(-(tSecond - tHit) / (0.05 * R));
-                    if (w > 0.01) {
-                        sphere = tableClouds[index].spheres[second];
-                        normal = normalize(normal + w * (o + rayDir * tSecond - sphere.xyz) / sphere.w);
-                        crease = 1.0 - w;
-                    }
-                    miss = 0.0;
-
-                    // Near the base, the edge between it and the puffs is rounded off: the ray goes
-                    // on through the part of the puffs that is cut away there
+                if (tStart < tEnd) {
                     float rounding = CUMULUS_BASE_ROUNDING * R;
-                    if (p.y - boxMin.y < 2.0 * rounding) {
-                        vec3 rounded;
-                        float d = cumulusRounded(index, p, rounding, rounded);
-                        if (d > 0.002 * R) {
-                            float t = tHit;
-                            miss = d;
-                            for (int step = 0; step < CUMULUS_ROUNDING_STEPS && d > 0.002 * R && t < tExit; step++) {
-                                t += d;
-                                d = cumulusRounded(index, o + rayDir * t, rounding, rounded);
-                                if (d < miss) {
-                                    miss = d;
-                                    tHit = t;
-                                }
-                            }
-                            hit = d <= 0.002 * R;
-                            miss = hit ? 0.0 : miss;
-                            crease = 1.0;
-                        }
-                        // The normal of the rounded surface, also beside the edge: it changes
-                        // without a step there
-                        normal = rounded;
-                    }
-                } else {
-                    tHit = tMiss;
-                    normal = normalize(o + rayDir * tMiss - tableClouds[index].spheres[nearest].xyz);
-                }
-                vec3 pHit = o + rayDir * tHit - normal * miss;
+                    float stepFactor = sizePixels > 70.0 ? 0.48 : (hasBillows ? 0.58 : 1.0);
+                    float t = tStart;
+                    float tPrev = tStart;
+                    float minF = 1e30;
+                    float tBest = tStart;
+                    bool hit = false;
 
-                // Billows on the puffs: domes that bulge out of the outline and are shaded as bumps.
-                // Billows of a few pixels would only flicker.
-                float bulge = 0.0;
-                if (sizePixels > 20.0 && miss < CUMULUS_BILLOW_REACH * R) {
-                    vec3 q = (pHit - tableClouds[index].billowOrigin.xyz) / R;
-                    vec4 billow = cloudBillow(q / 0.36);
-                    vec3 slope = billow.xyz * (0.1 / 0.36);
-                    bulge = 0.1 * billow.w;
-                    float inCrease = smoothstep(0.0, 0.45, billow.w);
-                    if (sizePixels > 70.0) {
-                        // Turned, so the cells of the octaves do not line up
-                        billow = cloudBillow(q.zxy / 0.13);
-                        slope += billow.yzx * (0.032 / 0.13);
-                        bulge += 0.032 * billow.w;
-                        inCrease *= mix(0.6, 1.0, smoothstep(0.0, 0.45, billow.w));
+                    // Sphere-trace the actual 3D surface F(p) = dBase(p) - bulge(p) = 0
+                    for (int step = 0; step < CUMULUS_MARCH_STEPS && t <= tEnd; step++) {
+                        float minStep = max(0.003 * R, 0.6 * t * pixelAngle);
+                        vec3 p = o + rayDir * t;
+                        float dBase = cumulusBaseDistance(index, p, rounding);
+                        if (hasBillows && dBase > reach + minStep) {
+                            // Outside the billow shell: skip straight into it without touching minF
+                            tPrev = t;
+                            t += max(dBase - reach, 2.0 * minStep);
+                            continue;
+                        }
+                        float disp = hasBillows ? cumulusBillowDisp(index, p, R, boxMin.y, sizePixels) : 0.0;
+                        float f = dBase - disp;
+                        if (f <= 0.0) {
+                            hit = true;
+                            // Refine the sign change to sub-pixel precision
+                            if (step > 0 && t > tPrev) {
+                                float lo = tPrev;
+                                float hi = t;
+                                for (int r = 0; r < CUMULUS_REFINE_STEPS; r++) {
+                                    float mid = 0.5 * (lo + hi);
+                                    vec3 pm = o + rayDir * mid;
+                                    float fm = cumulusBaseDistance(index, pm, rounding)
+                                        - (hasBillows ? cumulusBillowDisp(index, pm, R, boxMin.y, sizePixels) : 0.0);
+                                    if (fm <= 0.0) {
+                                        hi = mid;
+                                    } else {
+                                        lo = mid;
+                                    }
+                                }
+                                tBest = 0.5 * (lo + hi);
+                            } else {
+                                tBest = t;
+                            }
+                            minF = 0.0;
+                            break;
+                        }
+                        if (f < minF) {
+                            minF = f;
+                            tBest = t;
+                        }
+                        tPrev = t;
+                        t += max(f * stepFactor, minStep);
                     }
-                    normal = normalize(normal - (slope - normal * dot(slope, normal)));
-                    crease *= mix(0.35, 1.0, inCrease);
-                }
-                // A soft edge of a pixel or two where the ray passes by
-                float alpha = hit
-                    ? 1.0
-                    : smoothstep(max(0.012 * R, 1.5 * tHit * pixelAngle), 0.0, miss - bulge * R);
-                // Faded out before the farthest clouds drawn, and while they shrink to a few pixels
-                alpha *= 1.0 - smoothstep(0.75, 1.0, tHit / maxDist);
-                alpha *= smoothstep(CUMULUS_MIN_PIXELS, 2.0 * CUMULUS_MIN_PIXELS, R / (tHit * pixelAngle));
-                if (alpha > 0.0) {
-                    vec3 color = shadeCumulus(index, pHit, normal, rayDir, crease);
-                    color *= 1.0 + CLOUD_GRAIN * cloudGrain(pHit, tHit * pixelAngle);
-                    // In the haze. `cloudsAlongRay` dissolves the clouds in it, all of a ray at once
-                    color = mix(info.horizon_color.rgb, color, hazeTransmittance(info.haze, rayDir.y, tHit));
-                    if (acc.a == 0.0) {
-                        tFirst = tHit;
-                    }
-                    acc += (1.0 - acc.a) * vec4(color * alpha, alpha);
-                    if (acc.a > 0.98) {
-                        break;
+
+                    float aaWidth = max(0.004 * R, 1.5 * tBest * pixelAngle);
+                    float alpha = hit ? 1.0 : smoothstep(aaWidth, 0.0, minF);
+                    // Faded out before the farthest clouds drawn, and while they shrink to a few pixels
+                    alpha *= 1.0 - smoothstep(0.75, 1.0, tBest / maxDist);
+                    alpha *= smoothstep(CUMULUS_MIN_PIXELS, 2.0 * CUMULUS_MIN_PIXELS, R / (tBest * pixelAngle));
+                    if (alpha > 0.0) {
+                        vec3 pHit = o + rayDir * tBest;
+                        vec3 normal;
+                        float crease;
+                        cumulusBaseNormalAndCrease(index, pHit, rounding, normal, crease);
+
+                        // Billow surface shading (bumps and creases) on the actual 3D surface
+                        if (hasBillows) {
+                            vec3 q = (pHit - tableClouds[index].billowOrigin.xyz) / R;
+                            vec4 billow = cloudBillow(q / 0.36);
+                            vec3 slope = billow.xyz * (0.1 / 0.36);
+                            float inCrease = smoothstep(0.0, 0.45, billow.w);
+                            if (sizePixels > 70.0) {
+                                // Turned, so the cells of the octaves do not line up
+                                billow = cloudBillow(q.zxy / 0.13);
+                                slope += billow.yzx * (0.032 / 0.13);
+                                inCrease *= mix(0.6, 1.0, smoothstep(0.0, 0.45, billow.w));
+                            }
+                            normal = normalize(normal - (slope - normal * dot(slope, normal)));
+                            crease *= mix(0.35, 1.0, inCrease);
+                        }
+
+                        vec3 color = shadeCumulus(index, pHit, normal, rayDir, crease);
+                        color *= 1.0 + CLOUD_GRAIN * cloudGrain(pHit, tBest * pixelAngle);
+                        // In the haze: `post_sky.frag` dissolves far hazy clouds after sun occlusion
+                        color = mix(info.horizon_color.rgb, color, hazeTransmittance(info.haze, rayDir.y, tBest));
+                        if (acc.a == 0.0) {
+                            tFirst = tBest;
+                        }
+                        acc += (1.0 - acc.a) * vec4(color * alpha, alpha);
+                        if (acc.a > 0.98) {
+                            break;
+                        }
                     }
                 }
             }
@@ -463,11 +538,8 @@ vec4 cloudsAlongRay(vec3 camWorld, vec3 rayDir, float tMin, float tMax, float pi
         tCumulus = min(tCumulus, start);
         cumulus += (1.0 - cumulus.a) * farther;
     }
-    // The haze dissolves them: far clouds low above the horizon disappear like the terrain in its
-    // fog, instead of standing out white behind it. All clouds of the ray dissolve as much as the
-    // first: a cloud hides the ones behind it, as long as it is seen itself.
-    cumulus *= exp(-CLOUD_HAZE_FADE * hazeDepth(info.haze, rayDir.y, tCumulus));
-
+    // Keep the clouds' true opacity here; `post_sky.frag` uses it to occlude the sun, moon and
+    // god rays before dissolving far hazy clouds into the horizon sky.
     float tDeck;
     vec4 deck = cloudDeckLayer(camWorld, rayDir, tMin, min(tMax, CLOUD_DECK_MAX_DIST), pixelAngle, tDeck);
     tFirst = min(tCumulus, tDeck);

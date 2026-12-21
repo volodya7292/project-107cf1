@@ -26,6 +26,10 @@ layout(binding = 6) uniform sampler2D cloudDistanceImage;
 
 /// Saturation of the sky at the zenith relative to the scattered light
 #define SKY_SATURATION 1.35
+/// Matches `post_clouds.frag`: distant hazy clouds dissolve into the horizon sky without letting
+/// the sun or moon shine through opaque clouds
+#define CLOUD_HAZE_FADE 2.5
+#define CLOUD_HAZE_FADE_START 0.35
 
 /// The sky along the upward `rayDir`: a gradient from the horizon, which differs towards the sun
 /// and away from it, to the zenith. The colors come from the scattering model on the CPU.
@@ -132,9 +136,10 @@ void main() {
         if (rayDir.y >= 0.0) {
             vec3 skyCol = skyGradient(rayDir, sunDir) + info.night_sky.rgb;
 
-            // Solid geometry in front of the sun blocks the direct solar disc while still receiving
-            // atmospheric fog; once fully behind fog (backAlbedo.a == 0), the sky is unobscured.
-            float sunOcclusion = backDepth > 0.0 ? clamp(backAlbedo.a * 4.0, 0.0, 1.0) : 0.0;
+            // Solid geometry and clouds in front of the sun block the direct solar disc while still
+            // receiving atmospheric fog; once fully behind fog (backAlbedo.a == 0), the sky is unobscured.
+            float terrainOcclusion = backDepth > 0.0 ? clamp(backAlbedo.a * 4.0, 0.0, 1.0) : 0.0;
+            float sunOcclusion = clamp(terrainOcclusion + skyCloud.a, 0.0, 1.0);
 
             // Crisp warm sun disc and soft solar corona
             float aboveHorizon = smoothstep(0.0, 0.04, rayDir.y);
@@ -160,8 +165,12 @@ void main() {
             skyCol = mix(skyCol, horizonColor, skyHaze);
 
             // Clouds in front of the sky, the sun and the moon (in the haze up to them), and
-            // lightning below them
-            skyCol = skyCol * (1.0 - skyCloud.a) + skyCloud.rgb;
+            // lightning below them. Far clouds low above the horizon dissolve into the sky haze
+            // after occluding the sun and moon discs above.
+            float cloudHaze = tCloud < CLOUD_NO_DISTANCE ? hazeDepth(info.haze, rayDir.y, tCloud) : 0.0;
+            float cloudVisibility = exp(-max(cloudHaze - CLOUD_HAZE_FADE_START, 0.0) * CLOUD_HAZE_FADE);
+            vec4 visibleCloud = skyCloud * cloudVisibility;
+            skyCol = skyCol * (1.0 - visibleCloud.a) + visibleCloud.rgb;
             skyColor = skyCol + lightningBolt(rayDir, pixelAngle) * (1.0 - skyHaze);
         } else {
             // Atmospheric mist below the horizon: continuous with `horizonColor` at rayDir.y = 0
