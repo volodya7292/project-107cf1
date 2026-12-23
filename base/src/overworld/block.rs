@@ -18,6 +18,7 @@ pub struct Block {
     can_pass_light: bool,
     light_attenuation: u8,
     can_pass_liquid: bool,
+    yields_to_wood: bool,
 }
 
 impl Default for Block {
@@ -31,6 +32,7 @@ impl Default for Block {
             can_pass_light: false,
             light_attenuation: 0,
             can_pass_liquid: false,
+            yields_to_wood: false,
         }
     }
 }
@@ -76,6 +78,11 @@ impl Block {
     pub fn can_pass_liquid(&self) -> bool {
         self.can_pass_liquid
     }
+
+    /// Whether world generation may put trunks and branches where the block is: leaves and plants.
+    pub fn yields_to_wood(&self) -> bool {
+        self.yields_to_wood
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -85,6 +92,7 @@ pub struct BlockBuilder {
     can_pass_light: bool,
     light_attenuation: u8,
     can_pass_liquid: bool,
+    yields_to_wood: bool,
     model_id: u16,
     event_handlers: EventHandlers,
 }
@@ -97,6 +105,7 @@ impl BlockBuilder {
             can_pass_light: false,
             light_attenuation: 0,
             can_pass_liquid: false,
+            yields_to_wood: false,
             model_id,
             event_handlers: Default::default(),
         }
@@ -133,6 +142,12 @@ impl BlockBuilder {
         self
     }
 
+    /// See [`Block::yields_to_wood`].
+    pub fn with_yields_to_wood(mut self, yields_to_wood: bool) -> Self {
+        self.yields_to_wood = yields_to_wood;
+        self
+    }
+
     pub fn build(self, registry: &Registry) -> Block {
         let mut occluder = Occluder::EMPTY;
 
@@ -151,6 +166,7 @@ impl BlockBuilder {
             can_pass_light: self.can_pass_light,
             light_attenuation: self.light_attenuation,
             can_pass_liquid: self.can_pass_liquid,
+            yields_to_wood: self.yields_to_wood,
         }
     }
 

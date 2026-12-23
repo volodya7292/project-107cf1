@@ -3,6 +3,7 @@
 #define ENGINE_VERTEX_SHADER
 #include "../../../engine/shaders/object3d.glsl"
 #include "liquid_wave.glsl"
+#include "wind.glsl"
 #include "shared_constants.h"
 
 layout(location = 0) in uvec4 inPack1;
@@ -28,18 +29,9 @@ layout(location = 0) out Output {
     vec3 sky_light;
 } vs_out;
 
-// Offset of a vertex moving in the wind: slow gusts travelling over the land plus a quick flutter
-// that differs per vertex, so loose quads bend instead of sliding. At most 0.1 blocks.
-vec3 windSway(vec3 p, float time) {
-    float gust = 0.5 + 0.5 * sin(0.11 * p.x + 0.07 * p.z + 0.6 * time);
-    vec3 flutter = vec3(
-        sin(1.9 * time + 1.3 * p.z + 0.7 * p.y),
-        sin(2.3 * time + 1.1 * p.x + 0.9 * p.z),
-        sin(1.6 * time + 1.5 * p.x + 0.6 * p.y)
-    );
-    vec3 lean = vec3(0.6, 0.0, 0.35) * sin(0.9 * time + 0.25 * p.x + 0.2 * p.z);
-    return (lean * 0.05 + flutter * vec3(0.03, 0.015, 0.03)) * (0.35 + 0.65 * gust);
-}
+// How much closer overlays are to the camera in the depth buffer, relative to their distance: far
+// more than the rounding of depths and far less than any distance between surfaces.
+#define OVERLAY_DEPTH_BIAS (1.0 / 16384.0)
 
 vec3 decodeLight(uint rawLight) {
     return vec3(
@@ -54,11 +46,12 @@ void main() {
     inPosition = inPosition / float(POSITION_STEPS_PER_BLOCK) - float(POSITION_MARGIN);
     vec3 inNormal = vec3(uvec3((inPack1[1] >> 8) & 0xffu, inPack1[1] & 0xffu, (inPack1[2] >> 24) & 0xffu));
     inNormal = inNormal / 254.0 * 2.0 - 1.0;
-    vec2 inTexUV = vec2(uvec2((inPack1[3] >> 16) & 0xffffu, inPack1[3] & 0xffffu));
+    bool inOverlay = (inPack1[3] >> 31) != 0u;
+    vec2 inTexUV = vec2(uvec2((inPack1[3] >> 16) & 0x7fffu, inPack1[3] & 0xffffu));
     inTexUV = inTexUV / float(TEX_UV_STEPS_PER_UNIT);
     uint inAO = (inPack1[2] >> 16) & 0xffu;
     uint inMaterialId = inPack1[2] & ((1u << MATERIAL_ID_BITS) - 1u);
-    uint inAOMode = (inPack1[2] >> MATERIAL_ID_BITS) & 7u;
+    uint inAOPlace = (inPack1[2] >> MATERIAL_ID_BITS) & 15u;
 
     // Light levels use 15 bits each; bit 15 marks vertices of waving liquid surfaces
     bool inWaving = ((inPack2 >> 15) & 1u) != 0u;
@@ -76,7 +69,10 @@ void main() {
         world_pos.y += liquidWaveHeight(wavePos, info.time, LIQUID_GEOMETRY_WAVES);
     }
     if (inSwaying) {
-        world_pos.xyz += windSway(world_pos.xyz, info.time);
+        vec3 windPos = world_pos.xyz + info.origin_offset.xyz + vec3(info.origin_block.xyz & 1023);
+        world_pos.xyz += inAOPlace == AO_PLACE_HEIGHT
+            ? plantSway(windPos, float(inAO) / 255.0 * float(PLANT_HEIGHT_RANGE), info.time)
+            : leafSway(windPos, info.time);
     }
 
     vs_out.tex_uv = inTexUV;
@@ -84,11 +80,11 @@ void main() {
     vs_out.world_pos = world_pos.xyz;
     vs_out.surface_normal = inNormal;
     vs_out.material_id = inMaterialId;
-    if ((inAOMode & 1u) != 0u) {
-        // AO levels of the 4 quad corners, blended in the pixel shader; bit 8 marks them
+    if (inAOPlace != 0u && inAOPlace != AO_PLACE_HEIGHT) {
+        // AO levels of the 4 face corners, blended in the pixel shader; bit 8 marks them
         vs_out.ao = 1.0;
         vs_out.ao_corners = inAO | 0x100u;
-        vs_out.ao_quad_uv = vec2(float(inAOMode >> 1 & 1u), float(inAOMode >> 2));
+        vs_out.ao_quad_uv = vec2(float((inAOPlace - 1u) % 3u), float((inAOPlace - 1u) / 3u)) * 0.5;
     } else {
         vs_out.ao = float(inAO) / 255.0;
         vs_out.ao_corners = 0u;
@@ -97,5 +93,12 @@ void main() {
     vs_out.light = light;
     vs_out.sky_light = skyLight;
 
-    writeOutput(info.camera.proj_view * world_pos);
+    mat4 projView = info.camera.proj_view;
+    vec4 clipPos = projView * world_pos;
+    // Only the depth of an overlay moves towards the camera: lifted off the quad below, it would
+    // leave a gap at its edges. Shadow maps (orthographic) need no order.
+    if (inOverlay && isPerspective(projView)) {
+        clipPos.z *= 1.0 + OVERLAY_DEPTH_BIAS;
+    }
+    writeOutput(clipPos);
 }

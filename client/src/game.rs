@@ -35,7 +35,7 @@ use base::overworld::position::BlockPos;
 use base::overworld::raw_cluster::{BlockDataImpl, LightType};
 use base::overworld::{DAY_LENGTH_TICKS, Overworld, OverworldOrchestrator, OverworldState};
 use base::physics::aabb::AABB;
-use base::physics::{G_ACCEL, MOTION_EPSILON, calc_acceleration, calc_force};
+use base::physics::{G_ACCEL, MOTION_EPSILON, STEP_HEIGHTS, calc_acceleration, calc_force};
 use common::glm::{DVec3, I64Vec3, Vec2, Vec3};
 use common::lrc::{Lrc, LrcExtSized, OwnedRefMut};
 use common::parking_lot::Mutex;
@@ -237,6 +237,11 @@ const JUMP_VELOCITY: f32 = 8.7;
 const COYOTE_TIME: f64 = 0.11;
 const JUMP_BUFFER_TIME: f64 = 0.12;
 const CROUCH_EYE_DROP: f64 = 0.25;
+/// How fast the eyes catch up after a step up, as the rate of an exponential decay per second.
+const STEP_SMOOTHING: f64 = 14.0;
+/// How far the eyes can fall behind. Without a limit, the quick steps of a steep slope add up until
+/// the eyes are at the feet.
+const MAX_STEP_LAG: f64 = STEP_HEIGHTS[STEP_HEIGHTS.len() - 1];
 const WATER_GRAVITY: f32 = -4.5;
 const WATER_TERMINAL_VEL: f32 = -2.5;
 const WATER_SWIM_UP_VEL: f32 = 4.2;
@@ -273,7 +278,7 @@ fn has_ground_support(overworld: &Overworld, pos: DVec3, player_aabb: &AABB) -> 
                 let block = reg.get_block(entry.block_id()).unwrap();
                 if let Some(model) = reg.get_block_model(block.model_id()) {
                     let offset: DVec3 = glm::convert(bpos.0);
-                    for block_aabb in model.aabbs() {
+                    for block_aabb in model.collision_boxes(&entry) {
                         if block_aabb.translate(&offset).collides_with(&probe_aabb) {
                             return true;
                         }
@@ -824,6 +829,7 @@ impl MainApp {
             jump_buffer_timer: 0.0,
             crouch_offset: 0.0,
             landing_dip_offset: 0.0,
+            step_offset: 0.0,
             current_fov_y: self.settings.fov_y,
             look_at_block: None,
             block_set_cooldown: 0.0,
@@ -865,13 +871,12 @@ impl MainApp {
         let state = self.game_state.as_ref()?.lock();
         let (pos, _) = state.look_at_block?;
         let registry = self.main_registry.registry();
-        let block_id = state.overworld.access().get_block(&pos)?.block_id();
-        let block = registry.get_block(block_id)?;
+        let mut access = state.overworld.access();
+        let data = access.get_block(&pos)?;
+        let block = registry.get_block(data.block_id())?;
         let bounds = registry
             .get_block_model(block.model_id())?
-            .aabbs()
-            .iter()
-            .copied()
+            .collision_boxes(&data)
             .reduce(|a, b| a.combine(&b))
             .unwrap_or_else(AABB::block);
         Some((pos, bounds))
@@ -934,6 +939,7 @@ impl MainApp {
         game_state.jump_buffer_timer = 0.0;
         game_state.crouch_offset = 0.0;
         game_state.landing_dip_offset = 0.0;
+        game_state.step_offset = 0.0;
 
         game_state.overworld.interface().update_persisted_state(&|state| {
             state.update_player_state(|p_state| {
@@ -1552,10 +1558,18 @@ impl MainApp {
                 }
             }
 
-            let new_pos =
+            let new_pos = if was_grounded {
+                let (new_pos, step) =
+                    curr_state
+                        .overworld
+                        .walk(prev_pos, motion_delta, &curr_state.player_aabb);
+                curr_state.step_offset = (curr_state.step_offset - step).max(-MAX_STEP_LAG);
+                new_pos
+            } else {
                 curr_state
                     .overworld
-                    .try_resolve_collisions(prev_pos, motion_delta, &curr_state.player_aabb);
+                    .try_resolve_collisions(prev_pos, motion_delta, &curr_state.player_aabb)
+            };
 
             let expected_y = prev_pos.y + motion_delta.y;
             let hit_ground = motion_delta.y < 0.0
@@ -1610,6 +1624,11 @@ impl MainApp {
             curr_state.landing_dip_offset = 0.0;
         }
 
+        curr_state.step_offset *= (-STEP_SMOOTHING * dt).exp();
+        if curr_state.step_offset.abs() < 1e-4 {
+            curr_state.step_offset = 0.0;
+        }
+
         // Head bobbing (only on ground, walking, not crouching/water/noclip, when enabled)
         let horiz_speed = curr_state.walk_velocity.xz().magnitude() as f64;
         let should_bob = self.settings.head_bobbing_enabled
@@ -1636,7 +1655,11 @@ impl MainApp {
         }
 
         let eye_offset = PLAYER_CAMERA_OFFSET
-            + DVec3::new(0.0, curr_state.crouch_offset + curr_state.landing_dip_offset, 0.0);
+            + DVec3::new(
+                0.0,
+                curr_state.crouch_offset + curr_state.landing_dip_offset + curr_state.step_offset,
+                0.0,
+            );
         let bobbing_offset: DVec3 = glm::convert(curr_state.bobbing_offset);
 
         // Apply camera position & look-at raycast (5.0 block reach)
@@ -2027,6 +2050,8 @@ struct GameProcessState {
     jump_buffer_timer: f64,
     crouch_offset: f64,
     landing_dip_offset: f64,
+    /// How far the eyes are still below the player after a step up; evens out the jump in height.
+    step_offset: f64,
     current_fov_y: f32,
     look_at_block: Option<(BlockPos, Facing)>,
     curr_block: AnyBlockState,

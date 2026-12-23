@@ -1,14 +1,14 @@
 use crate::rendering::item_visuals::ItemVisuals;
 use crate::rendering::texture_material::{Opacity, TextureMaterial};
 use crate::rendering::textured_block_model::{
-    QuadMaterial, QuadTexUV, TexturedBlockModel, TexturedBranch, TexturedPresets,
+    QuadMaterial, QuadTexUV, TexturedBlockModel, TexturedFoliage, TexturedGround, TexturedPlant,
 };
 use crate::rendering::ui::backgrounds;
 use crate::rendering::ui::image::ImageSource;
 use crate::resource_mapping::ResourceMapping;
 use base::main_registry::MainRegistry;
 use base::overworld::facing::Facing;
-use base::procedural_texture::TEXELS_PER_BLOCK;
+use base::procedural_texture::TextureRecipe;
 use base::registry::Registry;
 use common::glm::Vec4;
 use common::resource_file::BufferedResourceReader;
@@ -20,6 +20,26 @@ use std::sync::Arc;
 /// Atlas resolution of generated block textures; their pixel grid is upscaled to it.
 const GENERATED_TEXTURE_SIZE: u32 = 256;
 
+/// Registers the texture of `recipe` and its material. Returns the material and whether the texture
+/// has holes; `finish` sets what else the material needs, given whether it has holes.
+fn register_recipe(
+    map: &mut ResourceMapping,
+    recipe: &TextureRecipe,
+    seed: u64,
+    finish: impl FnOnce(TextureMaterial, bool) -> TextureMaterial,
+) -> (u16, bool) {
+    let image = recipe.render(seed).upscaled(GENERATED_TEXTURE_SIZE);
+    let cutout = image.has_transparency();
+    let texture = map.register_generated_texture(TextureAtlasType::ALBEDO, image.size, image.rgba, cutout);
+    let material = TextureMaterial::new(MatComponent::Texture(texture))
+        .with_uv_mapped(true)
+        .with_opacity(if cutout { Opacity::Cutout } else { Opacity::Opaque })
+        .with_pixel_grid(recipe.resolution())
+        .with_sparkle(recipe.sparkles())
+        .with_orientation(recipe.orientation());
+    (map.register_material(finish(material, cutout)), cutout)
+}
+
 /// Builds textures, materials and textured models for every block with a registered appearance.
 fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
     for (block_id, appearance) in reg.block_appearances() {
@@ -28,29 +48,32 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
             .get_block_model(block.model_id())
             .expect("a block with an appearance needs a model");
 
+        let seed = |texture: usize| (block_id as u64) << 8 | texture as u64;
         let mut has_holes = false;
         let materials: Vec<u16> = appearance
             .textures()
             .iter()
             .enumerate()
             .map(|(i, recipe)| {
-                let seed = (block_id as u64) << 8 | i as u64;
-                let image = recipe.render(seed).upscaled(GENERATED_TEXTURE_SIZE);
-                let cutout = image.has_transparency();
+                let (material, cutout) = register_recipe(map, recipe, seed(i), |material, cutout| {
+                    // Textures with holes are leaves and plants
+                    material.with_thin(cutout).with_rooted(appearance.plant.is_some())
+                });
                 has_holes |= cutout;
-
-                let texture =
-                    map.register_generated_texture(TextureAtlasType::ALBEDO, image.size, image.rgba, cutout);
-                map.register_material(
-                    TextureMaterial::new(MatComponent::Texture(texture))
-                        .with_uv_mapped(true)
-                        .with_opacity(if cutout { Opacity::Cutout } else { Opacity::Opaque })
-                        .with_pixel_grid(recipe.resolution())
-                        .with_sparkle(recipe.sparkles())
-                        .with_orientation(recipe.orientation()),
-                )
+                material
             })
             .collect();
+
+        // Drawn over other ground with the seed of the top, which they continue
+        let top = appearance.texture_index(Some(Facing::PositiveY));
+        let mut over_ground =
+            |recipe: &TextureRecipe| register_recipe(map, recipe, seed(top), |material, _| material).0 as u32;
+        let ground = appearance.ground_rank.map(|rank| TexturedGround {
+            rank,
+            margins: appearance
+                .margin_textures()
+                .map(|recipes| recipes.each_ref().map(&mut over_ground)),
+        });
 
         // Quad order of a model: quads inside the block first, then the sides by facing
         let inner_mat = materials[appearance.texture_index(None)];
@@ -69,24 +92,22 @@ fn map_block_appearances(map: &mut ResourceMapping, reg: &Registry) {
             );
         }
 
-        // Blocks with holes keep the faces between each other, otherwise they look hollow
-        let inner = appearance.texture_index(None);
-        let uv_per_block = TEXELS_PER_BLOCK as f32 / appearance.textures()[inner].resolution() as f32;
         let shade_materials = appearance.shade_texture_indices().map(|i| materials[i] as u32);
-        let presets = appearance.presets.map(|presets| TexturedPresets {
-            presets,
+        let foliage = appearance.foliage.clone().map(|shape| TexturedFoliage {
+            shape,
             materials: shade_materials,
-            uv_per_block,
         });
-        let branch = appearance.branch.map(|geometry| TexturedBranch {
-            geometry,
-            side_material_id: materials[appearance.texture_index(Some(Facing::PositiveX))] as u32,
-            end_material_id: materials[appearance.texture_index(Some(Facing::PositiveY))] as u32,
+        let plant = appearance.plant.clone().map(|shape| TexturedPlant {
+            shape,
+            material_id: inner_mat as u32,
         });
         let textured_model = TexturedBlockModel::new(model, &quad_materials, map)
+            // Blocks with holes keep the faces between each other, otherwise they look hollow
             .with_merge(!has_holes)
-            .with_presets(presets)
-            .with_branch(branch);
+            .with_foliage(foliage)
+            .with_branch(appearance.branch.then_some(inner_mat as u32))
+            .with_plant(plant)
+            .with_ground(ground);
         map.set_block_textured_model(block_id, textured_model);
     }
 }

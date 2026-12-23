@@ -1,20 +1,19 @@
 //! Definitions of the default terrain blocks: behaviour and appearance, by registry name.
 
+use super::{leaves, plants};
 use crate::overworld::block::BlockBuilder;
-use crate::overworld::block_appearance::{BaseQuad, BlockAppearance, QuadPreset, QuadPresets};
+use crate::overworld::block_appearance::BlockAppearance;
 use crate::overworld::block_model::{self, BlockModel};
 use crate::physics::aabb::AABB;
 use crate::procedural_texture::graph::{self as t, CellOutput, LumpOutput, Stamp, Tex};
-use crate::procedural_texture::{Orientation, Palette, TEXELS_PER_BLOCK, TextureRecipe, shift_color};
+use crate::procedural_texture::{Orientation, Palette, TEXELS_PER_BLOCK, TextureRecipe};
 use crate::registry::{Registry, StatelessBlock};
 use common::glm::{DVec3, Vec3};
 
 /// Pixel grid of terrain textures: one block.
 const RES: u32 = TEXELS_PER_BLOCK;
-/// Pixel grid of leaf sprays: their quads are larger than a block.
-const SPRAY_RES: u32 = 2 * TEXELS_PER_BLOCK;
 /// Fine grain over every texture, as Pixelhain's "Körnung".
-const GRAIN: f32 = 0.1;
+pub(super) const GRAIN: f32 = 0.1;
 /// Tones per material. Most pixels use the middle three; the outer ones are for accents.
 const TONES: u32 = 7;
 
@@ -31,10 +30,10 @@ fn dirt_palette() -> Palette {
     ramp(0x7d5c3c, -0.025)
 }
 
-/// Nine tones for [`t::stones`]: a warm gray, steeper towards the light.
+/// Nine close tones for [`t::stones`]: a neutral gray, slightly warmer towards the light.
 fn stone_palette() -> Palette {
     Palette::colors(&[
-        0x5f5556, 0x6b6263, 0x776d70, 0x82797d, 0x918a90, 0xa7a0a2, 0xb9b5b9, 0xc7c2c3, 0xdce2ee,
+        0x6c6d6e, 0x747575, 0x7b7c7b, 0x828382, 0x898988, 0x91918e, 0x979793, 0x9d9c98, 0xa6a5a0,
     ])
 }
 
@@ -235,37 +234,41 @@ fn log_end_tone() -> Tex {
 // Textures
 // --------------------------------------------------------------------------------------------------------
 
-/// A calm meadow: soft clumps lit from the top left, tufts of blades scattered over it.
-fn grass_top() -> TextureRecipe {
+/// Soft clumps of grass lit from the top left.
+fn meadow() -> Tex {
     let (clumps, _) = lumps(5, 6, (4.0, 8.0));
-    let tufts = grass_tufts(5.0);
-    texture(grass_palette(), soften(&(clumps * 0.4), 0.7))
+    soften(&(clumps * 0.8), 0.7)
+}
+
+/// A meadow with tufts of blades scattered over it.
+fn grass_top() -> TextureRecipe {
+    let tufts = grass_tufts(8.0);
+    texture(grass_palette(), meadow())
         .overlay(texture(grass_palette(), tufts.clone()).visible_where(tufts))
         .oriented(Orientation::Fixed)
 }
 
-/// Dirt with grass hanging over the top third, darker at its lower end, and a thin shadow below.
-fn grass_side() -> TextureRecipe {
-    let fringe = t::fringe((8, 13));
-    let (clumps, _) = lumps(5, 6, (4.0, 8.0));
+/// Grass hanging over the side of the ground it lies on, darker at its lower end, and a thin shadow
+/// below. It covers about half a block, or slopes would be mostly brown.
+fn grass_overhang() -> TextureRecipe {
+    let fringe = t::fringe((11, 19));
     let blades = t::scatter(
-        6.0,
+        7.0,
         Stamp::Line {
-            length: (2, 3),
+            length: (2, 4),
             vertical: true,
             value: 1.0,
             jog: 0.0,
         },
     );
-    let lower = (&fringe - fringe.shift(0, -2)).max(0.0);
-    let grass = soften(&(clumps * 0.4), 0.7) + blades - lower;
+    let lower = (&fringe - fringe.shift(0, -3)).max(0.0);
     // One row of shadow below the overhang
     let shadow = (fringe.shift(0, 1) - &fringe).max(0.0);
-    let tone = shadow.select(0.5, grass, t::constant(0.0));
-    let overhang = texture(grass_palette(), tone)
-        .tinted(ramp(0x5c4430, -0.02), shadow.above(0.5))
-        .visible_where((&fringe + fringe.shift(0, 1)).above(0.5));
-    dirt().overlay(overhang)
+    let tone = shadow.select(0.5, meadow() + blades, t::constant(0.0));
+    texture(grass_palette(), tone)
+        .tinted(ramp(0x5b7d3a, -0.05), lower.above(0.5))
+        .tinted(ramp(0x67522f, -0.02), shadow.above(0.5))
+        .visible_where((&fringe + fringe.shift(0, 1)).above(0.5))
 }
 
 fn gravel() -> TextureRecipe {
@@ -300,321 +303,10 @@ fn spruce_log_end(width: u32) -> TextureRecipe {
     log_end_with(width, spruce_bark_palette(), 0xa88252)
 }
 
-/// One layer of a leaf spray: `count` leaves `length` pixels long, scattered over `spread` of the
-/// tile. Leaves and spread must stay inside the smallest quad of [`broadleaf_presets`].
-struct LeafLayer {
-    palette: Palette,
-    count: u32,
-    length: (f32, f32),
-    slenderness: f32,
-    spread: f32,
-}
-
-/// A bushy spray for the loose quads of foliage blocks: a dense, darker core closes the gaps,
-/// lighter leaves on top reach further out and keep the outline leafy, a few light accent leaves
-/// lie on top. Patches of the outline have a shadow edge.
-fn leaf_spray(core: LeafLayer, outer: LeafLayer, accent: LeafLayer) -> TextureRecipe {
-    let layer = |l: LeafLayer| {
-        let leaves = t::leaves(l.count, l.length, l.slenderness, l.spread);
-        TextureRecipe::new(SPRAY_RES, l.palette, leaves.clone()).visible_where(leaves)
-    };
-    layer(core)
-        .overlay(layer(outer))
-        .overlay(layer(accent))
-        .smooth_outline()
-        .shadow_edges(t::noise((8, 8), 2).above(-0.08))
-        .grained(GRAIN)
-        .oriented(Orientation::MirrorX)
-}
-
-/// Broadleaf foliage spray shifted in hue/brightness for per-tree shade variation.
-fn broadleaf_spray(hue_shift: f32, brightness_shift: f32) -> TextureRecipe {
-    let tone = |rgb: u32| ramp(shift_color(rgb, hue_shift, brightness_shift), -0.06);
-    leaf_spray(
-        LeafLayer {
-            palette: tone(0x3a6430),
-            count: 420,
-            length: (10.0, 15.0),
-            slenderness: 0.55,
-            spread: 0.54,
-        },
-        LeafLayer {
-            palette: tone(0x457632),
-            count: 180,
-            length: (10.0, 14.0),
-            slenderness: 0.48,
-            spread: 0.62,
-        },
-        LeafLayer {
-            palette: tone(0x55863a),
-            count: 40,
-            length: (9.0, 13.0),
-            slenderness: 0.5,
-            spread: 0.56,
-        },
-    )
-}
-
-/// Shared width ratio and smallest quad length for broadleaf presets.
-const BROADLEAF_WIDTH: f32 = 1.0;
-const BROADLEAF_MIN_LENGTH: f32 = 1.25;
-
-/// Shared width ratio and smallest quad length for spruce bough presets.
-const SPRUCE_WIDTH: f32 = 0.72;
-const SPRUCE_MIN_LENGTH: f32 = 1.34;
-
-const fn deg(d: f32) -> f32 {
-    d * std::f32::consts::PI / 180.0
-}
-
-const fn canopy_pad(
-    yaw_deg: f32,
-    droop: f32,
-    inward: f32,
-    y: f32,
-    shift: f32,
-    twist_deg: f32,
-    length: f32,
-) -> BaseQuad {
-    BaseQuad {
-        yaw: deg(yaw_deg),
-        droop,
-        inward,
-        y,
-        shift,
-        twist: deg(twist_deg),
-        length,
-        width: BROADLEAF_WIDTH,
-    }
-}
-
-/// Hardcoded base quad configurations for broadleaf foliage blocks, indexed by
-/// [`crate::overworld::block_appearance::BroadleafRole`].
-fn broadleaf_presets() -> QuadPresets {
-    const CORE: &[BaseQuad] = &[
-        canopy_pad(0.0, 1.12, 0.0, 0.42, 0.0, 16.0, 1.48),
-        canopy_pad(46.0, 1.24, 0.0, 0.58, 0.0, -18.0, 1.44),
-        canopy_pad(92.0, 1.08, 0.0, 0.46, 0.0, 18.0, 1.48),
-        canopy_pad(138.0, 1.20, 0.0, 0.54, 0.0, -16.0, 1.44),
-    ];
-    const TOP: &[BaseQuad] = &[
-        // Softly domed cap closing the crown smoothly from above without flattening the silhouette
-        canopy_pad(0.0, 0.72, 0.08, 0.46, 0.0, 16.0, 1.48),
-        canopy_pad(0.0, 1.08, -0.02, 0.56, 0.04, -18.0, 1.46),
-        canopy_pad(-56.0, 1.12, 0.06, 0.40, 0.0, 18.0, 1.44),
-        canopy_pad(56.0, 1.12, 0.06, 0.52, 0.0, -18.0, 1.44),
-    ];
-    const SIDE: &[BaseQuad] = &[
-        canopy_pad(0.0, 1.16, -0.06, 0.48, 0.04, 16.0, 1.50),
-        canopy_pad(-52.0, 1.10, 0.04, 0.58, 0.0, -18.0, 1.46),
-        canopy_pad(52.0, 1.10, 0.04, 0.42, 0.0, 18.0, 1.46),
-        canopy_pad(90.0, 1.22, 0.14, 0.52, 0.0, -16.0, 1.42),
-    ];
-    const UNDER: &[BaseQuad] = &[
-        // Softly hanging underside canopy so looking up from beneath stays full and rounded
-        canopy_pad(0.0, 0.74, 0.10, 0.58, 0.0, 16.0, 1.46),
-        canopy_pad(-44.0, 1.12, 0.04, 0.46, 0.08, -18.0, 1.48),
-        canopy_pad(44.0, 1.12, 0.04, 0.54, 0.08, 18.0, 1.48),
-        canopy_pad(88.0, 1.22, 0.16, 0.50, 0.0, -16.0, 1.42),
-    ];
-    const ROLES: &[QuadPreset] = &[
-        // 0: BroadleafRole::Core (and default for hand-placed leaf blocks)
-        QuadPreset {
-            quads: CORE,
-            free_yaw: true,
-            pos_jitter: 0.17,
-            yaw_jitter: deg(20.0),
-            droop_jitter: 0.13,
-            size_jitter: 0.06,
-        },
-        // 1: BroadleafRole::Top
-        QuadPreset {
-            quads: TOP,
-            free_yaw: false,
-            pos_jitter: 0.16,
-            yaw_jitter: deg(20.0),
-            droop_jitter: 0.12,
-            size_jitter: 0.06,
-        },
-        // 2: BroadleafRole::Side
-        QuadPreset {
-            quads: SIDE,
-            free_yaw: false,
-            pos_jitter: 0.17,
-            yaw_jitter: deg(20.0),
-            droop_jitter: 0.13,
-            size_jitter: 0.06,
-        },
-        // 3: BroadleafRole::Under
-        QuadPreset {
-            quads: UNDER,
-            free_yaw: false,
-            pos_jitter: 0.16,
-            yaw_jitter: deg(20.0),
-            droop_jitter: 0.12,
-            size_jitter: 0.06,
-        },
-    ];
-    QuadPresets {
-        roles: ROLES,
-        min_length: BROADLEAF_MIN_LENGTH,
-        width: BROADLEAF_WIDTH,
-        sway: true,
-    }
-}
-
-const fn bough(
-    yaw_deg: f32,
-    droop: f32,
-    inward: f32,
-    y: f32,
-    shift: f32,
-    twist_deg: f32,
-    length: f32,
-) -> BaseQuad {
-    BaseQuad {
-        yaw: deg(yaw_deg),
-        droop,
-        inward,
-        y,
-        shift,
-        twist: deg(twist_deg),
-        length,
-        width: SPRUCE_WIDTH,
-    }
-}
-
-/// Hardcoded base quad configurations for spruce foliage blocks, indexed by
-/// [`crate::overworld::block_appearance::ConiferRole`]. Worldgen picks the role and 8-way
-/// orientation; the mesher adds deterministic per-block jitter within each role's bounds.
-fn spruce_presets() -> QuadPresets {
-    const TIP: &[BaseQuad] = &[
-        bough(0.0, 1.18, 0.0, 0.56, 0.45, 0.0, 1.38),
-        bough(72.0, 1.18, 0.0, 0.56, 0.45, 0.0, 1.38),
-        bough(144.0, 1.18, 0.0, 0.56, 0.45, 0.0, 1.38),
-        bough(216.0, 1.18, 0.0, 0.56, 0.45, 0.0, 1.38),
-        bough(288.0, 1.18, 0.0, 0.56, 0.45, 0.0, 1.38),
-    ];
-    const COLLAR: &[BaseQuad] = &[
-        bough(-32.0, 1.24, 0.42, 0.48, 0.22, 14.0, 1.36),
-        bough(32.0, 1.24, 0.42, 0.48, 0.22, -14.0, 1.36),
-        bough(-48.0, 0.98, 0.42, 0.50, 0.42, 12.0, 1.40),
-        bough(0.0, 0.96, 0.42, 0.52, 0.42, 22.0, 1.42),
-        bough(48.0, 0.98, 0.42, 0.50, 0.42, -12.0, 1.40),
-    ];
-    const TIER_INNER: &[BaseQuad] = &[
-        bough(0.0, 0.48, -0.18, 0.52, 0.00, 34.0, 1.42),
-        bough(15.0, 1.22, 0.34, 0.48, 0.22, -15.0, 1.36),
-        bough(-42.0, 0.94, 0.22, 0.50, 0.42, 14.0, 1.42),
-        bough(0.0, 0.92, 0.22, 0.50, 0.42, -20.0, 1.44),
-        bough(42.0, 0.94, 0.22, 0.50, 0.42, -14.0, 1.42),
-    ];
-    const TIER_EDGE: &[BaseQuad] = &[
-        bough(0.0, 0.46, 0.36, 0.54, 0.00, 30.0, 1.36),
-        bough(-46.0, 1.02, 0.42, 0.46, 0.42, 14.0, 1.38),
-        bough(-15.0, 0.98, 0.42, 0.46, 0.42, -16.0, 1.40),
-        bough(15.0, 0.98, 0.42, 0.46, 0.42, 16.0, 1.40),
-        bough(46.0, 1.02, 0.42, 0.46, 0.42, -14.0, 1.38),
-    ];
-    const ROLES: &[QuadPreset] = &[
-        // 0: ConiferRole::Tip (and default for hand-placed blocks)
-        QuadPreset {
-            quads: TIP,
-            free_yaw: true,
-            pos_jitter: 0.06,
-            yaw_jitter: deg(14.0),
-            droop_jitter: 0.08,
-            size_jitter: 0.04,
-        },
-        // 1: ConiferRole::Collar
-        QuadPreset {
-            quads: COLLAR,
-            free_yaw: false,
-            pos_jitter: 0.10,
-            yaw_jitter: deg(14.0),
-            droop_jitter: 0.09,
-            size_jitter: 0.05,
-        },
-        // 2: ConiferRole::TierInner
-        QuadPreset {
-            quads: TIER_INNER,
-            free_yaw: false,
-            pos_jitter: 0.11,
-            yaw_jitter: deg(14.0),
-            droop_jitter: 0.09,
-            size_jitter: 0.05,
-        },
-        // 3: ConiferRole::TierEdge
-        QuadPreset {
-            quads: TIER_EDGE,
-            free_yaw: false,
-            pos_jitter: 0.10,
-            yaw_jitter: deg(16.0),
-            droop_jitter: 0.10,
-            size_jitter: 0.05,
-        },
-    ];
-    QuadPresets {
-        roles: ROLES,
-        min_length: SPRUCE_MIN_LENGTH,
-        width: SPRUCE_WIDTH,
-        sway: true,
-    }
-}
-
-/// A hanging spruce bough: darker dense inner core with longer feathery outer needles that fit
-/// strictly inside `SPRUCE_MIN_LENGTH * SPRUCE_WIDTH`. Shifted in hue/brightness for per-tree shade.
-fn spruce_frond(hue_shift: f32, brightness_shift: f32) -> TextureRecipe {
-    let scale = SPRUCE_MIN_LENGTH / 1.25;
-    let shorter = scale.sqrt();
-    let tone = |rgb: u32| ramp(shift_color(rgb, hue_shift, brightness_shift), -0.03);
-    let layer =
-        |palette: Palette, count: u32, length: (f32, f32), slenderness: f32, spread: f32, splay: f32| {
-            let count = ((count as f32 * scale * scale * SPRUCE_WIDTH).round() as u32).max(1);
-            let leaves = t::frond(
-                count,
-                (length.0 * shorter, length.1 * shorter),
-                slenderness,
-                spread * scale,
-                SPRUCE_WIDTH,
-                splay,
-            );
-            TextureRecipe::new(SPRAY_RES, palette, leaves.clone()).visible_where(leaves)
-        };
-    layer(tone(0x244b36), 100, (9.0, 13.0), 0.38, 0.58, 0.65)
-        .overlay(layer(tone(0x2c5a40), 42, (13.0, 18.0), 0.28, 0.62, 0.72))
-        .overlay(layer(tone(0x376b4b), 14, (11.0, 15.5), 0.28, 0.60, 0.68))
-        .smooth_outline()
-        .shadow_edges(t::noise((8, 8), 2).above(-0.08))
-        .grained(GRAIN)
-        .oriented(Orientation::MirrorX)
-}
-
 /// Stone with nuggets of the given palette.
 fn ore(nuggets: Palette) -> TextureRecipe {
     let (spots, _) = lumps(6, 3, (4.0, 6.0));
     stone().overlay(texture(nuggets, spots.clone()).visible_where(spots))
-}
-
-fn tall_grass() -> TextureRecipe {
-    let blades = t::blades(11, (9, 26), 0.7, 6.0);
-    texture(grass_palette(), blades.clone())
-        .visible_where(blades)
-        .oriented(Orientation::MirrorX)
-}
-
-fn flower(petals: Palette, heart: Palette) -> TextureRecipe {
-    let stem = t::blades(1, (22, 22), 0.0, 0.0);
-    let leaves = t::blades(3, (5, 10), 0.12, 5.0);
-    let head = t::disc((0.5, 0.3), 6.0, 5);
-    let middle = t::disc((0.5, 0.3), 1.8, 0);
-    let green = grass_palette();
-    texture(green.clone(), stem.clone() * 0.5)
-        .visible_where(stem)
-        .overlay(texture(green, leaves.clone()).visible_where(leaves))
-        .overlay(texture(petals, head.clone()).visible_where(head))
-        .overlay(texture(heart, t::constant(0.0)).visible_where(middle))
-        .oriented(Orientation::MirrorX)
 }
 
 /// What a block is physically; decides its model and how light and liquids pass.
@@ -624,14 +316,16 @@ pub enum BlockKind {
     Solid,
     /// Full cube that lets light through, dimming it (ice).
     Clear { light_attenuation: u8 },
-    /// Vertical beam centered in the block, `width` texels wide (`< TEXELS_PER_BLOCK`), used for
-    /// tapered tree trunks inside crowns.
+    /// Vertical beam centered in the block, `width` texels wide (`< TEXELS_PER_BLOCK`). Trees in
+    /// older worlds have such trunks.
     Beam { width: u32 },
-    /// Diagonal branch beam emitted by the mesher from `CellInfo::variant`; passable and lets light through.
+    /// Beam from another cell to this one; see
+    /// [`BranchShape`](crate::overworld::branch_shape::BranchShape). Lets light through.
     Branch,
     /// Loose leaves filling a block: solid to walk on, lets light through, dimming it.
     Foliage { light_attenuation: u8 },
-    /// Crossed sprites without collision.
+    /// Quads scattered over the block, without collision; see
+    /// [`PlantShape`](crate::overworld::plant_shape::PlantShape).
     Plant,
 }
 
@@ -665,58 +359,38 @@ fn def(name: &'static str, kind: BlockKind, appearance: BlockAppearance) -> Bloc
 pub fn terrain_blocks() -> Vec<BlockDef> {
     use BlockAppearance as A;
     use BlockKind::*;
+    /// Rank as ground: everything loose lies on the rock, and the higher ranks on the lower ones.
+    const ROCK: u8 = 0;
     let foliage_kind = Foliage { light_attenuation: 2 };
 
     vec![
-        def("stone", Solid, A::all(stone())),
-        def("dirt", Solid, A::all(dirt())),
-        def("grass", Solid, A::column(grass_top(), grass_side(), dirt())),
-        def("sand", Solid, A::all(sand())),
-        def("gravel", Solid, A::all(gravel())),
-        def("snow", Solid, A::all(snow())),
+        def("stone", Solid, A::all(stone()).as_ground(ROCK)),
+        def("dirt", Solid, A::all(dirt()).as_ground(2)),
+        def(
+            "grass",
+            Solid,
+            A::column(grass_top(), dirt().overlay(grass_overhang()), dirt()).as_ground(4),
+        ),
+        def("sand", Solid, A::all(sand()).as_ground(3)),
+        def("gravel", Solid, A::all(gravel()).as_ground(1)),
+        def("snow", Solid, A::all(snow()).as_ground(5)),
         def("ice", Clear { light_attenuation: 2 }, A::all(ice())),
         def("log", Solid, A::column(log_end(RES), bark(), log_end(RES))),
-        def(
-            "leaves",
-            foliage_kind,
-            A::all(broadleaf_spray(0.0, 0.0))
-                .with_shade_textures([broadleaf_spray(0.015, -0.08), broadleaf_spray(-0.018, 0.09)])
-                .with_presets(broadleaf_presets()),
-        ),
-        def(
-            "spruce_leaves",
-            foliage_kind,
-            A::all(spruce_frond(0.0, 0.0))
-                .with_shade_textures([spruce_frond(0.014, -0.09), spruce_frond(-0.016, 0.09)])
-                .with_presets(spruce_presets()),
-        ),
+        def("leaves", foliage_kind, leaves::broadleaf()),
+        def("spruce_leaves", foliage_kind, leaves::spruce()),
         def(
             "coal_ore",
             Solid,
-            A::all(ore(Palette::ramp(0x34343c, 5, 0.45, 0.0))),
+            A::all(ore(Palette::ramp(0x34343c, 5, 0.45, 0.0))).as_ground(ROCK),
         ),
         def(
             "iron_ore",
             Solid,
-            A::all(ore(Palette::ramp(0xb98862, 5, 0.2, -0.02))),
+            A::all(ore(Palette::ramp(0xb98862, 5, 0.2, -0.02))).as_ground(ROCK),
         ),
-        def("tall_grass", Plant, A::all(tall_grass())),
-        def(
-            "flower_red",
-            Plant,
-            A::all(flower(
-                Palette::ramp(0xc8433f, 5, 0.2, -0.03),
-                Palette::colors(&[0xe9bf3a]),
-            )),
-        ),
-        def(
-            "flower_yellow",
-            Plant,
-            A::all(flower(
-                Palette::ramp(0xe6b534, 5, 0.18, -0.03),
-                Palette::colors(&[0x8a5a22]),
-            )),
-        ),
+        def("tall_grass", Plant, plants::arching_grass()),
+        def("flower_red", Plant, plants::rose_flowers()),
+        def("flower_yellow", Plant, plants::buttercups()),
         // Appended after existing blocks so saved block IDs do not shift.
         def(
             "log_medium",
@@ -728,11 +402,7 @@ pub fn terrain_blocks() -> Vec<BlockDef> {
             Beam { width: 12 },
             A::column(log_end(12), bark(), log_end(12)),
         ),
-        def(
-            "log_branch",
-            Branch,
-            A::column(log_end(12), bark(), log_end(12)).with_branch(12),
-        ),
+        def("log_branch", Branch, A::branch(bark())),
         def(
             "spruce_log",
             Solid,
@@ -748,6 +418,19 @@ pub fn terrain_blocks() -> Vec<BlockDef> {
             Beam { width: 12 },
             A::column(spruce_log_end(12), spruce_bark(), spruce_log_end(12)),
         ),
+        def("short_grass", Plant, plants::short_grass()),
+        def("sparse_grass", Plant, plants::sparse_grass()),
+        def("broad_grass", Plant, plants::broad_grass()),
+        def("upright_grass", Plant, plants::upright_grass()),
+        def("high_grass", Plant, plants::high_grass()),
+        def("high_arching_grass", Plant, plants::high_arching_grass()),
+        def("high_broad_grass", Plant, plants::high_broad_grass()),
+        def("clover", Plant, plants::clover()),
+        def("fern", Plant, plants::fern()),
+        def("daisy", Plant, plants::daisies()),
+        def("lupine", Plant, plants::lupine()),
+        def("hollyhock", Plant, plants::hollyhock()),
+        def("spruce_branch", Branch, A::branch(spruce_bark())),
     ]
 }
 
@@ -756,12 +439,13 @@ pub struct TerrainModels {
     pub solid: u16,
     /// Collision only; the visible geometry comes from the appearance's preset quads.
     pub foliage: u16,
-    pub plant: u16,
 }
 
 /// Registers [`terrain_blocks`].
 pub fn register_terrain_blocks(reg: &mut Registry, models: &TerrainModels) {
-    let model_branch = reg.register_block_model(BlockModel::new(&[], &[]));
+    // The visible geometry comes from the appearance
+    let model_empty = reg.register_block_model(BlockModel::new(&[], &[]));
+    let model_branch = reg.register_block_model(BlockModel::branch());
     for block in terrain_blocks() {
         let builder = match block.kind {
             BlockKind::Solid => BlockBuilder::new(models.solid),
@@ -780,9 +464,11 @@ pub fn register_terrain_blocks(reg: &mut Registry, models: &TerrainModels) {
             BlockKind::Foliage { light_attenuation } => BlockBuilder::new(models.foliage)
                 .with_transparent(true)
                 .with_can_pass_light(true)
-                .with_light_attenuation(light_attenuation),
-            BlockKind::Plant => BlockBuilder::new(models.plant)
+                .with_light_attenuation(light_attenuation)
+                .with_yields_to_wood(true),
+            BlockKind::Plant => BlockBuilder::new(model_empty)
                 .with_transparent(true)
+                .with_yields_to_wood(true)
                 .with_can_pass_light(true)
                 .with_can_pass_liquid(true),
         };
@@ -809,13 +495,18 @@ mod tests {
         // Texture (block, index in its textures), measure, why the material has it
         let allowed = [
             ("grass", 1, "Richtung", "the grass hangs from the top edge"),
+            ("grass", 1, "Gerade", "see grass_edge_is_not_straight"),
             ("log", 1, "Richtung", "bark grows along the trunk"),
             ("log", 1, "Gerade", "bark grows along the trunk"),
+            ("branch", 0, "Richtung", "bark grows along the branch"),
+            ("branch", 0, "Gerade", "bark grows along the branch"),
             ("log", 0, "Gerade", "the bark ring follows the block edges"),
             ("log", 2, "Gerade", "the bark ring follows the block edges"),
         ];
         let is_allowed = |block: &str, i: usize, measure: &str| {
-            let key = if block == "log" || block.starts_with("log_") || block.starts_with("spruce_log") {
+            let key = if block.ends_with("_branch") {
+                "branch"
+            } else if block == "log" || block.starts_with("log_") || block.starts_with("spruce_log") {
                 "log"
             } else {
                 block
@@ -862,35 +553,29 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Preset quads show the middle of their texture, as much as fits; nothing may be cut off at
-    /// the edge of the smallest quad.
+    /// Sides of grass never lie above each other, but the measure takes the border between the
+    /// bottom of the texture and its top for a straight joint. This looks at the edge alone.
     #[test]
-    fn preset_textures_fit_the_smallest_quad() {
-        for block in terrain_blocks() {
-            let Some(presets) = block.appearance.presets else {
-                continue;
-            };
-            let reach_y = presets.min_length * TEXELS_PER_BLOCK as f32 * 0.5;
-            let reach_x = reach_y * presets.width;
-            let textures = block.appearance.textures();
-            for idx in block.appearance.shade_texture_indices() {
-                let recipe = textures[idx];
-                let res = recipe.resolution() as f32;
-                for seed in 0..64 {
-                    let img = recipe.render(seed);
-                    for (i, px) in img.rgba.chunks_exact(4).enumerate() {
-                        let (x, y) = ((i as u32 % img.size) as f32, (i as u32 / img.size) as f32);
-                        let outside =
-                            (x + 0.5 - res * 0.5).abs() > reach_x || (y + 0.5 - res * 0.5).abs() > reach_y;
-                        assert!(
-                            px[3] == 0 || !outside,
-                            "{}#{idx}: pixel ({x}, {y}) lies outside the smallest quad",
-                            block.name
-                        );
-                    }
-                }
-            }
-        }
+    fn grass_edge_is_not_straight() {
+        use crate::procedural_texture::perception::{lightness, straightness};
+        let side = dirt().overlay(grass_overhang());
+        let n = side.resolution() as usize;
+        let mean = (0..16)
+            .map(|seed| {
+                let tile = lightness(&side.render(seed)).unwrap();
+                // The rows around the edge and their mirror image repeat without a jump
+                let rows = n / 4 - 1..n * 3 / 4 - 1;
+                let folded: Vec<f32> = rows
+                    .clone()
+                    .chain(rows.rev())
+                    .flat_map(|y| &tile[y * n..][..n])
+                    .copied()
+                    .collect();
+                straightness(&folded, n)
+            })
+            .sum::<f32>()
+            / 16.0;
+        assert!(mean <= 0.655, "{mean:.3}");
     }
 
     /// Writes all terrain textures into one sheet, for visual inspection. Each texture is tiled at
@@ -935,7 +620,6 @@ mod tests {
                     let (mut u, mut v) = (x / scale % res, y / scale % res);
                     let (flip_u, flip_v, transpose) = match recipe.orientation() {
                         Orientation::Fixed => (false, false, false),
-                        Orientation::MirrorX => (choice & 1 != 0, false, false),
                         Orientation::Mirror => (choice & 1 != 0, choice & 2 != 0, false),
                         Orientation::Free => (choice & 1 != 0, choice & 2 != 0, choice & 4 != 0),
                     };

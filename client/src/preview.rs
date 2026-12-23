@@ -23,10 +23,12 @@ use crate::client::overworld::raw_cluster_mesher::cluster_vertices;
 use crate::default_resource_mapping::DefaultResourceMapping;
 use crate::dev_config::DevConfig;
 use crate::rendering::texture_material::Opacity;
+use crate::rendering::textured_block_model::VertexAo;
 use crate::resource_mapping::{ResourceMapping, TextureSource};
 use base::main_registry::MainRegistry;
 use base::overworld::accessor::ClusterNeighbourhoodAccessor;
 use base::overworld::cluster_part_set::ClusterPartSet;
+use base::overworld::plant_shape::MAX_PLANT_HEIGHT;
 use base::overworld::position::ClusterPos;
 use base::overworld::raw_cluster::RawCluster;
 use base::overworld::worldgen::{WorldGen, presets};
@@ -38,6 +40,7 @@ use engine::module::main_renderer::MatComponent;
 use engine::module::main_renderer::sky::SkyLighting;
 use engine::utils::srgb;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const SIZE: i64 = RawCluster::SIZE as i64;
 const WIDTH: usize = 1280;
@@ -91,8 +94,12 @@ type Attrs = [f32; 12];
 struct Triangle {
     view: [Vec3; 3],
     attrs: [Attrs; 3],
+    /// Of the light that falls on it.
     normal: Vec3,
+    /// Of the plane it lies in.
+    plane: Vec3,
     material: u32,
+    overlay: bool,
 }
 
 struct Textures {
@@ -183,8 +190,14 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 /// `cluster.glsl` without waves, emission and shadows.
-fn shade(albedo: [f32; 4], normal: Vec3, a: &Attrs, light: &SkyLighting) -> [f32; 3] {
-    let lambert = normal.dot(&light.light_dir).max(0.0);
+fn shade(albedo: [f32; 4], normal: Vec3, is_leaf: bool, a: &Attrs, light: &SkyLighting) -> [f32; 3] {
+    let facing = normal.dot(&light.light_dir);
+    let lambert = if is_leaf {
+        // `leafLight` in `cluster.glsl`
+        ((facing + 0.45).max(0.0) / 1.45).powf(1.25)
+    } else {
+        facing.max(0.0)
+    };
     let ao = lerp(0.45, 1.0, a[2].clamp(1e-4, 1.0).powf(1.2));
     let sky_level = a[6] * 0.2126 + a[7] * 0.7152 + a[8] * 0.0722;
     let direct = lambert * smoothstep(0.02, 0.2, sky_level) * lerp(1.0, ao, 0.4);
@@ -280,7 +293,13 @@ fn rasterize(
                 let inv_z = bary[0] * s[0].2 + bary[1] * s[1].2 + bary[2] * s[2].2;
                 let z = 1.0 / inv_z;
                 let idx = py * target.width + px;
-                if z >= target.depth[idx] {
+                // Overlays lie in the plane of what they cover, the last one shows
+                let hidden = if tri.overlay {
+                    z * (1.0 - 1e-4) > target.depth[idx]
+                } else {
+                    z >= target.depth[idx]
+                };
+                if hidden {
                     continue;
                 }
                 let mut a = [0.0; 12];
@@ -298,6 +317,12 @@ fn rasterize(
                 }
                 let rel = Vec3::new(a[9], a[10], a[11]);
                 let dist = rel.magnitude();
+                let is_thin = material.is_some_and(|m| m.is_thin());
+                let is_rooted = material.is_some_and(|m| m.is_rooted());
+                // `isEdgeOn` in `cluster.glsl`
+                if is_rooted && rel.dot(&tri.plane).abs() < 0.14 * dist {
+                    continue;
+                }
                 if dist >= 230.0 {
                     continue;
                 }
@@ -305,7 +330,11 @@ fn rasterize(
                     let t = ((dist - 85.0) / (230.0 - 85.0)).clamp(0.0, 1.0);
                     t * t * (3.0 - 2.0 * t)
                 };
-                let lit = shade(albedo, tri.normal, &a, light);
+                if is_rooted {
+                    // `rootOcclusion` in `cluster.glsl`
+                    a[2] = lerp(0.48, 1.0, smoothstep(0.0, 0.6, a[2] * MAX_PLANT_HEIGHT));
+                }
+                let lit = shade(albedo, tri.normal, is_thin && !is_rooted, &a, light);
                 let bg = sky_color(rel);
                 let rgb = std::array::from_fn(|c| lerp(lit[c], bg[c], fog));
                 let dst = &mut target.color[idx];
@@ -323,13 +352,14 @@ fn rasterize(
     }
 }
 
-/// Triangles of `vertices`; `two_sided` quads are lit on the side facing the camera, like
-/// `cluster.glsl` does for them.
+/// Triangles of `vertices`; `two_sided` quads other than those of plants and leaves are lit on the side
+/// facing the camera, like `cluster.glsl` does for them.
 fn triangles(
     vertices: &[crate::rendering::textured_block_model::PackedVertex],
     two_sided: bool,
     origin: Vec3,
     camera: &Camera,
+    map: &ResourceMapping,
 ) -> Vec<Triangle> {
     let decode = |raw: u16| [(raw >> 10) & 0x1f, (raw >> 5) & 0x1f, raw & 0x1f].map(|v| v as f32 / 32.0);
     let mut out = Vec::with_capacity(vertices.len() / 2);
@@ -350,7 +380,11 @@ fn triangles(
             [
                 v[i].tex_uv.x,
                 v[i].tex_uv.y,
-                v[i].ao.own() as f32 / 255.0,
+                match v[i].ao {
+                    VertexAo::Height(height) => height,
+                    ao => ao.own(),
+                } as f32
+                    / 255.0,
                 light[0],
                 light[1],
                 light[2],
@@ -363,7 +397,10 @@ fn triangles(
             ]
         });
         let faces_away = v[0].normal.dot(&(v[0].position + origin - camera.offset)) > 0.0;
-        let normal = if two_sided && faces_away {
+        let is_thin = map
+            .get_material(v[0].material_id as u16)
+            .is_some_and(|m| m.is_thin());
+        let normal = if two_sided && faces_away && !is_thin {
             -v[0].normal
         } else {
             v[0].normal
@@ -374,7 +411,9 @@ fn triangles(
                 view: ids.map(|i| view[i]),
                 attrs: ids.map(|i| attrs[i]),
                 normal,
+                plane: common::utils::calc_triangle_normal(&v[0].position, &v[1].position, &v[2].position),
                 material: v[0].material_id,
+                overlay: v[0].overlay,
             });
         }
     }
@@ -415,6 +454,19 @@ fn find_river(world: &WorldGen, biome: &str, bank_height: i64) -> ([f32; 3], f32
     panic!("no river bank found in {biome}");
 }
 
+/// Materials and models of all blocks, as the game loads them.
+pub(crate) fn load_resource_mapping(main_reg: &MainRegistry) -> Arc<DefaultResourceMapping> {
+    // build.rs writes the resources file into the profile directory, which holds OUT_DIR
+    let profile_dir = std::path::Path::new(env!("OUT_DIR"))
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|name| name == "build"))
+        .and_then(|p| p.parent())
+        .unwrap();
+    let resources =
+        BufferedResourceReader::new(ResourceFile::open_direct(profile_dir.join("resources")).unwrap());
+    DefaultResourceMapping::init(main_reg, &resources)
+}
+
 #[test]
 #[ignore]
 fn render_scene_preview() {
@@ -441,15 +493,7 @@ fn render_scene_preview() {
     let (width, height) = (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE);
     let camera = Camera::new(pos, yaw, pitch, 70.0, height);
 
-    // build.rs writes the resources file into the profile directory, which holds OUT_DIR
-    let profile_dir = std::path::Path::new(env!("OUT_DIR"))
-        .ancestors()
-        .find(|p| p.file_name().is_some_and(|name| name == "build"))
-        .and_then(|p| p.parent())
-        .unwrap();
-    let resources =
-        BufferedResourceReader::new(ResourceFile::open_direct(profile_dir.join("resources")).unwrap());
-    let res_map = DefaultResourceMapping::init(&main_reg, &resources);
+    let res_map = load_resource_mapping(&main_reg);
     let map = res_map.storage();
     let textures = Textures::new(map);
 
@@ -500,11 +544,11 @@ fn render_scene_preview() {
             let vertices = cluster_vertices(&accessor, map);
             let rel = (origin - camera.origin).map(|v| v as f32);
             (
-                triangles(&vertices.opaque, false, rel, &camera)
+                triangles(&vertices.opaque, false, rel, &camera, map)
                     .into_iter()
-                    .chain(triangles(&vertices.cutout, true, rel, &camera))
+                    .chain(triangles(&vertices.cutout, true, rel, &camera, map))
                     .collect(),
-                triangles(&vertices.translucent, false, rel, &camera),
+                triangles(&vertices.translucent, false, rel, &camera, map),
             )
         })
         .collect();

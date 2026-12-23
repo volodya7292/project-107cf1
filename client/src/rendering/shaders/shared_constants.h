@@ -11,13 +11,18 @@
 /// clusters decode to the same points and leave no gaps.
 #define POSITION_STEPS_PER_BLOCK 2048
 /// Texture coordinates are fixed-point too, so texel borders and the texture edges stay exact.
-/// They cover `0..32`.
+/// They cover `0..16`; the highest bit of the first one marks vertices of overlays, which lie in the
+/// plane of another quad and are drawn over it.
 #define TEX_UV_STEPS_PER_UNIT 2048
-/// The material id takes the low bits of its 16-bit field. The bit above it says that the AO byte
-/// holds the AO levels (2 bits each) of all 4 corners of the vertex's quad, so the pixel shader can
-/// blend them over the whole quad; the 2 bits above that are the vertex's corner (bit 0: along the
-/// first edge, bit 1: along the second). Otherwise the AO byte is the vertex's own AO.
-#define MATERIAL_ID_BITS 13
+/// The material id takes the low bits of its 16-bit field, enough for the renderer's 4096 materials.
+/// The 4 bits above it are 0 if the AO byte is the vertex's own AO. Otherwise the AO byte holds the
+/// AO levels (2 bits each) of the 4 corners of a face, which the pixel shader blends over the whole
+/// face, and the bits are 1 + u + 3 * v: the vertex's place on the face, in halves of its edges.
+#define MATERIAL_ID_BITS 12
+/// These 4 bits mark plants: the AO byte is instead the height above their root, from 0 to
+/// `PLANT_HEIGHT_RANGE` blocks, which equals `MAX_PLANT_HEIGHT`.
+#define AO_PLACE_HEIGHT 15
+#define PLANT_HEIGHT_RANGE 2
 
 // --- Precipitation (`post_precipitation.frag`, `rendering/precipitation.rs`).
 

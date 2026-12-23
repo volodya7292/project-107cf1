@@ -15,6 +15,8 @@
 #define MATERIAL_FLAG_CUTOUT 2u
 #define MATERIAL_FLAG_WAVES 4u
 #define MATERIAL_FLAG_SPARKLE 8u
+#define MATERIAL_FLAG_THIN 16u
+#define MATERIAL_FLAG_ROOTED 32u
 
 struct Material {
     uint diffuse_tex_id;
@@ -121,6 +123,11 @@ vec3 sphericalAnglesToNormal(vec2 angles) {
         sin(angles.x) * sin(angles.y),
         cos(angles.x)
     );
+}
+
+/// Whether `projView` looks from a point, like the camera, and not along one direction, like a shadow map.
+bool isPerspective(mat4 projView) {
+    return any(notEqual(vec3(projView[0][3], projView[1][3], projView[2][3]), vec3(0.0)));
 }
 
 vec4 shadowClipPosMapping(vec4 pos) {

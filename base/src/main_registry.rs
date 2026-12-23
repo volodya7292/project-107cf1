@@ -1,4 +1,6 @@
 pub mod content;
+mod leaves;
+mod plants;
 
 use crate::overworld::worldgen::presets;
 
@@ -61,10 +63,6 @@ impl MainRegistry {
             &[AABB::new(DVec3::from_element(0.0), DVec3::from_element(1.0))],
         ));
 
-        // Plants: crossed sprites without collision
-        let model_cross =
-            reg.register_block_model(BlockModel::new(&block_model::cross_quads(), &[]).two_sided());
-
         // Foliage: a full collision box without quads of its own
         let model_foliage = reg.register_block_model(BlockModel::new(
             &[],
@@ -102,7 +100,6 @@ impl MainRegistry {
             &content::TerrainModels {
                 solid: model_cube,
                 foliage: model_foliage,
-                plant: model_cross,
             },
         );
 

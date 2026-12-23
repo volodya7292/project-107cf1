@@ -6,12 +6,15 @@
 //!
 //! Every block texture has its own graph, which is what makes materials distinct.
 
+pub mod drawing;
 mod finish;
 pub mod graph;
+mod margin;
 #[cfg(test)]
 pub(crate) mod perception;
 
 use graph::{Evaluator, Tex};
+pub use margin::Margin;
 
 /// Texture pixels along one block: every surface in the world shows pixels of the same size.
 pub const TEXELS_PER_BLOCK: u32 = 32;
@@ -22,8 +25,6 @@ pub enum Orientation {
     /// Always drawn as rendered.
     #[default]
     Fixed,
-    /// May be mirrored left-right (textures with an up direction).
-    MirrorX,
     /// May be mirrored along both axes (textures with a grain direction).
     Mirror,
     /// May be rotated in quarter turns and mirrored (textures without direction).
@@ -75,9 +76,14 @@ impl Palette {
         self.0.is_empty()
     }
 
+    /// Index of the middle tone, which tone 0 stands for.
+    pub fn middle(&self) -> usize {
+        self.0.len() / 2
+    }
+
     /// The color of a tone given in steps around the middle tone.
     fn color(&self, tone: f32) -> [u8; 3] {
-        let idx = tone.round() as i64 + self.0.len() as i64 / 2;
+        let idx = tone.round() as i64 + self.middle() as i64;
         self.0[idx.clamp(0, self.0.len() as i64 - 1) as usize]
     }
 }
@@ -180,14 +186,14 @@ pub struct TextureRecipe {
     hidden: Vec<Tex>,
     overlays: Vec<TextureRecipe>,
     orientation: Orientation,
-    /// Where the outline gets a shadow edge.
-    shadow_edges: Option<Tex>,
     /// Whether the outline is smoothed; see [`TextureRecipe::smooth_outline`].
     smooth_outline: bool,
     /// Amount of grain and whether it only lightens; see [`TextureRecipe::grained`].
     grain: (f32, bool),
     /// See [`TextureRecipe::sparkling`].
     sparkling: bool,
+    /// See [`TextureRecipe::margin`].
+    margin: Option<Margin>,
 }
 
 impl TextureRecipe {
@@ -204,10 +210,10 @@ impl TextureRecipe {
             hidden: Vec::new(),
             overlays: Vec::new(),
             orientation: Orientation::Fixed,
-            shadow_edges: None,
             smooth_outline: false,
             grain: (0.0, false),
             sparkling: false,
+            margin: None,
         }
     }
 
@@ -256,13 +262,6 @@ impl TextureRecipe {
         self
     }
 
-    /// Darkens the outline of the shape where `mask` covers, in a bluer tone (sprites with
-    /// holes). Not everywhere, or the outline looks drawn.
-    pub fn shadow_edges(mut self, mask: impl Into<Tex>) -> Self {
-        self.shadow_edges = Some(mask.into());
-        self
-    }
-
     /// Rounds the outline of the shape: no 1 pixel wide tips or lines, no square bumps. For
     /// organic sprites (leaves), not for ones made of thin lines (grass blades, stems).
     pub fn smooth_outline(mut self) -> Self {
@@ -291,6 +290,13 @@ impl TextureRecipe {
         self
     }
 
+    /// Only what this texture covers of a neighbouring block it grows over. Rendered with the
+    /// same seed, it continues the full texture.
+    pub fn margin(mut self, margin: Margin) -> Self {
+        self.margin = Some(margin);
+        self
+    }
+
     pub fn sparkles(&self) -> bool {
         self.sparkling
     }
@@ -304,9 +310,8 @@ impl TextureRecipe {
             finish::smooth_outline(&mut image);
         }
         finish::remove_lone_shape_pixels(&mut image);
-        if let Some(mask) = &self.shadow_edges {
-            let covered: Vec<bool> = evaluator.eval(mask).coverage.iter().map(|c| *c > 0.5).collect();
-            finish::shadow_edges(&mut image, &covered);
+        if let Some(margin) = self.margin {
+            margin.cut(&mut image, graph::mix(seed, 0x3a96));
         }
         if self.grain.0 > 0.0 {
             finish::grain(&mut image, self.grain.0, self.grain.1, graph::mix(seed, 0x6a41));

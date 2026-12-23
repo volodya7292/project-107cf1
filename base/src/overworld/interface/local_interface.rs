@@ -5,14 +5,13 @@ use crate::main_registry::MainRegistry;
 use crate::overworld::generator::OverworldGenerator;
 use crate::overworld::interface::{LoadedType, OverworldInterface};
 use crate::overworld::position::ClusterPos;
-use crate::overworld::raw_cluster::{RawCluster, deserialize_cluster, serialize_cluster};
+use crate::overworld::raw_cluster::{RawCluster, decode_cluster, encode_cluster};
 use crate::overworld::{ClusterState, OverworldState};
 use crate::registry::Registry;
 use common::glm::{I64Vec3, TVec3};
 use common::moka;
 use common::parking_lot::{Mutex, RwLock};
 use common::types::{ConcurrentCache, HashMap};
-use postcard::ser_flavors::Flavor;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::io::Read;
@@ -56,11 +55,7 @@ fn on_commit(
         let ready_cluster = ClusterState::ready(&cl).unwrap();
         let t_cluster = ready_cluster.unwrap();
 
-        let mut serializer = postcard::Serializer {
-            output: postcard::ser_flavors::StdVec::new(),
-        };
-        serialize_cluster(&t_cluster.raw, registry, &mut serializer).unwrap();
-        let out_data = serializer.output.finalize().unwrap();
+        let out_data = encode_cluster(&t_cluster.raw, registry).unwrap();
         let decompressed_size = out_data.len();
         let compressed_data = lz4_flex::compress(&out_data);
 
@@ -245,8 +240,7 @@ pub struct ClusterData {
 impl ClusterData {
     pub fn load(&self, registry: &Registry) -> RawCluster {
         let bytes = lz4_flex::decompress(&self.compressed_data, self.decompressed_size).unwrap();
-        let mut deserializer = postcard::Deserializer::from_bytes(&bytes);
-        return deserialize_cluster(registry, &mut deserializer).unwrap();
+        decode_cluster(registry, &bytes).unwrap()
     }
 }
 

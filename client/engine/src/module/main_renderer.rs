@@ -186,8 +186,8 @@ pub type MaterialPipelineId = u32;
 
 pub use crate::module::scene::objects::{VertexMeshObject, WrapperObject};
 pub use gpu_types::{
-    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_SPARKLE, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MatComponent,
-    MaterialInfo,
+    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_ROOTED, MATERIAL_FLAG_SPARKLE, MATERIAL_FLAG_THIN,
+    MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MatComponent, MaterialInfo,
 };
 pub use settings::{FPSLimit, MIN_RENDER_SCALE, Settings, TextureQuality, TextureSettings};
 pub use textures::TextureAtlasType;

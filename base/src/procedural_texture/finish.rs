@@ -7,9 +7,6 @@
 use super::graph::{mix, unit};
 use super::{TextureImage, hsv_to_rgb, rgb_to_hsv};
 
-/// Pieces of shadow edge shorter than this many pixels are left out.
-const MIN_EDGE_PIECE: usize = 3;
-
 const SIDES: [(i64, i64); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const AROUND: [(i64, i64); 8] = [
     (1, 0),
@@ -202,31 +199,20 @@ pub(super) fn smooth_outline(image: &mut TextureImage) {
     }
 }
 
-/// How bright a shadow edge is relative to the color it covers.
+/// How bright a shaded pixel is relative to its color.
 const SHADOW_BRIGHTNESS: f32 = 0.85;
 
-/// The color of a shadow edge: the same hue, only darker. The palette carries the hue shifts.
+/// The same hue, only darker. The palette carries the hue shifts.
 fn shadow_color([r, g, b]: [u8; 3]) -> [u8; 3] {
     let (h, s, v) = rgb_to_hsv([r, g, b].map(|c| c as f32 / 255.0));
     hsv_to_rgb(h, s, v * SHADOW_BRIGHTNESS).map(|c| (c * 255.0).round() as u8)
 }
 
-/// Darkens the outline of the shape where `covered` is set: opaque pixels next to a transparent
-/// one. Pieces of outline shorter than [`MIN_EDGE_PIECE`] (diagonals connect) stay as they are.
-pub(super) fn shadow_edges(image: &mut TextureImage, covered: &[bool]) {
-    let grid = Grid::of(image);
-    let count = image.rgba.len() / 4;
-    let edge: Vec<bool> = (0..count)
-        .map(|i| covered[i] && opaque(image, i) && grid.neighbours(i, &SIDES).any(|j| !opaque(image, j)))
-        .collect();
-
-    for piece in pieces(&grid, &edge) {
-        if piece.len() >= MIN_EDGE_PIECE {
-            for i in piece {
-                let shaded = shadow_color(color(image, i));
-                image.rgba[i * 4..i * 4 + 3].copy_from_slice(&shaded);
-            }
-        }
+/// Darkens the pixels in `mask`, like the ground below something that hangs over it.
+pub(super) fn shade(image: &mut TextureImage, mask: &[bool]) {
+    for i in (0..mask.len()).filter(|i| mask[*i]) {
+        let shaded = shadow_color(color(image, i));
+        image.rgba[i * 4..i * 4 + 3].copy_from_slice(&shaded);
     }
 }
 
@@ -421,33 +407,5 @@ mod tests {
         let before = img.clone();
         remove_lone_color_pixels(&mut img);
         assert_eq!(img, before);
-    }
-
-    #[test]
-    fn short_edge_pieces_stay_unshaded() {
-        let mut img = image(&[
-            "........", //
-            ".gggggg.", //
-            ".gggggg.", //
-            ".gggggg.", //
-            "........", //
-            "........", //
-            "........", //
-            "........", //
-        ]);
-        let n = 8;
-        // The whole outline, and a mask that covers only one corner pixel of it
-        let covered = vec![true; n * n];
-        let mut lone = vec![false; n * n];
-        lone[n + 1] = true;
-
-        let mut shaded = img.clone();
-        shadow_edges(&mut shaded, &covered);
-        let shadow = shadow_color(GREEN);
-        assert_eq!(at(&shaded, 3, 1), Some(shadow));
-        assert_eq!(at(&shaded, 3, 2), Some(GREEN), "inside stays");
-
-        shadow_edges(&mut img, &lone);
-        assert_eq!(at(&img, 1, 1), Some(GREEN), "a single edge pixel is no edge");
     }
 }

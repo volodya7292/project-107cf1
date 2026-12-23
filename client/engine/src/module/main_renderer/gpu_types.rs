@@ -79,6 +79,11 @@ pub const MATERIAL_FLAG_CUTOUT: u32 = 2;
 pub const MATERIAL_FLAG_WAVES: u32 = 4;
 /// Single texels glint in direct light, like snow crystals.
 pub const MATERIAL_FLAG_SPARKLE: u32 = 8;
+/// Thin parts like leaves: light shines through to the side that faces away from it.
+pub const MATERIAL_FLAG_THIN: u32 = 16;
+/// Grows from the ground: darkens towards its root and is lit like the ground around it. Vertices
+/// hold the height above the root instead of ambient occlusion.
+pub const MATERIAL_FLAG_ROOTED: u32 = 32;
 
 pub(crate) const N_SHADOW_CASCADES: usize = shader_ids::SHADOW_CASCADES as usize;
 

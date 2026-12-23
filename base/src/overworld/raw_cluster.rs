@@ -8,10 +8,11 @@ use common::glm;
 use common::types::HashMap;
 use entity_data::{ArchetypeState, Component, EntityId, EntityStorage};
 use glm::TVec3;
+use postcard::ser_flavors::Flavor;
 use serde::de::SeqAccess;
-use serde::ser::SerializeTuple;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt::Formatter;
+use std::marker::PhantomData;
 use std::{mem, slice};
 
 #[inline]
@@ -70,6 +71,20 @@ pub struct CellInfo {
     pub active: bool,
     #[serde(default)]
     pub variant: BlockVariant,
+}
+
+/// A cell as saved in [`SHAPED_FORMAT`]. What a block lacked is not known any more: it is whole.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+struct ShapedCell {
+    cell: CellInfo,
+    _shape: u8,
+}
+
+impl From<ShapedCell> for CellInfo {
+    fn from(shaped: ShapedCell) -> Self {
+        shaped.cell
+    }
 }
 
 impl Default for CellInfo {
@@ -351,34 +366,46 @@ pub struct CompressedCluster {
     block_state_storage: EntityStorage,
 }
 
-pub fn serialize_cluster<S>(
-    cluster: &RawCluster,
-    registry: &Registry,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
+/// The first byte of clusters saved while blocks could lack parts. All others start with their number
+/// of cells, a varint whose first byte is at least 0x80.
+const SHAPED_FORMAT: u8 = 2;
+
+/// Bytes to save `cluster` as.
+pub fn encode_cluster(cluster: &RawCluster, registry: &Registry) -> postcard::Result<Vec<u8>> {
     let storage = SerializableEntityStorage {
         registry,
         storage: &cluster.block_state_storage,
     };
-    let mut tup = serializer.serialize_tuple(2)?;
-    tup.serialize_element(&cluster.cells)?;
-    tup.serialize_element(&storage)?;
-    tup.end()
+    let mut serializer = postcard::Serializer {
+        output: postcard::ser_flavors::StdVec::new(),
+    };
+    (&cluster.cells, storage).serialize(&mut serializer)?;
+    serializer.output.finalize()
 }
 
-pub fn deserialize_cluster<'de, D>(registry: &Registry, deserializer: D) -> Result<RawCluster, D::Error>
+/// Reads a saved cluster.
+pub fn decode_cluster(registry: &Registry, bytes: &[u8]) -> postcard::Result<RawCluster> {
+    match bytes {
+        [SHAPED_FORMAT, rest @ ..] => {
+            deserialize_cluster::<ShapedCell, _>(registry, &mut postcard::Deserializer::from_bytes(rest))
+        }
+        _ => deserialize_cluster::<CellInfo, _>(registry, &mut postcard::Deserializer::from_bytes(bytes)),
+    }
+}
+
+/// `C`: how the cells are saved.
+fn deserialize_cluster<'de, C, D>(registry: &Registry, deserializer: D) -> Result<RawCluster, D::Error>
 where
+    C: Deserialize<'de> + Into<CellInfo>,
     D: Deserializer<'de>,
 {
     use serde::de::Visitor;
-    struct TupleVisitor<'a> {
+    struct TupleVisitor<'a, C> {
         registry: &'a Registry,
+        cell: PhantomData<C>,
     }
 
-    impl<'de2> Visitor<'de2> for TupleVisitor<'_> {
+    impl<'de2, C: Deserialize<'de2> + Into<CellInfo>> Visitor<'de2> for TupleVisitor<'_, C> {
         type Value = RawCluster;
 
         fn expecting(&self, formatter: &mut Formatter) -> std::fmt::Result {
@@ -389,7 +416,8 @@ where
         where
             A: SeqAccess<'de2>,
         {
-            let mut cells = seq.next_element::<Vec<CellInfo>>()?.unwrap();
+            let cells = seq.next_element::<Vec<C>>()?.unwrap();
+            let mut cells: Vec<CellInfo> = cells.into_iter().map(Into::into).collect();
             let mut storage_deser = EntityStorageDeserializer {
                 registry: self.registry,
                 storage: Default::default(),
@@ -412,5 +440,54 @@ where
         }
     }
 
-    deserializer.deserialize_tuple(2, TupleVisitor { registry })
+    let visitor = TupleVisitor::<C> {
+        registry,
+        cell: PhantomData,
+    };
+    deserializer.deserialize_tuple(2, visitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::main_registry::MainRegistry;
+
+    #[test]
+    fn clusters_saved_with_shapes_still_load() {
+        let main_registry = MainRegistry::init();
+        let registry = main_registry.registry();
+        let cells: Vec<ShapedCell> = (0..RawCluster::VOLUME)
+            .map(|i| ShapedCell {
+                cell: CellInfo {
+                    block_id: (i % 7) as u16,
+                    sky_light_state: LightLevel::MAX,
+                    active: i % 2 == 0,
+                    variant: BlockVariant::from_raw(i as u8),
+                    ..Default::default()
+                },
+                _shape: (i % 255) as u8 + 1,
+            })
+            .collect();
+        let states = EntityStorage::default();
+        let storage = SerializableEntityStorage {
+            registry,
+            storage: &states,
+        };
+        let saved = postcard::to_stdvec(&(SHAPED_FORMAT, &cells, storage)).unwrap();
+
+        let cluster = decode_cluster(registry, &saved).unwrap();
+        for (cell, shaped) in cluster.cells().iter().zip(&cells) {
+            assert_eq!(cell.block_id, shaped.cell.block_id);
+            assert_eq!(cell.sky_light_state, LightLevel::MAX);
+            assert_eq!(cell.active, shaped.cell.active);
+            assert_eq!(cell.variant, shaped.cell.variant);
+        }
+    }
+
+    #[test]
+    fn unknown_formats_are_rejected() {
+        let main_registry = MainRegistry::init();
+        assert!(decode_cluster(main_registry.registry(), &[9, 0, 0]).is_err());
+        assert!(decode_cluster(main_registry.registry(), &[]).is_err());
+    }
 }

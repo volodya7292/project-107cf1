@@ -27,6 +27,7 @@ mod preview;
 pub mod prop;
 #[cfg(test)]
 mod tests;
+pub mod tree;
 pub mod world_structure;
 
 pub use biome::Biome;

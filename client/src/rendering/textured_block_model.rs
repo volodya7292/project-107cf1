@@ -1,13 +1,16 @@
 use crate::rendering::texture_material::Opacity;
 use crate::rendering::vertex_packing::{
-    MATERIAL_ID_BITS, POSITION_MARGIN, POSITION_STEPS_PER_BLOCK, TEX_UV_STEPS_PER_UNIT,
+    AO_PLACE_HEIGHT, MATERIAL_ID_BITS, PLANT_HEIGHT_RANGE, POSITION_MARGIN, POSITION_STEPS_PER_BLOCK,
+    TEX_UV_STEPS_PER_UNIT,
 };
 use crate::resource_mapping::ResourceMapping;
-use base::overworld::block_appearance::{BranchGeometry, FoliageShade, QuadPresets};
+use base::overworld::block_appearance::FoliageShade;
 use base::overworld::block_model::{BlockModel, MAX_MODEL_OVERHANG, Quad};
 use base::overworld::facing::Facing;
+use base::overworld::foliage_shape::FoliageShape;
+use base::overworld::plant_shape::{MAX_PLANT_HEIGHT, PlantShape};
 use base::overworld::raw_cluster::RawCluster;
-use base::procedural_texture::Orientation;
+use base::procedural_texture::{Margin, Orientation};
 use common::glm;
 use common::glm::{U32Vec2, U32Vec3, UVec4, Vec2, Vec3};
 use engine::attributes_impl;
@@ -25,6 +28,7 @@ attributes_impl!(PackedVertex, pack1, pack2);
 
 const POSITION_RANGE: f32 = RawCluster::SIZE as f32 + 2.0 * POSITION_MARGIN;
 const _: () = assert!(POSITION_MARGIN == MAX_MODEL_OVERHANG);
+const _: () = assert!(PLANT_HEIGHT_RANGE == MAX_PLANT_HEIGHT);
 const _: () = assert!(POSITION_RANGE * POSITION_STEPS_PER_BLOCK <= 65535.0);
 
 impl VertexPositionImpl for PackedVertex {
@@ -39,16 +43,20 @@ impl VertexPositionImpl for PackedVertex {
 }
 
 /// One of the 3 steps of [`VertexAo::Own`] between AO levels `0..=3`: level 3 (nothing occludes) is 255.
-pub const AO_STEP: u8 = u8::MAX / 3;
+const AO_STEP: u8 = u8::MAX / 3;
 
 /// Ambient occlusion of a vertex.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum VertexAo {
     /// The vertex's own AO, 255 where nothing occludes. Blended per triangle.
     Own(u8),
-    /// AO levels (`0..=3`, 2 bits per corner, corner 0 lowest) of all 4 corners of the vertex's quad
-    /// and which of them the vertex is. Blended over the whole quad.
-    Quad { levels: u8, corner: u8 },
+    /// AO levels (`0..=3`, 2 bits per corner, corner 0 lowest) of the 4 corners of a face and where
+    /// on it the vertex is, in halves of its edges (`0..=2`). Corner `i` is at `[i & 1, i >> 1] * 2`.
+    /// Blended over the whole face.
+    Face { levels: u8, at: [u8; 2] },
+    /// Of plants: the height above the root, `0..=255` for up to [`MAX_PLANT_HEIGHT`] blocks. The
+    /// shader darkens them towards the root and lets the wind move the tips.
+    Height(u8),
 }
 
 impl VertexAo {
@@ -56,7 +64,14 @@ impl VertexAo {
     pub fn own(self) -> u8 {
         match self {
             Self::Own(ao) => ao,
-            Self::Quad { levels, corner } => (levels >> (2 * corner) & 3) * AO_STEP,
+            Self::Height(_) => u8::MAX,
+            Self::Face { levels, at } => {
+                let weight = |along: u8, bit: u8| (if bit == 1 { along } else { 2 - along }) as u32;
+                let sum: u32 = (0..4u8)
+                    .map(|i| (levels >> (2 * i) & 3) as u32 * weight(at[0], i & 1) * weight(at[1], i >> 1))
+                    .sum();
+                (sum * AO_STEP as u32 / 4) as u8
+            }
         }
     }
 }
@@ -80,6 +95,8 @@ pub struct Vertex {
     pub waving: bool,
     /// Moves in the wind.
     pub swaying: bool,
+    /// Of a quad that is drawn over another one in the same plane.
+    pub overlay: bool,
 }
 
 impl Vertex {
@@ -99,15 +116,18 @@ impl Vertex {
         let pack1_0 = ((enc_pos[0] & 0xffff) << 16) | (enc_pos[1] & 0xffff);
         let pack1_1 = ((enc_pos[2] & 0xffff) << 16) | ((enc_normal[0] & 0xff) << 8) | (enc_normal[1] & 0xff);
         debug_assert!(self.material_id < 1 << MATERIAL_ID_BITS);
-        let (ao, ao_mode) = match self.ao {
-            VertexAo::Quad { levels, corner } => (levels as u32, 1 | (corner as u32 & 3) << 1),
+        let (ao, ao_place) = match self.ao {
+            VertexAo::Face { levels, at: [u, v] } => (levels as u32, 1 + u as u32 + 3 * v as u32),
             VertexAo::Own(ao) => (ao as u32, 0),
+            VertexAo::Height(height) => (height as u32, AO_PLACE_HEIGHT),
         };
         let pack1_2 = ((enc_normal[2] & 0xff) << 24)
             | (ao << 16)
-            | (ao_mode << MATERIAL_ID_BITS)
+            | (ao_place << MATERIAL_ID_BITS)
             | (self.material_id & ((1 << MATERIAL_ID_BITS) - 1));
-        let pack1_3 = ((enc_tex_uv[0] & 0xffff) << 16) | (enc_tex_uv[1] & 0xffff);
+        debug_assert!(enc_tex_uv[0] < 1 << 15);
+        let pack1_3 =
+            ((self.overlay as u32) << 31) | ((enc_tex_uv[0] & 0x7fff) << 16) | (enc_tex_uv[1] & 0xffff);
 
         // Light levels use 15 bits each, which leaves bits 15 and 31 for the motion flags
         debug_assert!(self.lighting < 1 << 15 && self.sky_lighting < 1 << 15);
@@ -133,24 +153,25 @@ impl PackedVertex {
         let normal =
             Vec3::new(((p1 >> 8) & 0xff) as f32, (p1 & 0xff) as f32, (p2 >> 24) as f32) / 254.0 * 2.0;
         let ao = ((p2 >> 16) & 0xff) as u8;
-        let ao_mode = (p2 >> MATERIAL_ID_BITS) & 7;
+        let ao_place = ((p2 >> MATERIAL_ID_BITS) & 15) as u8;
         Vertex {
             position: position.add_scalar(-POSITION_MARGIN),
             normal: normal.add_scalar(-1.0),
-            tex_uv: Vec2::new((p3 >> 16) as f32, (p3 & 0xffff) as f32) / TEX_UV_STEPS_PER_UNIT,
-            ao: if ao_mode & 1 != 0 {
-                VertexAo::Quad {
+            tex_uv: Vec2::new((p3 >> 16 & 0x7fff) as f32, (p3 & 0xffff) as f32) / TEX_UV_STEPS_PER_UNIT,
+            ao: match ao_place {
+                0 => VertexAo::Own(ao),
+                place if place as u32 == AO_PLACE_HEIGHT => VertexAo::Height(ao),
+                place => VertexAo::Face {
                     levels: ao,
-                    corner: (ao_mode >> 1) as u8,
-                }
-            } else {
-                VertexAo::Own(ao)
+                    at: [(place - 1) % 3, (place - 1) / 3],
+                },
             },
             lighting: (self.pack2 & 0x7fff) as u16,
             sky_lighting: ((self.pack2 >> 16) & 0x7fff) as u16,
             material_id: p2 & ((1 << MATERIAL_ID_BITS) - 1),
             waving: (self.pack2 >> 15) & 1 != 0,
             swaying: self.pack2 >> 31 != 0,
+            overlay: p3 >> 31 != 0,
         }
     }
 }
@@ -171,6 +192,11 @@ impl QuadTexUV {
             Vec2::new(u1, v0),
             Vec2::new(u1, v1),
         ])
+    }
+
+    /// Those of the 4 vertices.
+    pub fn corners(&self) -> [Vec2; 4] {
+        self.0
     }
 
     /// Center-cropped UVs matching the physical edge lengths of `quad`, capped at 1 block.
@@ -207,7 +233,6 @@ pub struct TexturedQuad {
 pub fn orient_uvs(vertices: &mut [Vertex; 4], orientation: Orientation, choice: u32) {
     let (flip_u, flip_v, transpose) = match orientation {
         Orientation::Fixed => return,
-        Orientation::MirrorX => (choice & 1 != 0, false, false),
         Orientation::Mirror => (choice & 1 != 0, choice & 2 != 0, false),
         Orientation::Free => (choice & 1 != 0, choice & 2 != 0, choice & 4 != 0),
     };
@@ -245,27 +270,32 @@ impl QuadMaterial {
     }
 }
 
-/// [`BranchGeometry`] with the bark and end-grain materials of its diagonal beam.
-#[derive(Copy, Clone)]
-pub struct TexturedBranch {
-    pub geometry: BranchGeometry,
-    pub side_material_id: u32,
-    pub end_material_id: u32,
-}
-
-/// [`QuadPresets`] with the shade variant materials (`[Neutral, Dark, Light]`) of its quads.
-#[derive(Copy, Clone)]
-pub struct TexturedPresets {
-    pub presets: QuadPresets,
+/// [`FoliageShape`] with the shade variant materials (`[Neutral, Dark, Light]`) of its quads.
+pub struct TexturedFoliage {
+    pub shape: FoliageShape,
     pub materials: [u32; FoliageShade::COUNT],
-    /// Texture coordinates along one block: quads show pixels as large as those of the blocks.
-    pub uv_per_block: f32,
 }
 
-impl TexturedPresets {
+impl TexturedFoliage {
     pub fn material(&self, shade: FoliageShade) -> u32 {
         self.materials[shade as usize]
     }
+}
+
+/// [`PlantShape`] with the material of its quads.
+pub struct TexturedPlant {
+    pub shape: PlantShape,
+    pub material_id: u32,
+}
+
+/// Materials with which natural ground is drawn over other ground (see
+/// [`BlockAppearance::as_ground`](base::overworld::block_appearance::BlockAppearance::as_ground)).
+#[derive(Copy, Clone)]
+pub struct TexturedGround {
+    /// Ground is drawn over ground with a lower rank.
+    pub rank: u8,
+    /// Over the edges of neighbours, by [`Margin::index`].
+    pub margins: Option<[u32; Margin::COUNT]>,
 }
 
 pub struct TexturedBlockModel {
@@ -275,9 +305,10 @@ pub struct TexturedBlockModel {
     inner_quad_vertices: Range<usize>,
     side_shapes_equality: [bool; 3],
     merge_enabled: bool,
-    presets: Option<TexturedPresets>,
-    branch: Option<TexturedBranch>,
-    two_sided: bool,
+    foliage: Option<TexturedFoliage>,
+    bark: Option<u32>,
+    plant: Option<TexturedPlant>,
+    ground: Option<TexturedGround>,
 }
 
 impl TexturedBlockModel {
@@ -293,9 +324,10 @@ impl TexturedBlockModel {
             inner_quad_vertices: model.inner_quads_range(),
             side_shapes_equality: [false; 3],
             merge_enabled: true,
-            presets: None,
-            branch: None,
-            two_sided: model.is_two_sided(),
+            foliage: None,
+            bark: None,
+            plant: None,
+            ground: None,
         };
 
         // Pre-sort the first quad of each side so face-merging can compare neighbouring faces
@@ -384,6 +416,7 @@ impl TexturedBlockModel {
                         material_id,
                         waving: false,
                         swaying: false,
+                        overlay: false,
                     })
                     .collect();
 
@@ -406,24 +439,43 @@ impl TexturedBlockModel {
         self
     }
 
-    /// Uses hardcoded per-role quad presets rotated by the block's stored orientation.
-    pub fn with_presets(mut self, presets: Option<TexturedPresets>) -> Self {
-        self.presets = presets;
+    /// Draws leaves on the quads that the variant and the position of a block pick.
+    pub fn with_foliage(mut self, foliage: Option<TexturedFoliage>) -> Self {
+        self.foliage = foliage;
         self
     }
 
-    pub fn presets(&self) -> Option<&TexturedPresets> {
-        self.presets.as_ref()
+    pub fn foliage(&self) -> Option<&TexturedFoliage> {
+        self.foliage.as_ref()
     }
 
-    /// Emits a variant-oriented diagonal branch beam.
-    pub fn with_branch(mut self, branch: Option<TexturedBranch>) -> Self {
-        self.branch = branch;
+    /// Draws the beams of a branch with this material.
+    pub fn with_branch(mut self, bark: Option<u32>) -> Self {
+        self.bark = bark;
         self
     }
 
-    pub fn branch(&self) -> Option<&TexturedBranch> {
-        self.branch.as_ref()
+    pub fn branch(&self) -> Option<u32> {
+        self.bark
+    }
+
+    /// Draws a plant on the quads its position picks.
+    pub fn with_plant(mut self, plant: Option<TexturedPlant>) -> Self {
+        self.plant = plant;
+        self
+    }
+
+    pub fn plant(&self) -> Option<&TexturedPlant> {
+        self.plant.as_ref()
+    }
+
+    pub fn with_ground(mut self, ground: Option<TexturedGround>) -> Self {
+        self.ground = ground;
+        self
+    }
+
+    pub fn ground(&self) -> Option<&TexturedGround> {
+        self.ground.as_ref()
     }
 
     pub fn merge_enabled(&self) -> bool {
@@ -442,11 +494,6 @@ impl TexturedBlockModel {
     pub fn get_quads_by_facing(&self, facing: Facing) -> &[TexturedQuad] {
         let range = self.side_quad_vertices[facing as usize].clone();
         &self.quads[range]
-    }
-
-    /// Whether the quads are seen from both sides (see [`BlockModel::two_sided`]).
-    pub fn is_two_sided(&self) -> bool {
-        self.two_sided
     }
 
     pub fn get_inner_quads(&self) -> &[TexturedQuad] {
@@ -492,20 +539,8 @@ mod tests {
     #[test]
     fn orientations_offer_the_expected_variants() {
         assert_eq!(variants(Orientation::Fixed), 1);
-        assert_eq!(variants(Orientation::MirrorX), 2);
         assert_eq!(variants(Orientation::Mirror), 4);
         assert_eq!(variants(Orientation::Free), 8);
-    }
-
-    #[test]
-    fn mirror_x_keeps_the_up_direction() {
-        for choice in 0..8 {
-            let mut quad = unit_quad();
-            orient_uvs(&mut quad, Orientation::MirrorX, choice);
-            for (turned, original) in quad.iter().zip(unit_quad()) {
-                assert_eq!(turned.tex_uv.y, original.tex_uv.y);
-            }
-        }
     }
 
     #[test]
@@ -532,11 +567,13 @@ mod tests {
     #[test]
     fn quad_ao_and_material_survive_packing() {
         let material_id = (1 << MATERIAL_ID_BITS) - 1;
-        for corner in 0..4 {
+        // Levels at the corners, their means halfway along the edges and in the middle
+        let expected = [3.0, 1.5, 0.0, 2.0, 1.5, 1.0, 1.0, 1.5, 2.0];
+        for (place, level) in expected.into_iter().enumerate() {
             let vertex = Vertex {
-                ao: VertexAo::Quad {
+                ao: VertexAo::Face {
                     levels: 0b10_01_00_11,
-                    corner,
+                    at: [place as u8 % 3, place as u8 / 3],
                 },
                 material_id,
                 ..Default::default()
@@ -544,7 +581,7 @@ mod tests {
             let unpacked = vertex.pack().unpack();
             assert_eq!(unpacked.ao, vertex.ao);
             assert_eq!(unpacked.material_id, material_id);
-            assert_eq!(unpacked.ao.own(), [3, 0, 1, 2][corner as usize] * AO_STEP);
+            assert_eq!(unpacked.ao.own(), (level * AO_STEP as f32) as u8);
         }
         let plain = Vertex {
             ao: VertexAo::Own(170),
@@ -553,6 +590,13 @@ mod tests {
         };
         let unpacked = plain.pack().unpack();
         assert_eq!((unpacked.ao, unpacked.material_id), (VertexAo::Own(170), 5));
+        let plant = Vertex {
+            ao: VertexAo::Height(200),
+            swaying: true,
+            ..plain
+        };
+        let unpacked = plant.pack().unpack();
+        assert_eq!((unpacked.ao, unpacked.swaying), (VertexAo::Height(200), true));
     }
 
     #[test]

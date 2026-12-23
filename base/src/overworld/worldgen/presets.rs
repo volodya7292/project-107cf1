@@ -6,7 +6,10 @@ use super::density::{self as d, Density};
 use super::deposit::Deposit;
 use super::material::{self as m, Condition, MaterialProvider, Thickness, cond};
 use super::palette::BlockPalette;
-use super::prop::{Boulder, PlacementRule, Positions, PropDistribution, SingleBlock, Tree, TreeShape};
+use super::prop::{
+    AnyOf, Boulder, PlacementRule, PlantGroup, PlantGroups, Positions, Prop, PropDistribution, SingleBlock,
+};
+use super::tree::{Broadleaf, Conifer, Tree, TreeBlocks, TreeForm, Trunk};
 use super::world_structure::{WorldSettings, WorldStructure};
 use crate::registry::Registry;
 
@@ -230,6 +233,104 @@ fn patches(salt: &str, scale: f32, coverage: f32) -> Density {
     d::fbm2d(salt, 1.0 / scale, 2).remap(-1.0, 1.0, coverage * 2.0 - 1.6, coverage * 2.0 + 0.6)
 }
 
+/// Field that is 0 along winding ways, a few blocks wide, and 1 beside them.
+fn beside_ways() -> Density {
+    d::fbm2d("ways", 1.0 / 45.0, 2).abs().remap(0.05, 0.13, 0.0, 1.0)
+}
+
+/// Groups of plants on grass, one per `spacing x spacing` blocks. Each is given by its share among
+/// the groups and by what grows up to which distance from its middle.
+fn plant_groups(
+    p: &BlockPalette,
+    salt: &str,
+    spacing: u32,
+    chance: f32,
+    groups: &[(f32, &[(f32, &str)])],
+) -> PropDistribution {
+    let groups = PlantGroups {
+        salt: salt.into(),
+        spacing,
+        groups: groups
+            .iter()
+            .map(|(share, rings)| PlantGroup {
+                share: *share,
+                rings: rings
+                    .iter()
+                    .map(|(radius, name)| (*radius, p.block(name)))
+                    .collect(),
+            })
+            .collect(),
+    };
+    PropDistribution::new(
+        salt,
+        groups,
+        Positions::JitteredGrid {
+            spacing: 1,
+            jitter: 0.0,
+        },
+    )
+    .chance(chance)
+    .density(beside_ways())
+    .rule(PlacementRule::GroundY(SEA_LEVEL + 1..i64::MAX))
+    .rule(PlacementRule::OnBlocks(vec![p.block_id("grass")]))
+}
+
+/// Grass of many forms: high grass only in small groups, so it does not block the view.
+fn meadow_grass(p: &BlockPalette) -> PropDistribution {
+    plant_groups(
+        p,
+        "meadow_grass",
+        6,
+        0.8,
+        &[
+            (0.08, &[(1.3, "high_grass"), (2.2, "tall_grass")]),
+            (0.08, &[(1.3, "high_arching_grass"), (2.2, "tall_grass")]),
+            (0.06, &[(1.3, "high_broad_grass"), (2.2, "broad_grass")]),
+            (0.18, &[(1.5, "tall_grass"), (2.3, "short_grass")]),
+            (0.15, &[(1.5, "broad_grass"), (2.3, "short_grass")]),
+            (0.13, &[(1.4, "upright_grass"), (2.2, "sparse_grass")]),
+            (0.17, &[(2.1, "sparse_grass")]),
+            (0.15, &[(2.2, "short_grass")]),
+        ],
+    )
+}
+
+fn meadow_flowers(p: &BlockPalette) -> PropDistribution {
+    plant_groups(
+        p,
+        "meadow_flowers",
+        11,
+        0.75,
+        &[
+            (0.26, &[(1.4, "daisy"), (2.2, "short_grass")]),
+            (0.22, &[(1.4, "flower_red"), (2.0, "daisy")]),
+            (0.26, &[(1.5, "flower_yellow"), (2.2, "short_grass")]),
+            (0.17, &[(1.0, "lupine"), (2.0, "daisy")]),
+            (0.09, &[(0.8, "hollyhock"), (1.8, "tall_grass")]),
+        ],
+    )
+}
+
+/// Deep grass with a few flowers for the green parts of mountains.
+fn mountain_meadow(p: &BlockPalette) -> PropDistribution {
+    plant_groups(
+        p,
+        "mountain_meadow",
+        6,
+        0.85,
+        &[
+            (0.17, &[(1.9, "high_grass"), (2.6, "tall_grass")]),
+            (0.15, &[(1.9, "high_arching_grass"), (2.6, "tall_grass")]),
+            (0.10, &[(1.7, "high_broad_grass"), (2.5, "broad_grass")]),
+            (0.18, &[(1.8, "tall_grass"), (2.5, "short_grass")]),
+            (0.14, &[(1.6, "upright_grass"), (2.4, "sparse_grass")]),
+            (0.10, &[(1.2, "lupine"), (2.2, "tall_grass")]),
+            (0.09, &[(1.4, "flower_yellow"), (2.2, "short_grass")]),
+            (0.07, &[(1.4, "daisy"), (2.2, "short_grass")]),
+        ],
+    )
+}
+
 fn boulders(p: &BlockPalette, salt: &str, spacing: u32, chance: f32) -> PropDistribution {
     PropDistribution::new(
         salt,
@@ -252,42 +353,129 @@ fn dirt_thickness() -> Thickness {
     }
 }
 
-fn tree_logs(
-    p: &BlockPalette,
-    prefix: &str,
-) -> [crate::overworld::block::BlockState<crate::registry::StatelessBlock>; 3] {
+fn tree(p: &BlockPalette, form: TreeForm) -> Box<dyn Prop> {
+    let [log, branch, leaves] = match form {
+        TreeForm::Conifer(_) => ["spruce_log", "spruce_branch", "spruce_leaves"],
+        _ => ["log", "log_branch", "leaves"],
+    }
+    .map(|name| p.block(name));
+    Box::new(Tree::new(TreeBlocks { log, branch, leaves }, form))
+}
+
+fn young_tree() -> TreeForm {
+    TreeForm::Sapling { height: (5.0, 6.5) }
+}
+
+/// Wide crown on a few strong boughs.
+fn oak() -> TreeForm {
+    TreeForm::Broadleaf(Broadleaf {
+        trunk: Trunk {
+            height: 10.5,
+            width: 2,
+        },
+        boughs: 7,
+        length: 8.4,
+        rise: 2,
+        droop: 0,
+        thickness: 23.0,
+        first: 0.42,
+        leaves: 2.45,
+        flatness: 0.7,
+    })
+}
+
+/// Short and thick, with boughs that hang at their ends.
+fn old_oak() -> TreeForm {
+    TreeForm::Broadleaf(Broadleaf {
+        trunk: Trunk {
+            height: 7.5,
+            width: 3,
+        },
+        boughs: 6,
+        length: 8.6,
+        rise: 1,
+        droop: 1,
+        thickness: 24.0,
+        first: 0.42,
+        leaves: 2.6,
+        flatness: 0.62,
+    })
+}
+
+/// High and narrow.
+fn beech() -> TreeForm {
+    TreeForm::Broadleaf(Broadleaf {
+        trunk: Trunk {
+            height: 17.0,
+            width: 2,
+        },
+        boughs: 10,
+        length: 6.0,
+        rise: 2,
+        droop: 0,
+        thickness: 18.0,
+        first: 0.42,
+        leaves: 2.4,
+        flatness: 0.75,
+    })
+}
+
+fn spruce() -> TreeForm {
+    TreeForm::Conifer(Conifer {
+        trunk: Trunk {
+            height: 16.0,
+            width: 1,
+        },
+        radius: 3.7,
+    })
+}
+
+fn big_spruce() -> TreeForm {
+    TreeForm::Conifer(Conifer {
+        trunk: Trunk {
+            height: 26.0,
+            width: 2,
+        },
+        radius: 5.3,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn tree_forms() -> [(&'static str, TreeForm); 6] {
     [
-        p.block(prefix),
-        p.block(&format!("{prefix}_medium")),
-        p.block(&format!("{prefix}_thin")),
+        ("young tree", young_tree()),
+        ("oak", oak()),
+        ("old oak", old_oak()),
+        ("beech", beech()),
+        ("spruce", spruce()),
+        ("big spruce", big_spruce()),
     ]
 }
 
-fn round_tree(p: &BlockPalette) -> Tree {
-    Tree {
-        logs: tree_logs(p, "log"),
-        branch: Some(p.block("log_branch")),
-        leaves: p.block("leaves"),
-        trunk_height: 6..=11,
-        shape: TreeShape::Round { radius: (3.0, 4.5) },
-    }
+/// Trees on `ground`, on average one per `spacing x spacing` blocks if the chance is 1.
+fn trees(
+    p: &BlockPalette,
+    salt: &str,
+    kinds: impl IntoIterator<Item = (f32, TreeForm)>,
+    ground: &str,
+    (spacing, jitter): (u32, f32),
+    chance: f32,
+) -> PropDistribution {
+    PropDistribution::new(
+        salt,
+        AnyOf::new(kinds.into_iter().map(|(share, form)| (share, tree(p, form)))),
+        Positions::JitteredGrid { spacing, jitter },
+    )
+    .chance(chance)
+    .rule(PlacementRule::GroundY(SEA_LEVEL + 1..i64::MAX))
+    .rule(PlacementRule::MaxSlope(2))
+    .rule(PlacementRule::OnBlocks(vec![p.block_id(ground)]))
+    .rule(PlacementRule::MinBiomeWeight(0.5))
 }
 
-fn conifer(p: &BlockPalette) -> Tree {
-    Tree {
-        logs: tree_logs(p, "spruce_log"),
-        branch: None,
-        leaves: p.block("spruce_leaves"),
-        trunk_height: 10..=18,
-        shape: TreeShape::Conifer { radius: (2.6, 4.0) },
-    }
-}
-
-fn tree_rules(dist: PropDistribution, ground: u16) -> PropDistribution {
-    dist.rule(PlacementRule::GroundY(SEA_LEVEL + 1..i64::MAX))
-        .rule(PlacementRule::MaxSlope(2))
-        .rule(PlacementRule::OnBlocks(vec![ground]))
-        .rule(PlacementRule::MinBiomeWeight(0.5))
+/// Thins the forest out in places, from 0.2 up to its full density.
+fn forest_patches() -> Density {
+    d::fbm2d("forest_patches", 1.0 / 90.0, 2).remap(-1.0, 1.0, 0.2, 1.6)
 }
 
 /// The default world: continents and oceans, seven climate-driven biomes, rivers, caves and ores.
@@ -339,18 +527,17 @@ pub fn overworld(registry: &Registry) -> WorldStructure {
         grassy.clone(),
     )
     .map_color(0x8db360)
-    .prop(tree_rules(
-        PropDistribution::new(
-            "plains_trees",
-            round_tree(p),
-            Positions::JitteredGrid {
-                spacing: 18,
-                jitter: 0.8,
-            },
-        )
-        .chance(0.3),
-        p.block_id("grass"),
-    ));
+    .prop(trees(
+        p,
+        "plains_oaks",
+        [(0.75, oak()), (0.25, old_oak())],
+        "grass",
+        (48, 0.8),
+        0.5,
+    ))
+    .prop(
+        trees(p, "plains_trees", [(1.0, young_tree())], "grass", (18, 0.8), 0.3).apart_from("plains_oaks", 9),
+    );
 
     let forest = Biome::new(
         "forest",
@@ -361,19 +548,29 @@ pub fn overworld(registry: &Registry) -> WorldStructure {
         grassy.clone(),
     )
     .map_color(0x2f6b2a)
-    .prop(tree_rules(
-        PropDistribution::new(
+    .prop(
+        trees(
+            p,
             "forest_trees",
-            round_tree(p),
-            Positions::JitteredGrid {
-                spacing: 6,
-                jitter: 0.85,
-            },
+            [(0.35, oak()), (0.12, old_oak()), (0.53, beech())],
+            "grass",
+            (14, 0.6),
+            0.85,
         )
-        .chance(0.9)
-        .density(d::fbm2d("forest_patches", 1.0 / 90.0, 2).remap(-1.0, 1.0, 0.2, 1.6)),
-        p.block_id("grass"),
-    ));
+        .density(forest_patches()),
+    )
+    .prop(
+        trees(
+            p,
+            "young_forest_trees",
+            [(1.0, young_tree())],
+            "grass",
+            (8, 0.8),
+            0.7,
+        )
+        .density(forest_patches())
+        .apart_from("forest_trees", 5),
+    );
 
     let taiga = Biome::new(
         "taiga",
@@ -384,18 +581,17 @@ pub fn overworld(registry: &Registry) -> WorldStructure {
         grassy.clone(),
     )
     .map_color(0x31594a)
-    .prop(tree_rules(
-        PropDistribution::new(
-            "taiga_trees",
-            conifer(p),
-            Positions::JitteredGrid {
-                spacing: 6,
-                jitter: 0.8,
-            },
-        )
-        .chance(0.75),
-        p.block_id("grass"),
-    ));
+    .prop(trees(
+        p,
+        "big_taiga_trees",
+        [(1.0, big_spruce())],
+        "grass",
+        (24, 0.7),
+        0.6,
+    ))
+    .prop(
+        trees(p, "taiga_trees", [(1.0, spruce())], "grass", (8, 0.7), 0.75).apart_from("big_taiga_trees", 6),
+    );
 
     let tundra = Biome::new(
         "tundra",
@@ -410,17 +606,13 @@ pub fn overworld(registry: &Registry) -> WorldStructure {
         ),
     )
     .map_color(0xdfe9ee)
-    .prop(tree_rules(
-        PropDistribution::new(
-            "tundra_trees",
-            conifer(p),
-            Positions::JitteredGrid {
-                spacing: 14,
-                jitter: 0.8,
-            },
-        )
-        .chance(0.15),
-        p.block_id("snow"),
+    .prop(trees(
+        p,
+        "tundra_trees",
+        [(1.0, spruce())],
+        "snow",
+        (14, 0.8),
+        0.15,
     ));
 
     let dunes = (1.0 - d::fbm2d("dunes", 1.0 / 70.0, 2).abs()).square() * 9.0;
@@ -492,42 +684,64 @@ pub fn overworld(registry: &Registry) -> WorldStructure {
         with_shore(p, &ice, mountain_surface),
     )
     .map_color(0x8a8580)
-    .prop(tree_rules(
-        PropDistribution::new(
+    .prop(
+        trees(
+            p,
             "mountain_trees",
-            conifer(p),
-            Positions::JitteredGrid {
-                spacing: 9,
-                jitter: 0.8,
-            },
+            [(0.8, spruce()), (0.2, big_spruce())],
+            "grass",
+            (11, 0.7),
+            0.4,
         )
-        .chance(0.4)
         .rule(PlacementRule::GroundY(SEA_LEVEL + 1..85)),
-        p.block_id("grass"),
-    ));
+    );
 
-    let flowers =
-        |block: &str, salt: &str| ground_cover(p, block, "grass", 2, 0.5, Some(patches(salt, 45.0, 0.3)));
     let plains = plains
+        .prop(meadow_flowers(p))
+        .prop(meadow_grass(p))
         .prop(ground_cover(
             p,
-            "tall_grass",
+            "clover",
             "grass",
             2,
-            0.4,
-            Some(patches("plains_grass", 60.0, 0.75)),
+            0.5,
+            Some(patches("clover", 30.0, 0.6)),
         ))
-        .prop(flowers("flower_red", "red_meadows"))
-        .prop(flowers("flower_yellow", "yellow_meadows"))
         .prop(boulders(p, "plains_boulders", 40, 0.25));
     let forest = forest
-        .prop(ground_cover(p, "tall_grass", "grass", 2, 0.3, None))
-        .prop(flowers("flower_yellow", "forest_flowers"));
+        .prop(plant_groups(
+            p,
+            "forest_plants",
+            6,
+            0.75,
+            &[
+                (0.34, &[(1.8, "fern"), (2.3, "short_grass")]),
+                (0.18, &[(2.1, "clover")]),
+                (0.14, &[(1.5, "daisy"), (2.2, "fern")]),
+                (0.14, &[(1.5, "broad_grass"), (2.2, "short_grass")]),
+                (0.16, &[(2.0, "sparse_grass")]),
+                (0.04, &[(1.1, "hollyhock"), (2.0, "clover")]),
+            ],
+        ))
+        .prop(ground_cover(p, "clover", "grass", 3, 0.4, None));
     let taiga = taiga
-        .prop(ground_cover(p, "tall_grass", "grass", 3, 0.3, None))
+        .prop(plant_groups(
+            p,
+            "taiga_plants",
+            7,
+            0.75,
+            &[
+                (0.45, &[(1.5, "fern"), (2.0, "sparse_grass")]),
+                (0.25, &[(1.2, "upright_grass"), (1.9, "sparse_grass")]),
+                (0.20, &[(1.8, "sparse_grass")]),
+                (0.10, &[(1.0, "lupine"), (1.8, "short_grass")]),
+            ],
+        ))
         .prop(boulders(p, "taiga_boulders", 28, 0.3));
     let tundra = tundra.prop(boulders(p, "tundra_boulders", 22, 0.35));
-    let mountains = mountains.prop(boulders(p, "mountain_boulders", 16, 0.4));
+    let mountains = mountains
+        .prop(boulders(p, "mountain_boulders", 16, 0.4))
+        .prop(mountain_meadow(p));
 
     // Every biome shares the same ores, so their pockets are placed once for all of them
     let ores = ores(p);
@@ -603,30 +817,19 @@ pub fn flat(registry: &Registry) -> WorldStructure {
     .prop(
         PropDistribution::new(
             "flat_trees",
-            round_tree(p),
+            AnyOf::new(
+                [(0.6, young_tree()), (0.3, oak()), (0.1, old_oak())]
+                    .map(|(share, form)| (share, tree(p, form))),
+            ),
             Positions::JitteredGrid {
-                spacing: 24,
-                jitter: 0.8,
+                spacing: 26,
+                jitter: 0.6,
             },
         )
-        .chance(0.35),
+        .chance(0.4),
     )
-    .prop(ground_cover(
-        p,
-        "tall_grass",
-        "grass",
-        2,
-        0.35,
-        Some(patches("flat_grass", 50.0, 0.7)),
-    ))
-    .prop(ground_cover(
-        p,
-        "flower_red",
-        "grass",
-        3,
-        0.5,
-        Some(patches("flat_flowers", 40.0, 0.3)),
-    ));
+    .prop(meadow_flowers(p))
+    .prop(meadow_grass(p));
 
     WorldStructure::new(settings)
         .climate_param("uniform", d::constant(0.0), 1.0)

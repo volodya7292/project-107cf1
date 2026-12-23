@@ -218,7 +218,7 @@ impl ReadOnlyOverworldAccessorImpl for OverworldAccessor {
                     let mut closest_inter = None;
                     let mut min_length = f64::MAX;
 
-                    for aabb in model.aabbs() {
+                    for aabb in model.collision_boxes(data) {
                         if let Some(inter) = aabb
                             .translate(&curr_block_pos)
                             .ray_intersection(ray_origin, ray_dir)
@@ -232,11 +232,9 @@ impl ReadOnlyOverworldAccessorImpl for OverworldAccessor {
                         }
                     }
 
-                    if min_length > max_ray_length {
-                        return None;
-                    }
+                    // The ray goes on where it misses the boxes of the block
                     if let Some(inter) = closest_inter {
-                        return Some((curr_block_upos, inter.facing()));
+                        return (min_length <= max_ray_length).then(|| (curr_block_upos, inter.facing()));
                     }
                 }
             } else {

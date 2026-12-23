@@ -94,7 +94,48 @@ struct RtProp {
     chance: f32,
     density: Option<NodeId>,
     rules: Vec<PlacementRule>,
+    /// Indices of other props, and how many blocks to stay away from them.
+    apart: Vec<(usize, i64)>,
     seed: u64,
+}
+
+/// Where a prop may be placed, if the terrain allows it.
+struct PropCandidate {
+    x: i64,
+    z: i64,
+    /// `0..1`, for the chance that it is placed.
+    roll: f32,
+    seed: u64,
+}
+
+impl RtProp {
+    /// The candidate in a cell of the grid.
+    fn candidate(&self, cx: i64, cz: i64) -> PropCandidate {
+        let h = hash::hash2(self.seed, cx, cz);
+        let jitter_range = self.jitter * self.spacing as f32;
+        let offset = |h: u64| {
+            let center = (self.spacing as f32 - jitter_range) * 0.5;
+            (center + hash::unit_f32(h) * jitter_range).floor() as i64
+        };
+        PropCandidate {
+            x: cx * self.spacing + offset(hash::mix64(h ^ 1)),
+            z: cz * self.spacing + offset(hash::mix64(h ^ 2)),
+            roll: hash::unit_f32(hash::mix64(h ^ 3)),
+            seed: hash::mix64(h ^ 4),
+        }
+    }
+
+    /// Whether a candidate that the terrain may still rule out is closer than `distance`.
+    fn may_be_near(&self, x: i64, z: i64, distance: i64) -> bool {
+        let cells =
+            |v: i64| (v - distance).div_euclid(self.spacing)..=(v + distance).div_euclid(self.spacing);
+        cells(x)
+            .flat_map(|cx| cells(z).map(move |cz| self.candidate(cx, cz)))
+            .any(|other| {
+                let (dx, dz) = (other.x - x, other.z - z);
+                other.roll < self.chance && dx * dx + dz * dz < distance * distance
+            })
+    }
 }
 
 struct RtDeposit {
@@ -237,6 +278,8 @@ pub struct WorldGen {
     deposits: Vec<RtDeposit>,
     /// Indexed by block id.
     block_light: Vec<BlockLight>,
+    /// See [`Block::yields_to_wood`](crate::overworld::block::Block::yields_to_wood).
+    yields_to_wood: Vec<bool>,
     /// Highest and lowest Y a prop block can have, relative to the terrain surface below its anchor.
     prop_reach: (i64, i64),
     /// Whether any biome's materials may fill cells that are not solid terrain.
@@ -268,7 +311,9 @@ impl WorldGen {
             .collect();
 
         let mut rt_biomes = Vec::with_capacity(biomes.len());
-        let mut rt_props = Vec::new();
+        let mut rt_props: Vec<RtProp> = Vec::new();
+        // How many distributions there are with each salt
+        let mut salts = HashMap::<u64, u64>::default();
         let mut rt_deposits: Vec<RtDeposit> = Vec::new();
         // Deposits shared by several biomes are placed once for all of them
         let mut deposit_ids = HashMap::<*const DepositDef, usize>::default();
@@ -280,8 +325,19 @@ impl WorldGen {
                 .map(|p| biome.climate.iter().find(|(name, _)| *name == p.name).unwrap().1)
                 .collect();
 
+            let first_prop = rt_props.len();
             for dist in &biome.props {
                 let Positions::JitteredGrid { spacing, jitter } = dist.positions;
+                let apart = dist.apart.iter().map(|(salt, distance)| {
+                    let earlier = &biome.props[..rt_props.len() - first_prop];
+                    let other = earlier.iter().position(|other| other.salt.0 == salt.0);
+                    let other = other.expect("props can only stay apart from earlier ones of their biome");
+                    (first_prop + other, *distance as i64)
+                });
+                let apart = apart.collect();
+                let same_salt = salts.entry(dist.salt.0).or_default();
+                let prop_seed = hash::combine(hash::combine(seed, dist.salt.0), *same_salt);
+                *same_salt += 1;
                 rt_props.push(RtProp {
                     biome: biome_idx as u16,
                     bounds: dist.prop.bounds(),
@@ -291,7 +347,8 @@ impl WorldGen {
                     chance: dist.chance,
                     density: dist.density.as_ref().map(|d| dc.add_root(d)),
                     rules: dist.rules.clone(),
-                    seed: hash::combine(hash::combine(seed, dist.salt.0), rt_props.len() as u64),
+                    apart,
+                    seed: prop_seed,
                 });
             }
 
@@ -391,6 +448,11 @@ impl WorldGen {
                     passes: b.can_pass_light(),
                     attenuation: b.light_attenuation(),
                 })
+                .collect(),
+            yields_to_wood: registry
+                .blocks()
+                .iter()
+                .map(|block| block.yields_to_wood())
                 .collect(),
             levels,
             grid_n,
@@ -738,7 +800,7 @@ impl WorldGen {
         roll: f32,
         ctx: &mut DensityCtx,
     ) -> Option<I64Vec3> {
-        if roll >= prop.chance {
+        if roll >= prop.chance || !prop.prop.wants(self.seed, x, z) {
             return None;
         }
         let blend = self.biome_at(x, z);
@@ -775,8 +837,11 @@ impl WorldGen {
                 return None;
             }
         }
-
-        Some(I64Vec3::new(x, ground + 1, z))
+        let crowded = prop
+            .apart
+            .iter()
+            .any(|(other, distance)| self.props[*other].may_be_near(x, z, *distance));
+        (!crowded).then(|| I64Vec3::new(x, ground + 1, z))
     }
 
     /// Visits, in a deterministic order, all props whose bounds intersect the XZ area `[min, max]`.
@@ -797,25 +862,12 @@ impl WorldGen {
 
             for cz in cmin.y..=cmax.y {
                 for cx in cmin.x..=cmax.x {
-                    let h = hash::hash2(prop.seed, cx, cz);
-                    let jitter_range = prop.jitter * prop.spacing as f32;
-                    let offset = |h: u64| {
-                        let center = (prop.spacing as f32 - jitter_range) * 0.5;
-                        (center + hash::unit_f32(h) * jitter_range).floor() as i64
-                    };
-                    let x = cx * prop.spacing + offset(hash::mix64(h ^ 1));
-                    let z = cz * prop.spacing + offset(hash::mix64(h ^ 2));
-
+                    let PropCandidate { x, z, roll, seed } = prop.candidate(cx, cz);
                     if x < amin.x || x > amax.x || z < amin.y || z > amax.y {
                         continue;
                     }
-                    let roll = hash::unit_f32(hash::mix64(h ^ 3));
                     if let Some(anchor) = self.validate_candidate(prop, x, z, roll, ctx) {
-                        visit(PropInstance {
-                            prop,
-                            anchor,
-                            seed: hash::mix64(h ^ 4),
-                        });
+                        visit(PropInstance { prop, anchor, seed });
                     }
                 }
             }
@@ -1116,6 +1168,10 @@ impl WorldGen {
         }
 
         impl PropSink for Sink<'_> {
+            fn ground_at(&self, x: i64, z: i64) -> i64 {
+                self.world.surface_at(self.anchor.x + x, self.anchor.z + z) + 1 - self.anchor.y
+            }
+
             fn set(&mut self, offset: I64Vec3, block: BlockState<StatelessBlock>, replace: Replace) {
                 let rel = self.anchor + offset - self.origin;
                 let light = self.world.block_light(block.block_id);
@@ -1126,12 +1182,12 @@ impl WorldGen {
                         let top = &mut self.shade.opaque_top[ring_index(rel.x, rel.z)];
                         *top = (*top).max(rel.y + self.origin.y);
                     }
-                } else if inside_xz && rel.y >= SIZE_I && light.attenuation > 0 {
+                } else if inside_xz && rel.y >= SIZE_I {
                     // Dims the light entering the cluster from above. Cells can be written by
                     // several props; resolve them like real cells would be.
                     let key = (rel.x as u8, rel.z as u8, rel.y + self.origin.y);
                     match replace {
-                        Replace::Always => {
+                        Replace::Always | Replace::IfYielding => {
                             self.shade.dimming_above.insert(key, light.attenuation);
                         }
                         Replace::IfEmpty => {
@@ -1145,10 +1201,11 @@ impl WorldGen {
                 }
                 let pos = ClusterBlockPos::new(rel.x as usize, rel.y as usize, rel.z as usize);
                 let mut data = self.cluster.get_mut(&pos);
-                if replace == Replace::IfEmpty
-                    && (data.block_id() != self.world.settings.empty_block.block_id
-                        || !data.liquid_state().is_empty())
-                {
+                let is_free = data.liquid_state().is_empty()
+                    && (data.block_id() == self.world.settings.empty_block.block_id
+                        || replace == Replace::IfYielding
+                            && self.world.yields_to_wood[data.block_id() as usize]);
+                if replace != Replace::Always && !is_free {
                     return;
                 }
                 data.set(block);

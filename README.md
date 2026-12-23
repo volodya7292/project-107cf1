@@ -27,6 +27,7 @@ A voxel game engine and sandbox built from scratch in Rust with a custom Vulkan 
 - Climate-driven biomes with blended terrain, 3D caves and overhangs, depth-based material layers and trees
 - Rivers, ore pockets, boulders, plants and trees with light-filtering foliage; selectable world types
 - Procedural pixel-art block textures from node graphs, registered together with each block and turned at random per face
+- Material transitions: ground grows over the edges of neighbouring ground
 - Block-based voxel world with 24³ cluster chunks
 - Day-night cycle: a 20-minute day, saved with the world
 - Dynamic lighting with light propagation

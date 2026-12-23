@@ -6,6 +6,7 @@
 #include "../../../engine/shaders/object3d.glsl"
 #include "../../../engine/shaders/clouds.glsl"
 #include "liquid_wave.glsl"
+#include "shared_constants.h"
 
 layout(location = 0) in Output {
     vec2 tex_uv;
@@ -33,6 +34,28 @@ float ambientOcclusion() {
     vec4 levels = vec4(uvec4(c, c >> 2, c >> 4, c >> 6) & 3u) / 3.0;
     vec2 f = smoothstep(0.0, 1.0, clamp(vs_in.ao_quad_uv, 0.0, 1.0));
     return mix(mix(levels.x, levels.y, f.x), mix(levels.z, levels.w, f.x), f.y);
+}
+
+// Ambient occlusion of a plant by the ground and its own stems, from the height above its root in
+// blocks. Soft: plants stand in the ground, not in a hole.
+float rootOcclusion(float height) {
+    return mix(0.48, 1.0, smoothstep(0.0, 0.6, height));
+}
+
+// Quads of plants that are seen almost edge-on would show as thin needles, so the parts that turn
+// away further than this (sine of the angle to the line of sight) are left out.
+#define PLANT_EDGE_ON 0.14
+
+bool isEdgeOn(vec3 pos, vec3 viewRayDir) {
+    // Shadows do not depend on where the camera is
+    vec3 sight = isPerspective(info.camera.proj_view) ? viewRayDir : info.light_dir.xyz;
+    vec3 across = cross(dFdx(pos), dFdy(pos));
+    return abs(dot(across, sight)) < PLANT_EDGE_ON * length(across);
+}
+
+// Direct light on leaves: soft like on a cloud, and some of it reaches around to the far side.
+float leafLight(float NdotL) {
+    return pow(max(NdotL + 0.45, 0.0) / 1.45, 1.25);
 }
 
 vec3 hash33(vec3 p) {
@@ -144,9 +167,9 @@ void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sample
     if (mat.diffuse_tex_id == uint(-1)) {
         sampled_mat.diffuse = mat.diffuse;
     } else if ((mat.flags & MATERIAL_FLAG_UV_MAPPED) != 0u) {
-        // Pixel art and sprites: one texture per quad, no anti-tiling. Its UVs lie within 0..1, and the
-        // edges of the quad must not wrap to the other side of the texture in `textureAtlas`
-        vec2 inside = clamp(coord, 0.0, 0.99999);
+        // Pixel art and sprites: no anti-tiling. Quads that show the texture once must not wrap to its
+        // other side at their edges in `textureAtlas`; those longer than it (branches) repeat it
+        vec2 inside = mix(clamp(coord, 0.0, 0.99999), coord, greaterThan(coord, vec2(1.0 + 1.0 / 256.0)));
         sampled_mat.diffuse = textureAtlas(albedoAtlas, info.tex_atlas_info.x, inside, mat.diffuse_tex_id);
     } else if (dist < 42.0) {
         sampled_mat.diffuse = textureNoTile(albedoAtlas, info.tex_atlas_info.x, triplan_coord2, mat.diffuse_tex_id);
@@ -169,8 +192,12 @@ void sample_material(uint id, vec2 coord, float dist, out SampledMaterial sample
 }
 
 void main() {
-    // Quads drawn without back-face culling are lit on the side that faces the viewer
-    vec3 surfaceNormal = gl_FrontFacing ? vs_in.surface_normal : -vs_in.surface_normal;
+    // Quads drawn without back-face culling are lit on the side that faces the viewer, except for
+    // plants and leaves: from both sides, plants are lit like the ground and leaves like their crown
+    uint flags = materials[vs_in.material_id].flags;
+    bool rooted = (flags & MATERIAL_FLAG_ROOTED) != 0u;
+    bool foliage = (flags & MATERIAL_FLAG_THIN) != 0u;
+    vec3 surfaceNormal = gl_FrontFacing || foliage ? vs_in.surface_normal : -vs_in.surface_normal;
     vec3 N = normalize(surfaceNormal);
     vec3 toFrag = vs_in.world_pos - info.camera.pos.xyz;
     float dist = length(toFrag);
@@ -189,10 +216,13 @@ void main() {
     float pixelGrid = materials[vs_in.material_id].pixel_grid;
     vec3 texelId = round(texelCenter(vs_in.local_pos, vs_in.tex_uv, pixelGrid) * (2.0 * pixelGrid));
 
+    // Uses derivatives too
+    bool edgeOn = rooted && isEdgeOn(vs_in.world_pos, viewRayDir);
+
 #if defined(CLUSTER_CUTOUT) && RENDER_GBUFFER_TRANSPARENCY == 0 && RENDER_CLOSEST_DEPTHS == 0
     // Cutout (foliage, plants). The solid depth pass discards too, so holes show what is behind.
-    if ((materials[vs_in.material_id].flags & MATERIAL_FLAG_CUTOUT) != 0u) {
-        if (mat.diffuse.a < CUTOUT_ALPHA_THRESHOLD) {
+    if ((flags & MATERIAL_FLAG_CUTOUT) != 0u) {
+        if (mat.diffuse.a < CUTOUT_ALPHA_THRESHOLD || edgeOn) {
             discard;
         }
         mat.diffuse.a = 1.0;
@@ -200,7 +230,7 @@ void main() {
 #endif
 
     // Liquid surfaces: shade with smooth swell + organic isotropic ripples
-    bool waving = (materials[vs_in.material_id].flags & MATERIAL_FLAG_WAVES) != 0u && N.y > 0.5;
+    bool waving = (flags & MATERIAL_FLAG_WAVES) != 0u && N.y > 0.5;
     float waveHeight = 0.0;
     if (waving) {
         vec2 wavePos = vs_in.world_pos.xz + vec2(info.origin_block.xz & 1023);
@@ -209,15 +239,13 @@ void main() {
         N = normalize(vec3(-slope.x, 1.0, -slope.y));
     }
 
-    uint flags = materials[vs_in.material_id].flags;
     vec3 toLight = info.light_dir.xyz;
     float NdotL = dot(N, toLight);
-    // Thin foliage lets some light through, its far side glows a little
-    bool foliage = (flags & MATERIAL_FLAG_CUTOUT) != 0u;
-    float lambert = foliage ? max(NdotL, -0.4 * NdotL) : max(NdotL, 0.0);
+    float lambert = foliage && !rooted ? leafLight(NdotL) : max(NdotL, 0.0);
 
     // Smooth voxel ambient occlusion for rich corner/crevice depth without crushing darks
-    float ao = mix(0.45, 1.0, pow(clamp(ambientOcclusion(), 1e-4, 1.0), 1.2));
+    float openness = rooted ? rootOcclusion(vs_in.ao * float(PLANT_HEIGHT_RANGE)) : ambientOcclusion();
+    float ao = mix(0.45, 1.0, pow(clamp(openness, 1e-4, 1.0), 1.2));
 
     // Direct light of the sun or moon. Closed caves get none, also where no shadow cascade reaches.
     float skyLevel = dot(vs_in.sky_light, vec3(0.2126, 0.7152, 0.0722));

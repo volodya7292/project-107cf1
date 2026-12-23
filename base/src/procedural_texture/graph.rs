@@ -12,6 +12,7 @@
 //!     + t::scatter(12.0, t::Stamp::pixel(-1.0));
 //! ```
 
+use super::drawing::{self, Area, Shape};
 use common::types::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Mul, Sub};
@@ -121,31 +122,7 @@ enum Node {
     Fringe {
         depth: (u32, u32),
     },
-    Blades {
-        count: u32,
-        height: (u32, u32),
-        spread: f32,
-        lean: f32,
-    },
-    Disc {
-        center: (f32, f32),
-        radius: f32,
-        petals: u32,
-    },
-    Leaves {
-        count: u32,
-        length: (f32, f32),
-        slenderness: f32,
-        spread: f32,
-    },
-    Frond {
-        count: u32,
-        length: (f32, f32),
-        slenderness: f32,
-        spread: f32,
-        width: f32,
-        splay: f32,
-    },
+    Drawing(Vec<(Area, Shape)>),
     // Operators
     Add(Tex, Tex),
     Sub(Tex, Tex),
@@ -403,97 +380,10 @@ pub fn fringe(depth: (u32, u32)) -> Tex {
     Tex::new(Node::Fringe { depth })
 }
 
-/// Curved blades growing from the bottom edge, rooted within `spread` (fraction of the tile width)
-/// around the middle and bending by up to `lean` pixels. Values run from -2 at the roots to 2 at
-/// the tips. Sparse, not periodic.
-pub fn blades(count: u32, height: (u32, u32), spread: f32, lean: f32) -> Tex {
-    Tex::new(Node::Blades {
-        count,
-        height,
-        spread,
-        lean,
-    })
-}
-
-/// A disc around `center` (tile fractions) with `radius` pixels; `petals > 0` scallops its rim.
-/// Values run from -2 in the middle to 2 at the rim. Sparse, not periodic.
-pub fn disc(center: (f32, f32), radius: f32, petals: u32) -> Tex {
-    Tex::new(Node::Disc {
-        center,
-        radius,
-        petals,
-    })
-}
-
-/// A spray of `count` separate leaves radiating from the middle of the tile, denser towards the
-/// middle and ragged at the rim. The rim wanders, so a foliage quad does not read as a square
-/// tile; leaves still reach the corners often enough that neighbouring quads overlap. Leaves are
-/// round-ended, `length` pixels long and `slenderness` times as wide (0.45: broad leaves, 0.2: needles).
-/// `spread` is the half-extent of the spray as a fraction of half the tile; no leaf pixel lies past
-/// it. Each leaf has its own tone, lit from the top left: a light edge on that side, a dark one on
-/// the other; later leaves lie over earlier ones. Sparse, not periodic.
-pub fn leaves(count: u32, length: (f32, f32), slenderness: f32, spread: f32) -> Tex {
-    assert!(length.0 > 0.0 && length.0 <= length.1 && slenderness > 0.0);
-    Tex::new(Node::Leaves {
-        count,
-        length,
-        slenderness,
-        spread,
-    })
-}
-
-/// A hanging frond: `count` elliptic leaves along a central rib from the top towards the tip.
-/// Each leaf starts at the rib and angles down and sideways by `splay` radians; towards the tip
-/// leaves get shorter. `spread` is half the frond length as a fraction of half the tile, and
-/// `width` scales its horizontal extent relative to its length. Sparse, not periodic.
-pub fn frond(count: u32, length: (f32, f32), slenderness: f32, spread: f32, width: f32, splay: f32) -> Tex {
-    assert!(length.0 > 0.0 && length.0 <= length.1 && slenderness > 0.0 && width > 0.0 && splay >= 0.0);
-    Tex::new(Node::Frond {
-        count,
-        length,
-        slenderness,
-        spread,
-        width,
-        splay,
-    })
-}
-
-/// Leaves of a [`frond`] at its tip are this much shorter than those at its root.
-const FROND_TAPER: f32 = 0.58;
-
-/// Draws an elliptic leaf around `center` pointing along `angle`, lit from the top left.
-fn draw_leaf(
-    field: &mut Field,
-    n: usize,
-    (cx, cy): (f32, f32),
-    angle: f32,
-    (half_length, half_width): (f32, f32),
-    tone: f32,
-) {
-    let reach = half_length.ceil() as i64 + 1;
-    let (ca, sa) = (angle.cos(), angle.sin());
-    for dy in -reach..=reach {
-        for dx in -reach..=reach {
-            let (x, y) = (cx.floor() as i64 + dx, cy.floor() as i64 + dy);
-            let (ox, oy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let along = (ox * ca + oy * sa) / half_length;
-            let across = -ox * sa + oy * ca;
-            if along.abs() > 1.0 || across.abs() > half_width * (1.0 - along * along).sqrt() {
-                continue;
-            }
-            let (nu, nv) = (along * 0.4, across / half_width);
-            let (nx, ny) = (nu * ca - nv * sa, nu * sa + nv * ca);
-            let lit = -(nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
-            let shade = if lit > 0.5 {
-                1.0
-            } else if lit < -0.25 {
-                -1.0
-            } else {
-                0.0
-            };
-            field.set_clipped(n, x, y, tone + shade);
-        }
-    }
+/// Shapes at given places, each clipped to its area; later ones lie over earlier ones. Values are
+/// tones from 0 (the darkest color of a palette) upwards. Sparse, not periodic.
+pub fn drawing(shapes: Vec<(Area, Shape)>) -> Tex {
+    Tex::new(Node::Drawing(shapes))
 }
 
 // Evaluation
@@ -519,7 +409,7 @@ impl Field {
         }
     }
 
-    fn empty(n: usize) -> Self {
+    pub(super) fn empty(n: usize) -> Self {
         Self {
             value: vec![0.0; n * n],
             coverage: vec![0.0; n * n],
@@ -532,7 +422,7 @@ impl Field {
         self.coverage[i] = 1.0;
     }
 
-    fn set_clipped(&mut self, n: usize, x: i64, y: i64, value: f32) {
+    pub(super) fn set_clipped(&mut self, n: usize, x: i64, y: i64, value: f32) {
         if (0..n as i64).contains(&x) && (0..n as i64).contains(&y) {
             self.set_wrapped(n, x, y, value);
         }
@@ -587,7 +477,7 @@ fn hash01(seed: u64, x: i64, y: i64) -> f32 {
     unit(mix(mix(seed, x as u64), y as u64))
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -595,16 +485,26 @@ impl Rng {
         mix(self.0, 0x51ed)
     }
 
-    fn unit(&mut self) -> f32 {
+    pub(crate) fn unit(&mut self) -> f32 {
         unit(self.next())
     }
 
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+    pub(crate) fn range(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.unit()
     }
 
-    fn int(&mut self, lo: u32, hi: u32) -> u32 {
+    pub(crate) fn int(&mut self, lo: u32, hi: u32) -> u32 {
         lo + (self.next() % (hi.max(lo) - lo + 1) as u64) as u32
+    }
+
+    pub(crate) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.int(0, items.len() as u32 - 1) as usize]
+    }
+
+    pub(crate) fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.int(0, i as u32) as usize);
+        }
     }
 }
 
@@ -1059,175 +959,7 @@ impl Evaluator {
                 }
                 field
             }
-            Node::Blades {
-                count,
-                height,
-                spread,
-                lean,
-            } => {
-                let mut rng = Rng(self.next_seed());
-                let mut field = Field::empty(n);
-                for _ in 0..*count {
-                    let root = nf * 0.5 + rng.range(-0.5, 0.5) * spread * nf;
-                    let h = rng.int(height.0, height.1) as i64;
-                    let bend = rng.range(-*lean, *lean);
-                    let tone = rng.range(-0.6, 0.6);
-                    for i in 0..h {
-                        let t = i as f32 / h.max(1) as f32;
-                        let x = (root + bend * t * t).floor() as i64;
-                        let y = n as i64 - 1 - i;
-                        let value = (-2.0 + 4.0 * t + tone).round();
-                        field.set_clipped(n, x, y, value);
-                        // Thicker near the root
-                        if t < 0.35 {
-                            field.set_clipped(n, x + 1, y, value - 1.0);
-                        }
-                    }
-                }
-                field
-            }
-            Node::Disc {
-                center,
-                radius,
-                petals,
-            } => {
-                let mut field = Field::empty(n);
-                let (cx, cy) = (center.0 * nf, center.1 * nf);
-                for y in 0..n {
-                    for x in 0..n {
-                        let (ox, oy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                        let distance = (ox * ox + oy * oy).sqrt();
-                        let rim = if *petals > 0 {
-                            radius * (0.62 + 0.38 * (oy.atan2(ox) * *petals as f32).cos().abs())
-                        } else {
-                            *radius
-                        };
-                        if distance <= rim {
-                            let value = (-2.0 + 4.0 * distance / radius.max(1e-3)).round();
-                            field.set_wrapped(n, x as i64, y as i64, value);
-                        }
-                    }
-                }
-                field
-            }
-            Node::Leaves {
-                count,
-                length,
-                slenderness,
-                spread,
-            } => {
-                let mut rng = Rng(self.next_seed());
-                let outline = self.next_seed();
-                let mut field = Field::empty(n);
-                for _ in 0..*count {
-                    let half_length = rng.range(length.0, length.1) * 0.5;
-                    let half_width = (half_length * slenderness).max(0.6);
-                    // Leaves fill the quad, including the corners, so neighbouring sprays overlap.
-                    let limit = (spread * nf * 0.5 - 2.0).max(0.0);
-                    let sx = rng.range(-1.0, 1.0);
-                    let sy = rng.range(-1.0, 1.0);
-                    let crowd = 0.62 + 0.38 * rng.unit();
-                    let (cx, cy) = (nf * 0.5 + sx * crowd * limit, nf * 0.5 + sy * crowd * limit);
-                    let direction = if sx == 0.0 && sy == 0.0 {
-                        rng.range(0.0, TAU)
-                    } else {
-                        sy.atan2(sx)
-                    };
-                    // Leaves point outwards, give or take
-                    let angle = direction + rng.range(-0.9, 0.9);
-                    let tone = rng.range(-1.4, 1.4).round();
-
-                    let reach = half_length.ceil() as i64 + 1;
-                    for dy in -reach..=reach {
-                        for dx in -reach..=reach {
-                            let (x, y) = (cx.floor() as i64 + dx, cy.floor() as i64 + dy);
-                            let (ox, oy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                            let along = (ox * angle.cos() + oy * angle.sin()) / half_length;
-                            let across = -ox * angle.sin() + oy * angle.cos();
-                            // Elliptic: round at both ends instead of pointed
-                            if along.abs() > 1.0 || across.abs() > half_width * (1.0 - along * along).sqrt() {
-                                continue;
-                            }
-                            let half = spread * nf * 0.5;
-                            let px = x as f32 + 0.5 - nf * 0.5;
-                            let py = y as f32 + 0.5 - nf * 0.5;
-                            if px.abs() > half || py.abs() > half {
-                                continue;
-                            }
-                            // A shallow ragged rim, so the spray is not a hard square, while the
-                            // quad stays covered enough for neighbouring sprays to overlap.
-                            let rim = value_noise(px / nf + 0.5, py / nf + 0.5, 6, 6, outline);
-                            let bite = 0.6 + 2.2 * rim;
-                            if px.abs().max(py.abs()) > half - bite && hash01(outline, x, y) > 0.45 {
-                                continue;
-                            }
-                            // Lit from the top left like a slightly curved blade: normal across
-                            // the leaf, turned into the tile
-                            let (nu, nv) = (along * 0.4, across / half_width);
-                            let (nx, ny) = (
-                                nu * angle.cos() - nv * angle.sin(),
-                                nu * angle.sin() + nv * angle.cos(),
-                            );
-                            let lit = -(nx + ny) * std::f32::consts::FRAC_1_SQRT_2;
-                            let shade = if lit > 0.5 {
-                                1.0
-                            } else if lit < -0.25 {
-                                -1.0
-                            } else {
-                                0.0
-                            };
-                            field.set_clipped(n, x, y, tone + shade);
-                        }
-                    }
-                }
-                field
-            }
-            Node::Frond {
-                count,
-                length,
-                slenderness,
-                spread,
-                width,
-                splay,
-            } => {
-                let mut rng = Rng(self.next_seed());
-                let mut field = Field::empty(n);
-                let (reach_x, reach_y) = (spread * width * nf * 0.5, spread * nf * 0.5);
-                for i in 0..*count {
-                    // From the root down, so leaves nearer the tip lie over those above them
-                    let place = (i as f32 + rng.unit()) / *count as f32;
-                    let taper = 1.0 - FROND_TAPER * place * place;
-                    let side = if rng.next() & 1 == 0 { 1.0 } else { -1.0 };
-                    let splay = (splay + rng.range(-0.18, 0.18)).max(0.0);
-                    let (dx, dy) = (side * splay.sin(), splay.cos());
-                    // Exact ellipse support along X and Y so no leaf pixel ever exceeds the frond box
-                    let extent_x = dx.abs() + dx.hypot(dy * slenderness);
-                    let extent_y = dy.hypot(dx * slenderness);
-                    let max_half_x = (reach_x - 1.0).max(0.0) / extent_x.max(1e-3);
-                    let max_half_y = (reach_y - 1.0).max(0.0) / extent_y.max(1e-3);
-                    let half_length = (rng.range(length.0, length.1) * taper * 0.5)
-                        .min(max_half_x)
-                        .min(max_half_y);
-                    if half_length < 1.0 {
-                        continue;
-                    }
-                    let top_y = nf * 0.5 - reach_y + 1.0 + (extent_y - dy).max(0.0) * half_length;
-                    let bottom_y = nf * 0.5 + reach_y - 1.0 - (dy + extent_y) * half_length;
-                    let root_y = top_y + place * (bottom_y - top_y).max(0.0);
-                    let (cx, cy) = (nf * 0.5 + dx * half_length, root_y + dy * half_length);
-                    let half_width = (half_length * slenderness).max(0.65);
-                    let tone = rng.range(-1.4, 1.4).round();
-                    draw_leaf(
-                        &mut field,
-                        n,
-                        (cx, cy),
-                        dy.atan2(dx),
-                        (half_length, half_width),
-                        tone,
-                    );
-                }
-                field
-            }
+            Node::Drawing(shapes) => drawing::draw(n, shapes, &mut Rng(self.next_seed())),
             Node::Add(a, b) => {
                 let (a, b) = (self.eval(a), self.eval(b));
                 Field::zip(&a, &b, |x, y| x + y)

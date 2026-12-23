@@ -1,5 +1,7 @@
+use crate::overworld::branch_shape::BranchShape;
 use crate::overworld::facing::Facing;
 use crate::overworld::occluder::Occluder;
+use crate::overworld::raw_cluster::BlockDataImpl;
 use crate::physics::aabb::AABB;
 use approx::AbsDiffEq;
 use common::glm;
@@ -75,26 +77,6 @@ pub fn cube_quads(p0: Vec3, p1: Vec3) -> [Quad; 6] {
     ]
 }
 
-/// Two vertical quads crossing on the block's vertical axis. They are meant to be seen from both
-/// sides (see [`BlockModel::two_sided`]). They span `min..max` horizontally (along both diagonals)
-/// and `y0..y1` vertically.
-fn crossed_planes(min: f32, max: f32, y0: f32, y1: f32) -> [Quad; 2] {
-    let diagonal = |x0: f32, z0: f32, x1: f32, z1: f32| {
-        Quad::new([
-            Vec3::new(x0, y1, z0),
-            Vec3::new(x0, y0, z0),
-            Vec3::new(x1, y1, z1),
-            Vec3::new(x1, y0, z1),
-        ])
-    };
-    [diagonal(min, min, max, max), diagonal(min, max, max, min)]
-}
-
-/// Crossed sprites for plants. Slightly inset so the quads never coincide with block sides.
-pub fn cross_quads() -> [Quad; 2] {
-    crossed_planes(0.1, 0.9, 0.0, 1.0)
-}
-
 /// Largest distance block geometry may reach outside its block, in blocks.
 pub const MAX_MODEL_OVERHANG: f32 = 1.0;
 
@@ -103,8 +85,13 @@ pub struct BlockModel {
     side_quads_range: [Range<usize>; 6],
     inner_quads_range: Range<usize>,
     occluder: Occluder,
-    aabbs: Vec<AABB>,
-    two_sided: bool,
+    collision: Collision,
+}
+
+enum Collision {
+    Boxes(Vec<AABB>),
+    /// Of the [`BranchShape`] that the cell stores.
+    Branch,
 }
 
 pub fn determine_quad_side(quad: &Quad) -> Option<Facing> {
@@ -148,8 +135,7 @@ impl BlockModel {
             side_quads_range: Default::default(),
             inner_quads_range: Default::default(),
             occluder: Default::default(),
-            aabbs: aabbs.to_vec(),
-            two_sided: false,
+            collision: Collision::Boxes(aabbs.to_vec()),
         };
 
         let mut inner_quads = Vec::<Quad>::new();
@@ -184,15 +170,12 @@ impl BlockModel {
         model
     }
 
-    /// Marks the quads as seen from both sides: renderers draw them without back-face culling
-    /// instead of needing a second quad facing the other way.
-    pub fn two_sided(mut self) -> Self {
-        self.two_sided = true;
-        self
-    }
-
-    pub fn is_two_sided(&self) -> bool {
-        self.two_sided
+    /// For branches: their geometry comes from what the cells store.
+    pub fn branch() -> BlockModel {
+        BlockModel {
+            collision: Collision::Branch,
+            ..Self::new(&[], &[])
+        }
     }
 
     pub fn occluder(&self) -> Occluder {
@@ -209,8 +192,16 @@ impl BlockModel {
         &self.quads[range]
     }
 
-    pub fn aabbs(&self) -> &[AABB] {
-        &self.aabbs
+    /// Collision boxes of the block `data` of this model, relative to the block.
+    pub fn collision_boxes(&self, data: &impl BlockDataImpl) -> impl Iterator<Item = AABB> + '_ {
+        let (boxes, branch) = match &self.collision {
+            Collision::Boxes(boxes) => (boxes.as_slice(), None),
+            Collision::Branch => {
+                let branch = BranchShape::from_variant(data.variant());
+                (&[][..], Some(branch.collision_box()))
+            }
+        };
+        boxes.iter().copied().chain(branch)
     }
 
     pub fn all_quads(&self) -> &[Quad] {

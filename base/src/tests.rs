@@ -3,11 +3,10 @@ use crate::overworld::block::BlockVariant;
 use crate::overworld::block_model::Quad;
 use crate::overworld::facing::Facing;
 use crate::overworld::position::{ClusterBlockPos, RelativeBlockPos};
-use crate::overworld::raw_cluster::{BlockDataImpl, RawCluster, deserialize_cluster, serialize_cluster};
+use crate::overworld::raw_cluster::{BlockDataImpl, RawCluster, decode_cluster, encode_cluster};
 use approx::assert_abs_diff_eq;
 use common::glm;
 use common::glm::{I32Vec3, Vec3};
-use postcard::ser_flavors::Flavor;
 
 #[test]
 fn cluster_serialization() {
@@ -24,15 +23,8 @@ fn cluster_serialization() {
         s
     });
 
-    let mut ser = postcard::Serializer {
-        output: postcard::ser_flavors::StdVec::new(),
-    };
-    serialize_cluster(&cluster, main_registry.registry(), &mut ser).unwrap();
-    let data = ser.output.finalize().unwrap();
-    assert!(!data.is_empty());
-
-    let mut deser = postcard::Deserializer::from_flavor(postcard::de_flavors::Slice::new(&data));
-    let cluster = deserialize_cluster(main_registry.registry(), &mut deser).unwrap();
+    let data = encode_cluster(&cluster, main_registry.registry()).unwrap();
+    let cluster = decode_cluster(main_registry.registry(), &data).unwrap();
 
     let b_data = cluster.get(&ClusterBlockPos::new(1, 4, 9));
     assert_eq!(b_data.variant(), BlockVariant::from_raw(21));

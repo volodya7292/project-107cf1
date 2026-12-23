@@ -2,8 +2,8 @@ use base::procedural_texture::Orientation;
 use common::glm::Vec4;
 use engine::module::main_renderer::MatComponent;
 use engine::module::main_renderer::{
-    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_SPARKLE, MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MaterialInfo,
-    TEXTURE_ID_NONE,
+    MATERIAL_FLAG_CUTOUT, MATERIAL_FLAG_ROOTED, MATERIAL_FLAG_SPARKLE, MATERIAL_FLAG_THIN,
+    MATERIAL_FLAG_UV_MAPPED, MATERIAL_FLAG_WAVES, MaterialInfo, TEXTURE_ID_NONE,
 };
 
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
@@ -24,6 +24,8 @@ pub struct TextureMaterial {
     uv_mapped: bool,
     waves: bool,
     sparkle: bool,
+    thin: bool,
+    rooted: bool,
     pixel_grid: u32,
     orientation: Orientation,
 }
@@ -37,6 +39,8 @@ impl TextureMaterial {
             uv_mapped: false,
             waves: false,
             sparkle: false,
+            thin: false,
+            rooted: false,
             pixel_grid: 0,
             orientation: Orientation::Fixed,
         }
@@ -86,6 +90,29 @@ impl TextureMaterial {
         self
     }
 
+    /// Leaves and plants: light reaches around to their far side, and both sides are lit alike.
+    pub fn with_thin(mut self, thin: bool) -> Self {
+        self.thin = thin;
+        self
+    }
+
+    /// Grows from the ground (plants): darkens towards its root and is lit like the ground around
+    /// it. Vertices hold the height above the root instead of ambient occlusion.
+    pub fn with_rooted(mut self, rooted: bool) -> Self {
+        self.rooted = rooted;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn is_thin(&self) -> bool {
+        self.thin
+    }
+
+    #[cfg(test)]
+    pub fn is_rooted(&self) -> bool {
+        self.rooted
+    }
+
     /// The diffuse texture is pixel art of `texels` per side; the light is constant over each texel.
     pub fn with_pixel_grid(mut self, texels: u32) -> Self {
         self.pixel_grid = texels;
@@ -110,6 +137,12 @@ impl TextureMaterial {
         }
         if self.sparkle {
             flags |= MATERIAL_FLAG_SPARKLE;
+        }
+        if self.thin {
+            flags |= MATERIAL_FLAG_THIN;
+        }
+        if self.rooted {
+            flags |= MATERIAL_FLAG_ROOTED;
         }
         MaterialInfo::new(
             self.diffuse,
