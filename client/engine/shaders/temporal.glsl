@@ -1,8 +1,7 @@
 // Shared temporal reprojection and noise helpers (needs `common.glsl`).
 
 float temporalNoise(vec2 pixel, uint frameIndex) {
-    vec2 p = pixel + 5.588238 * float(frameIndex & 63u);
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    return interleavedNoise(pixel + 5.588238 * float(frameIndex & 63u));
 }
 
 float temporalLinearDepth(float ndcDepth, float zNear) {

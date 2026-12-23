@@ -21,6 +21,7 @@ layout(binding = 3, scalar) uniform FrameInfoBlock {
 };
 
 #include "../../../../engine/shaders/clouds.glsl"
+#include "liquid_sight.glsl"
 #include "../shared_constants.h"
 
 /// A cumulus cloud of the table. Positions are relative to the table's origin, heights to the cloud base.
@@ -566,6 +567,12 @@ void main() {
     vec4 alphas = textureGather(previousComposition, inUV, 3);
     float farthest = min(min(depths.x, depths.y), min(depths.z, depths.w));
     float clearest = min(min(alphas.x, alphas.y), min(alphas.z, alphas.w));
+    if (info.camera_liquid.x > 0.0 && skyClearness(clearest) <= 0.0) {
+        // The surface of the liquid mirrors what is in it
+        outClouds = vec4(0.0);
+        outDistance = CLOUD_NO_DISTANCE;
+        return;
+    }
     if (farthest > 0.0 && clearest > 1.0 - CLOUD_BEHIND_FOG) {
         float ct = tan(info.camera.fovy * 0.5);
         vec2 screenPos = (inUV * 2.0 - 1.0) * vec2(ct * (frameSize.x / frameSize.y), -ct);
@@ -575,6 +582,10 @@ void main() {
 
     vec3 camWorld = cloudWorldPos(info.camera.pos.xyz, info.origin_block, info.origin_offset);
     float tFirst;
+    if (info.camera_liquid.x > 0.0) {
+        rayDir = skyDirection(info, rayDir);
+        pixelAngle *= SKY_BLUR;
+    }
     outClouds = cloudsAlongRay(camWorld, rayDir, 0.0, tMax, pixelAngle, tFirst);
     outDistance = outClouds.a > 0.0 ? tFirst : CLOUD_NO_DISTANCE;
 }

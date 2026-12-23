@@ -17,7 +17,6 @@ use base::procedural_texture::{Margin, TEXELS_PER_BLOCK};
 use base::registry::Registry;
 use common::glm;
 use common::glm::{I32Vec3, Vec2, Vec3};
-use common::types::Bool;
 use engine::module::main_renderer::VertexMesh;
 use engine::module::main_renderer::vertex_mesh::{VAttributes, VertexMeshCreate};
 use engine::vkw;
@@ -345,20 +344,28 @@ fn cell_light(accessor: &ClusterNeighbourhoodAccessor, pos: &RelativeBlockPos) -
         .then(|| [cell.regular_light_state(), cell.sky_light_state()])
 }
 
+/// The liquid at a corner that up to four blocks share.
+#[derive(Copy, Clone, Default)]
+struct LiquidCorner {
+    height: f32,
+    /// One of the blocks keeps liquid out.
+    on_shore: bool,
+}
+
 // `+ 1` in height is not needed
-type LiquidHeightsCache =
-    Box<[[[Option<f32>; RawCluster::SIZE + 1]; RawCluster::SIZE]; RawCluster::SIZE + 1]>;
+type LiquidCornersCache =
+    Box<[[[Option<LiquidCorner>; RawCluster::SIZE + 1]; RawCluster::SIZE]; RawCluster::SIZE + 1]>;
 
 /// Calculates liquid height in range \[0..25]\[0..24]\[0..25]
 /// where XZ coords are quad vertices and Y coord is a particular block.
-fn calc_liquid_height(
+fn calc_liquid_corner(
     pos: &RelativeBlockPos,
     accessor: &ClusterNeighbourhoodAccessor,
     registry: &Registry,
-) -> f32 {
+) -> LiquidCorner {
     let mut height_sum = 0_u32;
     let mut count = 0_u32;
-    let mut level_bias_allowed = false;
+    let mut on_shore = false;
 
     'outer: for i in -1..=0_i32 {
         for j in -1..=0_i32 {
@@ -371,6 +378,7 @@ fn calc_liquid_height(
             let rel_block = registry.get_block(rel_data.block_id()).unwrap();
 
             if !rel_block.can_pass_liquid() {
+                on_shore = true;
                 continue;
             }
 
@@ -385,7 +393,6 @@ fn calc_liquid_height(
             if rel_liquid.is_max() && top_liquid_exists {
                 height_sum = LiquidState::MAX_LEVEL as u32;
                 count = 1;
-                level_bias_allowed = false;
                 break 'outer;
             }
 
@@ -394,29 +401,28 @@ fn calc_liquid_height(
         }
     }
 
-    // if there is no liquid above all four corners, lower current level slightly
-    let top_factor = 1.0 - level_bias_allowed.into_f32() * 0.1;
-    let factor = height_sum as f32 / (count * LiquidState::MAX_LEVEL as u32) as f32;
-
-    top_factor * factor
+    LiquidCorner {
+        height: height_sum as f32 / (count * LiquidState::MAX_LEVEL as u32) as f32,
+        on_shore,
+    }
 }
 
-fn calc_liquid_height_cached(
+fn calc_liquid_corner_cached(
     accessor: &ClusterNeighbourhoodAccessor,
-    cache: &mut LiquidHeightsCache,
+    cache: &mut LiquidCornersCache,
     pos: &RelativeBlockPos,
-) -> f32 {
+) -> LiquidCorner {
     let registry = accessor.registry();
     if pos.0.y < 0 {
         // Corners below the cluster are only asked for by its bottom layer
-        return calc_liquid_height(pos, accessor, registry);
+        return calc_liquid_corner(pos, accessor, registry);
     }
     let entry = &mut cache[pos.0.x as usize][pos.0.y as usize][pos.0.z as usize];
     // Use a cache to reduce the number of calculations by a factor of ~4
-    *entry.get_or_insert_with(|| calc_liquid_height(pos, accessor, registry))
+    *entry.get_or_insert_with(|| calc_liquid_corner(pos, accessor, registry))
 }
 
-/// Whether the top corner at `pos` (same layout as [calc_liquid_height]) belongs to a free liquid
+/// Whether the top corner at `pos` (same layout as [calc_liquid_corner]) belongs to a free liquid
 /// surface, that is, one of the four blocks around it holds liquid with no liquid above.
 fn liquid_corner_on_surface(pos: &RelativeBlockPos, accessor: &ClusterNeighbourhoodAccessor) -> bool {
     (-1..=0_i32).any(|i| {
@@ -443,12 +449,14 @@ struct LiquidCornerWaving {
     bottom: [bool; 4],
 }
 
+/// `from_below`: the surface is seen from inside of the liquid too.
 fn construct_liquid_quad(
     posf: &Vec3,
     material_id: u16,
-    liquid_heights: &[f32; 4],
+    corners: &[LiquidCorner; 4],
     waving: &LiquidCornerWaving,
     facing: Facing,
+    from_below: bool,
     light_level: LightLevel,
     sky_light_level: LightLevel,
     vertices: &mut Vec<PackedVertex>,
@@ -477,51 +485,59 @@ fn construct_liquid_quad(
         }
         Facing::PositiveY => {
             quad_vertices = [
-                Vec3::new(0.0, liquid_heights[1], 1.0),
-                Vec3::new(1.0, liquid_heights[3], 1.0),
-                Vec3::new(0.0, liquid_heights[0], 0.0),
-                Vec3::new(1.0, liquid_heights[2], 0.0),
+                Vec3::new(0.0, corners[1].height, 1.0),
+                Vec3::new(1.0, corners[3].height, 1.0),
+                Vec3::new(0.0, corners[0].height, 0.0),
+                Vec3::new(1.0, corners[2].height, 0.0),
             ];
             normal =
                 common::utils::calc_triangle_normal(&quad_vertices[0], &quad_vertices[1], &quad_vertices[2]);
         }
         Facing::NegativeX => {
             quad_vertices = [
-                Vec3::new(0.0, liquid_heights[0], 0.0),
+                Vec3::new(0.0, corners[0].height, 0.0),
                 P000,
-                Vec3::new(0.0, liquid_heights[1], 1.0),
+                Vec3::new(0.0, corners[1].height, 1.0),
                 P001,
             ];
         }
         Facing::PositiveX => {
             quad_vertices = [
-                Vec3::new(1.0, liquid_heights[3], 1.0),
+                Vec3::new(1.0, corners[3].height, 1.0),
                 P101,
-                Vec3::new(1.0, liquid_heights[2], 0.0),
+                Vec3::new(1.0, corners[2].height, 0.0),
                 P100,
             ];
         }
         Facing::NegativeZ => {
             quad_vertices = [
-                Vec3::new(1.0, liquid_heights[2], 0.0),
+                Vec3::new(1.0, corners[2].height, 0.0),
                 P100,
-                Vec3::new(0.0, liquid_heights[0], 0.0),
+                Vec3::new(0.0, corners[0].height, 0.0),
                 P000,
             ];
         }
         Facing::PositiveZ => {
             quad_vertices = [
-                Vec3::new(0.0, liquid_heights[1], 1.0),
+                Vec3::new(0.0, corners[1].height, 1.0),
                 P001,
-                Vec3::new(1.0, liquid_heights[3], 1.0),
+                Vec3::new(1.0, corners[3].height, 1.0),
                 P101,
             ];
         }
     };
 
-    vertices.extend(quad_vertices.into_iter().zip(QUAD_UV_2D).map(|(pos, uv)| {
-        // Corners are at 0 or 1 in XZ, indexed like `liquid_heights`
-        let corner = (pos.x as usize) * 2 + pos.z as usize;
+    // The surface holds where the shore is in place of ambient occlusion, for the foam: level 0 at
+    // corners on the shore, 3 at the others
+    let corner_of = |pos: &Vec3| (pos.x as usize) * 2 + pos.z as usize;
+    let levels = (0..4).fold(0, |levels, i| {
+        levels | (!corners[corner_of(&quad_vertices[i])].on_shore as u8 * 3) << (2 * i)
+    });
+
+    let quad: [PackedVertex; 4] = std::array::from_fn(|i| {
+        let pos = quad_vertices[i];
+        // Corners are at 0 or 1 in XZ, indexed like `corners`
+        let corner = corner_of(&pos);
         let (y, waving) = if pos.y > 0.0 {
             (pos.y, waving.top[corner])
         } else {
@@ -530,8 +546,16 @@ fn construct_liquid_quad(
         Vertex {
             position: posf + Vec3::new(pos.x, y, pos.z),
             normal,
-            tex_uv: uv,
-            ao: VertexAo::Own(u8::MAX),
+            tex_uv: QUAD_UV_2D[i],
+            ao: if facing == Facing::PositiveY {
+                let i = i as u8;
+                VertexAo::Face {
+                    levels,
+                    at: [i & 1, i >> 1].map(|c| c * 2),
+                }
+            } else {
+                VertexAo::Own(u8::MAX)
+            },
             lighting,
             sky_lighting,
             material_id,
@@ -540,7 +564,12 @@ fn construct_liquid_quad(
             overlay: false,
         }
         .pack()
-    }));
+    });
+    vertices.extend(quad);
+    if from_below {
+        // The same surface, wound the other way round
+        vertices.extend([quad[1], quad[0], quad[3], quad[2]]);
+    }
 }
 
 /// Emits the piece of a branch with bark all around.
@@ -784,7 +813,7 @@ fn gen_block_vertices(
     res_map: &ResourceMapping,
     pos: &RelativeBlockPos,
     cubes: &CubeGrid,
-    liquid_cache: &mut LiquidHeightsCache,
+    liquid_cache: &mut LiquidCornersCache,
     out: &mut ClusterVertices,
 ) {
     if cubes.is_buried(pos.0) {
@@ -800,7 +829,7 @@ fn gen_block_vertices(
 
     let contains_liquid = state.liquid_state().level() > 0;
     let mut liquid_material_id = u16::MAX;
-    let mut liquid_heights = [0_f32; 4];
+    let mut liquid_corners = [LiquidCorner::default(); 4];
     let mut liquid_waving = LiquidCornerWaving::default();
 
     // Calculate liquid heights if it is present
@@ -810,12 +839,12 @@ fn gen_block_vertices(
             for z in 0..2 {
                 let corner = (x * 2 + z) as usize;
                 let rel = pos.offset(&glm::vec3(x, 0, z));
-                liquid_heights[corner] = calc_liquid_height_cached(accessor, liquid_cache, &rel);
+                liquid_corners[corner] = calc_liquid_corner_cached(accessor, liquid_cache, &rel);
                 liquid_waving.top[corner] = liquid_corner_on_surface(&rel, accessor);
 
                 let below = rel.offset(Facing::NegativeY.direction());
                 liquid_waving.bottom[corner] = liquid_corner_on_surface(&below, accessor)
-                    && calc_liquid_height_cached(accessor, liquid_cache, &below) >= 1.0;
+                    && calc_liquid_corner_cached(accessor, liquid_cache, &below).height >= 1.0;
             }
         }
     } else if block.is_model_invisible() {
@@ -900,9 +929,10 @@ fn gen_block_vertices(
                 construct_liquid_quad(
                     &posf,
                     liquid_material_id,
-                    &liquid_heights,
+                    &liquid_corners,
                     &liquid_waving,
                     facing,
+                    facing == Facing::PositiveY && !rel_occludes,
                     state.regular_light_state(),
                     state.sky_light_state(),
                     &mut out.translucent,
@@ -987,7 +1017,7 @@ pub(crate) fn cluster_vertices(
     res_map: &ResourceMapping,
 ) -> ClusterVertices {
     let mut out = ClusterVertices::default();
-    let mut liquid_cache = LiquidHeightsCache::default();
+    let mut liquid_cache = LiquidCornersCache::default();
     let cubes = CubeGrid::new(accessor);
 
     for x in 0..RawCluster::SIZE {
@@ -1205,7 +1235,7 @@ mod cube_tests {
     use common::glm::I64Vec3;
     use std::collections::HashMap;
 
-    /// Mesh of a cluster holding the blocks `block_at` gives, without neighbours.
+    /// Mesh of a cluster holding the blocks `block_at` gives (or "water"), without neighbours.
     fn mesh(main_reg: &MainRegistry, block_at: impl Fn(I32Vec3) -> Option<&'static str>) -> ClusterVertices {
         let registry = main_reg.registry();
         let mut raw = RawCluster::new();
@@ -1213,7 +1243,10 @@ mod cube_tests {
             let pos = ClusterBlockPos::from_index(i);
             let mut data = raw.get_mut(&pos);
             data.set(main_reg.block_empty);
-            if let Some(name) = block_at(pos.get().map(|v| v as i32)) {
+            let name = block_at(pos.get().map(|v| v as i32));
+            if name == Some("water") {
+                *data.liquid_state_mut() = LiquidState::source(main_reg.liquid_water);
+            } else if let Some(name) = name {
                 let id = registry.block_id_by_name(name).unwrap();
                 data.set(BlockState::new(id, StatelessBlock));
             }
@@ -1274,6 +1307,23 @@ mod cube_tests {
             })
             .sum();
         assert_eq!(out.opaque.len(), faces * 4);
+    }
+
+    #[test]
+    fn liquid_surfaces_know_where_the_shore_is() {
+        let out = mesh(&MainRegistry::init(), |pos| {
+            let level = pos.y == 5 && (4..=6).contains(&pos.x) && (4..=6).contains(&pos.z);
+            level.then_some(if pos.x == 4 { "sand" } else { "water" })
+        });
+        let surface: Vec<Vertex> = out.translucent.iter().map(|v| v.unpack()).collect();
+        // It slopes down where the water is open to the side
+        let surface: Vec<_> = surface.iter().filter(|v| v.normal.y > 0.3).collect();
+        // From above and from below
+        assert_eq!(surface.len(), 6 * 4 * 2);
+        for vertex in surface {
+            let on_shore = vertex.position.x == 5.0;
+            assert_eq!(vertex.ao.own(), if on_shore { 0 } else { u8::MAX });
+        }
     }
 
     /// Ground drawn over the block at (5, 5, 5) of the blocks `block_at` gives: which quarter it is

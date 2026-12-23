@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define ENGINE_VERTEX_SHADER
 #include "../../../engine/shaders/object3d.glsl"
-#include "liquid_wave.glsl"
+#include "../../../engine/shaders/liquid_wave.glsl"
 #include "wind.glsl"
 #include "shared_constants.h"
 
@@ -14,6 +14,7 @@ layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_FRAME_INFO, scalar) unifor
 };
 layout(set = SET_PER_OBJECT, binding = BINDING_OBJECT_INFO) uniform ObjectData {
     mat4 model;
+    float presenceOpacity;
 };
 
 layout(location = 0) out Output {
@@ -27,6 +28,7 @@ layout(location = 0) out Output {
     uint ao_corners;
     vec3 light;
     vec3 sky_light;
+    float presenceOpacity;
 } vs_out;
 
 // How much closer overlays are to the camera in the depth buffer, relative to their distance: far
@@ -42,6 +44,8 @@ vec3 decodeLight(uint rawLight) {
 }
 
 void main() {
+    vs_out.presenceOpacity = presenceOpacity;
+
     vec3 inPosition = vec3(uvec3((inPack1[0] >> 16) & 0xffffu, (inPack1[0]) & 0xffffu, (inPack1[1] >> 16) & 0xffffu));
     inPosition = inPosition / float(POSITION_STEPS_PER_BLOCK) - float(POSITION_MARGIN);
     vec3 inNormal = vec3(uvec3((inPack1[1] >> 8) & 0xffu, inPack1[1] & 0xffu, (inPack1[2] >> 24) & 0xffu));
@@ -65,8 +69,11 @@ void main() {
 
     vec4 world_pos = (model * vec4(inPosition.xyz, 1));
     if (inWaving) {
-        vec2 wavePos = world_pos.xz + vec2(info.origin_block.xz & 1023);
-        world_pos.y += liquidWaveHeight(wavePos, info.time, LIQUID_GEOMETRY_WAVES);
+        vec2 wavePos = liquidWavePos(world_pos.xyz, info.origin_block, info.origin_offset);
+        // Down from the level of the block: the crests do not get above the shore. Where the liquid is
+        // shallow, the waves are lower, so that they do not sink into the ground
+        float level = inPosition.y - ceil(inPosition.y) + 1.0;
+        world_pos.y += level * (liquidWaveHeight(wavePos, info.time, LIQUID_GEOMETRY_WAVES) - LIQUID_SWELL_HEIGHT);
     }
     if (inSwaying) {
         vec3 windPos = world_pos.xyz + info.origin_offset.xyz + vec3(info.origin_block.xyz & 1023);

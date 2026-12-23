@@ -235,11 +235,10 @@ impl RenderStage for TemporalStage {
                     ImageLayout::SHADER_READ,
                 ),
             ));
-            for i in 0..N_SHADOW_CASCADES {
-                let map = resources.get_image(&format!("{}{i}", ShadowStage::RES_SHADOW_MAP_PREFIX));
+            for (i, map) in (0..).zip(ShadowStage::shadow_maps(resources)) {
                 bindings.push(temporal_desc.create_binding(
                     7,
-                    i as u32,
+                    i,
                     BindingRes::Image(
                         map,
                         Some(Arc::clone(&self.nearest_sampler)),

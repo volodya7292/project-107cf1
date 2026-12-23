@@ -1,0 +1,1 @@
+- Ferne Schattenkarte: Anzahl der Dreiecke verringern. Sie kostet 2,1–3,6 ms GPU-Zeit pro Bild, gut die Hälfte davon für die Geometrie (Release, 23.12.2026). Zuerst prüfen, ob kleine Pflanzen darin nötig sind.

@@ -22,6 +22,8 @@
 /// The cloud pattern repeats every this many blocks along X and Z; the wind offset of the clouds
 /// wraps around at it
 #define CLOUD_PERIOD 262144
+/// How far the swell of liquids goes up and down, in blocks: the sum of the amplitudes of `LIQUID_WAVES`
+#define LIQUID_SWELL_HEIGHT 0.062
 
 
 /// Specific to material pipeline descriptor set for its per-frame resources

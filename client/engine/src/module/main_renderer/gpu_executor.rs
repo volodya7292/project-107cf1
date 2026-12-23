@@ -1,6 +1,4 @@
 use common::utils::AllSameBy;
-use smallvec::SmallVec;
-use std::iter;
 use std::sync::Arc;
 use vk_wrapper::{
     CmdList, Device, DeviceError, PipelineStageFlags, QueueType, Semaphore, SignalSemaphore, SubmitInfo,
@@ -34,14 +32,6 @@ impl GPUJob {
         }
     }
 
-    pub fn wait_semaphore_next(&self) -> WaitSemaphore {
-        WaitSemaphore {
-            semaphore: Arc::clone(&self.completion_semaphore),
-            wait_dst_mask: PipelineStageFlags::ALL_COMMANDS,
-            wait_value: self.completion_value + 1,
-        }
-    }
-
     pub fn wait(&self) -> Result<(), DeviceError> {
         self.completion_semaphore.wait(self.completion_value)
     }
@@ -52,30 +42,14 @@ impl GPUJob {
     }
 }
 
-pub struct GPUJobExecInfo<'a> {
-    pub job: &'a mut GPUJob,
-    pub wait_semaphores: SmallVec<[WaitSemaphore; 4]>,
-    pub signal_semaphores: SmallVec<[SignalSemaphore; 4]>,
-}
-
-impl<'a> GPUJobExecInfo<'a> {
-    pub fn new(job: &'a mut GPUJob) -> Self {
-        Self {
-            job,
-            wait_semaphores: Default::default(),
-            signal_semaphores: Default::default(),
-        }
-    }
-
-    pub fn with_wait_semaphores(mut self, wait_semaphores: &[WaitSemaphore]) -> Self {
-        self.wait_semaphores.extend(wait_semaphores.iter().cloned());
-        self
-    }
-}
-
 pub trait GPUJobDeviceExt {
     fn create_job(self: &Arc<Self>, name: &str, queue_type: QueueType) -> Result<GPUJob, DeviceError>;
-    fn run_jobs(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError>;
+    fn run_jobs(
+        &self,
+        jobs: &mut [&mut GPUJob],
+        wait_semaphores: &[WaitSemaphore],
+        signal_semaphores: &[SignalSemaphore],
+    ) -> Result<(), DeviceError>;
 }
 
 impl GPUJobDeviceExt for Device {
@@ -83,49 +57,33 @@ impl GPUJobDeviceExt for Device {
         GPUJob::new(name, self, queue_type)
     }
 
-    /// Runs jobs asynchronously. Each job's previous submission is waited for before its cmd list is reused.
-    fn run_jobs(&self, jobs: &mut [GPUJobExecInfo]) -> Result<(), DeviceError> {
-        assert!(jobs.iter().all_same_by_key(|v| v.job.queue_type));
+    /// Runs jobs asynchronously in one submit: a submit of its own for each would leave the GPU idle in
+    /// between. Only the barriers in their cmd lists keep them in order, and all of them count as
+    /// completed when the last one is.
+    fn run_jobs(
+        &self,
+        jobs: &mut [&mut GPUJob],
+        wait_semaphores: &[WaitSemaphore],
+        signal_semaphores: &[SignalSemaphore],
+    ) -> Result<(), DeviceError> {
+        assert!(jobs.iter().all_same_by_key(|job| job.queue_type));
 
-        if jobs.is_empty() {
-            return Ok(());
+        let mut signal_semaphores = signal_semaphores.to_vec();
+        for job in &mut *jobs {
+            job.wait()?;
+            job.completion_value += 1;
+            signal_semaphores.push(SignalSemaphore {
+                semaphore: Arc::clone(&job.completion_semaphore),
+                signal_value: job.completion_value,
+            });
         }
 
-        // Wait for potential previous task completion
-        for info in &*jobs {
-            info.job.wait()?;
-        }
-
-        // Set new completion value for each job
-        for info in &mut *jobs {
-            info.job.completion_value += 1;
-        }
-
-        let signal_semaphores: Vec<_> = jobs
-            .iter()
-            .map(|info| {
-                info.signal_semaphores
-                    .iter()
-                    .cloned()
-                    .chain(iter::once(SignalSemaphore {
-                        semaphore: Arc::clone(&info.job.completion_semaphore),
-                        signal_value: info.job.completion_value,
-                    }))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-
-        let work_infos: Vec<_> = jobs
-            .iter()
-            .zip(&signal_semaphores)
-            .map(|(info, signal_semaphores)| SubmitInfo {
-                wait_semaphores: info.wait_semaphores.to_vec(),
-                cmd_lists: vec![&info.job.cmd_list],
-                signal_semaphores: signal_semaphores.clone(),
-            })
-            .collect();
-
-        let queue = self.get_queue(jobs[0].job.queue_type);
-        queue.submit_infos(&work_infos, None)
+        let queue = self.get_queue(jobs[0].queue_type);
+        let submit = SubmitInfo {
+            wait_semaphores: wait_semaphores.to_vec(),
+            cmd_lists: jobs.iter().map(|job| &job.cmd_list).collect(),
+            signal_semaphores,
+        };
+        queue.submit_infos(&[submit], None)
     }
 }

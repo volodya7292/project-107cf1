@@ -1,6 +1,6 @@
 use crate::module::main_renderer::constants::{MAX_FRAMES_IN_FLIGHT, MAX_TRANSFER_SIZE_PER_RUN};
 use crate::module::main_renderer::frame_ring::{DeferredRelease, FrameToken, ReleaseQueue};
-use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt, GPUJobExecInfo};
+use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt};
 use crate::module::main_renderer::upload::{BufferCopy, BufferUpdate};
 use crate::module::main_renderer::vertex_mesh::RawVertexMesh;
 use common::types::{HashMap, HashSet};
@@ -57,11 +57,11 @@ impl MeshStreamer {
         }
     }
 
-    /// The mesh to draw for `entity`.
     pub fn n_queued(&self) -> usize {
         self.queued.len()
     }
 
+    /// The mesh to draw for `entity`.
     pub fn resident(&self, entity: &EntityId) -> Option<&Arc<RawVertexMesh>> {
         self.resident.get(entity)
     }
@@ -74,7 +74,7 @@ impl MeshStreamer {
         let jobs = &mut self.jobs[in_flight.slot];
         let copy_done = jobs.copy.wait_semaphore();
         device
-            .run_jobs(&mut [GPUJobExecInfo::new(&mut jobs.acquire).with_wait_semaphores(&[copy_done])])
+            .run_jobs(&mut [&mut jobs.acquire], &[copy_done], &[])
             .unwrap();
 
         retired.extend(
@@ -215,9 +215,7 @@ impl MeshStreamer {
         t_cl.end().unwrap();
         g_cl.end().unwrap();
 
-        device
-            .run_jobs(&mut [GPUJobExecInfo::new(&mut jobs.copy)])
-            .unwrap();
+        device.run_jobs(&mut [&mut jobs.copy], &[], &[]).unwrap();
         self.in_flight = Some(InFlight {
             slot: frame.slot(),
             meshes,

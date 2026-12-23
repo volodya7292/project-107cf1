@@ -15,6 +15,7 @@ void main() {
 
     writeOutput(
         vs_in.worldPos,
+        1.0,
         vec4(vs_in.color.rgb, vs_in.color.a * opacity),
         vec4(0.0),
         vec3(0.0),

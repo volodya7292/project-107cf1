@@ -14,6 +14,7 @@ layout(binding = 3, scalar) uniform FrameInfoBlock {
     FrameInfo info;
 };
 
+#include "liquid_sight.glsl"
 #include "../shared_constants.h"
 
 /// The clouds of `post_clouds.frag`, smaller than the frame: premultiplied, and the distance to
@@ -109,6 +110,16 @@ void main() {
     // The clouds along the ray, scaled up, and the nearest of the pixels they are blended from:
     // they are in front of the scene, or all behind it
     vec4 clouds = texture(cloudImage, inUV);
+    float clearness = 1.0;
+    if (info.camera_liquid.x > 0.0) {
+        clearness = skyClearness(backAlbedo.a);
+        if (clearness > 0.0) {
+            rayDir = skyDirection(info, rayDir);
+            clouds = blurred3x3(cloudImage, inUV) * clearness;
+        } else {
+            clouds = vec4(0.0);
+        }
+    }
     vec4 cloudDists = textureGather(cloudDistanceImage, inUV, 0);
     float tCloud = min(min(cloudDists.x, cloudDists.y), min(cloudDists.z, cloudDists.w));
     bool behindScene = backDepth > 0.0 && tCloud >= sceneDist;
@@ -139,11 +150,14 @@ void main() {
             // Solid geometry and clouds in front of the sun block the direct solar disc while still
             // receiving atmospheric fog; once fully behind fog (backAlbedo.a == 0), the sky is unobscured.
             float terrainOcclusion = backDepth > 0.0 ? clamp(backAlbedo.a * 4.0, 0.0, 1.0) : 0.0;
-            float sunOcclusion = clamp(terrainOcclusion + skyCloud.a, 0.0, 1.0);
+            float sunOcclusion = clamp(terrainOcclusion + skyCloud.a + 1.0 - clearness, 0.0, 1.0);
 
-            // Crisp warm sun disc and soft solar corona
+            // Crisp warm sun disc, blurred by the waves of a liquid, and soft solar corona
             float aboveHorizon = smoothstep(0.0, 0.04, rayDir.y);
-            float sunDisc = smoothstep(0.9992, 0.99975, sunCos) * (1.0 - sunOcclusion);
+            float sunDisc = info.camera_liquid.x > 0.0
+                ? pow(smoothstep(0.9975, 0.99985, sunCos), 4.0)
+                : smoothstep(0.9992, 0.99975, sunCos);
+            sunDisc *= 1.0 - sunOcclusion;
             float safeSunCos = max(sunCos, 1e-4);
             float sunInnerHalo = pow(safeSunCos, 96.0) * 0.65 * (1.0 - sunOcclusion * 0.7);
             float sunOuterGlow = pow(safeSunCos, 10.0) * 0.18;

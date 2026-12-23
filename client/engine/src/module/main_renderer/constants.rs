@@ -12,7 +12,8 @@ pub const COMPUTE_LOCAL_THREADS_2D: u32 = shader_ids::THREAD_GROUP_2D_SIZE;
 pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 pub const RESET_CAMERA_POS_THRESHOLD: f64 = 4096.0;
-pub const STAGING_BUFFER_SIZE: u64 = 64_000_000;
+/// Per frame slot.
+pub const STAGING_BUFFER_SIZE: u64 = 32_000_000;
 
 /// Maximum vertex/index buffer transfer volume per frame (1.5 MiB) for smooth p99 frametimes.
 pub const MAX_TRANSFER_SIZE_PER_RUN: u64 = 1_572_864;

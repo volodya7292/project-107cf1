@@ -1,5 +1,6 @@
-use crate::module::main_renderer::constants::STAGING_BUFFER_SIZE;
-use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt, GPUJobExecInfo};
+use crate::module::main_renderer::constants::{MAX_FRAMES_IN_FLIGHT, STAGING_BUFFER_SIZE};
+use crate::module::main_renderer::frame_ring::FrameToken;
+use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use vk_wrapper::buffer::{BufferHandle, BufferHandleImpl};
@@ -95,40 +96,47 @@ impl BufferUpdate {
 
 /// Uploads CPU data into device buffers and images through a host-visible staging buffer.
 pub(crate) struct StagingUploader {
-    staging_buffer: HostBuffer<u8>,
-    staging_job: GPUJob,
+    /// One per frame slot: the GPU reads a slot's buffer until its frame has finished.
+    slots: [StagingSlot; MAX_FRAMES_IN_FLIGHT],
+}
+
+struct StagingSlot {
+    buffer: HostBuffer<u8>,
+    job: GPUJob,
 }
 
 impl StagingUploader {
     pub(crate) fn new(device: &Arc<Device>) -> Self {
-        let staging_buffer = device
-            .create_host_buffer(BufferUsageFlags::TRANSFER_SRC, STAGING_BUFFER_SIZE)
-            .unwrap();
-        let staging_job = device
-            .create_job("renderer-staging", QueueType::Graphics)
-            .unwrap();
         Self {
-            staging_buffer,
-            staging_job,
+            slots: std::array::from_fn(|i| StagingSlot {
+                buffer: device
+                    .create_host_buffer(BufferUsageFlags::TRANSFER_SRC, STAGING_BUFFER_SIZE)
+                    .unwrap(),
+                job: device
+                    .create_job(&format!("renderer-staging-{i}"), QueueType::Graphics)
+                    .unwrap(),
+            }),
         }
     }
 
-    /// Records and submits `updates` in order, in as many batches as the staging buffer needs.
-    /// Each batch waits on the GPU for `prev_frame_wait`, so writes into resources shared by all frames
-    /// (atlases, glyphs, per-frame infos) can't overtake reads of frames submitted earlier.
-    /// The returned semaphore (last batch) must be waited for by the render that reads the results.
-    pub(crate) fn upload(
+    /// Records `updates` in order and returns the job to run at the start of the frame's submit.
+    /// What does not fit into the staging buffer at once is submitted here in batches before it.
+    /// Batches wait on the GPU for `prev_frame_wait`, as the frame's submit must too, so writes into
+    /// resources shared by all frames (atlases, glyphs, per-frame infos) can't overtake reads of frames
+    /// submitted earlier.
+    pub(crate) fn record(
         &mut self,
         device: &Device,
+        frame: &FrameToken,
         updates: &[BufferUpdate],
         prev_frame_wait: WaitSemaphore,
-    ) -> Option<WaitSemaphore> {
+    ) -> Option<&mut GPUJob> {
         if updates.is_empty() {
             return None;
         }
 
-        let staging_size = self.staging_buffer.size();
-        let prev_frame_wait = [prev_frame_wait];
+        let StagingSlot { buffer, job } = &mut self.slots[frame.slot()];
+        let staging_size = buffer.size();
         let mut staging_offsets = Vec::with_capacity(updates.len());
         let mut start = 0;
 
@@ -153,17 +161,19 @@ impl StagingUploader {
             start += batch.len();
 
             // Waits for the previous batch, which may still read the staging buffer
-            let cl = self.staging_job.get_cmd_list_for_recording();
+            let cl = job.get_cmd_list_for_recording();
             cl.begin(true).unwrap();
-            record_batch(cl, &mut self.staging_buffer, batch, &staging_offsets);
+            record_batch(cl, buffer, batch, &staging_offsets);
             cl.end().unwrap();
 
-            let exec_info = GPUJobExecInfo::new(&mut self.staging_job).with_wait_semaphores(&prev_frame_wait);
-            device.run_jobs(&mut [exec_info]).unwrap();
+            if start < updates.len() {
+                device
+                    .run_jobs(&mut [&mut *job], &[prev_frame_wait.clone()], &[])
+                    .unwrap();
+            }
         }
 
-        // Batches signal increasing values of one timeline, so the last one implies all
-        Some(self.staging_job.wait_semaphore())
+        Some(job)
     }
 }
 
@@ -283,12 +293,12 @@ fn record_batch(
                     .old_layout(ImageLayout::TRANSFER_DST)
                     .new_layout(ImageLayout::SHADER_READ)
                     .src_access_mask(AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(AccessFlags::MEMORY_READ)
             })
             .collect();
-        // Readers wait for the upload semaphore, which makes the writes visible
         cl.barrier_image(
             PipelineStageFlags::TRANSFER,
-            PipelineStageFlags::BOTTOM_OF_PIPE,
+            PipelineStageFlags::ALL_COMMANDS,
             &barriers,
         );
     }

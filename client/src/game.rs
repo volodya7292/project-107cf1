@@ -55,7 +55,6 @@ use engine::module::ui_interaction_manager::UIInteractionManager;
 use engine::module::{EngineModule, main_renderer};
 use engine::utils::basis::{Mipmaps, encode_rgba_to_basis};
 use engine::vkw;
-use engine::vkw::utils::GLSLBool;
 use engine::winit::event::ElementState;
 use engine::winit::event_loop::ActiveEventLoop;
 use engine::winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes};
@@ -206,7 +205,7 @@ pub struct MainApp {
     game_state: Option<Arc<Mutex<GameProcessState>>>,
     settings: GameSettings,
     selected_hotbar_slot: u32,
-    post_distortions_uniforms: Arc<Mutex<PostProcessDistortionsUniforms>>,
+    god_rays_enabled: Arc<AtomicBool>,
     post_distortions_enabled: Arc<AtomicBool>,
     weather_effects: WeatherEffects,
 
@@ -307,10 +306,26 @@ fn calc_bobbing_displacement(walk_time: f64, walk_vel: f64, camera_orientation: 
     displacement
 }
 
-#[derive(Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C)]
-struct PostProcessDistortionsUniforms {
-    inside_water: GLSLBool,
+/// How far the surface of the liquid that `eye` is in is above it.
+fn depth_in_liquid(access: &mut impl ReadOnlyOverworldAccessorImpl, eye: DVec3) -> Option<f32> {
+    /// Deeper, there is no light from the surface.
+    const MAX_DEPTH: i32 = 64;
+
+    let block_pos = BlockPos::from_f64(&eye);
+    let mut depth = block_pos.0.y as f64 - eye.y;
+    for up in 0..MAX_DEPTH {
+        let Some(block) = access.get_block(&block_pos.offset_i32(&glm::vec3(0, up, 0))) else {
+            break;
+        };
+        let level = block.liquid_state().level();
+        depth += level as f64 / LiquidState::MAX_LEVEL as f64;
+        if level < LiquidState::MAX_LEVEL {
+            break;
+        }
+    }
+    // The surface swings below the level of the blocks
+    depth -= shader_ids::LIQUID_SWELL_HEIGHT;
+    (depth > 0.0).then_some(depth as f32)
 }
 
 impl MainApp {
@@ -336,7 +351,7 @@ impl MainApp {
             .add_object(None, WrapperObject::new())
             .unwrap();
 
-        let post_distortions_uniforms = Arc::new(Mutex::new(PostProcessDistortionsUniforms::default()));
+        let god_rays_enabled = Arc::new(AtomicBool::new(false));
         let post_distortions_enabled = Arc::new(AtomicBool::new(false));
         let precipitation_uniforms = Arc::new(Mutex::new(PrecipitationUniforms::default()));
         let precipitation_enabled = Arc::new(AtomicBool::new(false));
@@ -362,7 +377,15 @@ impl MainApp {
                 name: "god_rays".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_god_rays.frag.spv").to_vec(),
                 uniform_data: Arc::new(Mutex::new(())),
-                enabled: None,
+                enabled: Some(god_rays_enabled.clone()),
+                target: PostProcessTarget::Side { divisor: 4 },
+            },
+            PostProcess {
+                name: "god_rays_add".to_string(),
+                shader_code: include_bytes!("../res/shaders/post_process/post_god_rays_add.frag.spv")
+                    .to_vec(),
+                uniform_data: Arc::new(Mutex::new(())),
+                enabled: Some(god_rays_enabled.clone()),
                 target: PostProcessTarget::Frame,
             },
             PostProcess {
@@ -374,9 +397,17 @@ impl MainApp {
                 target: PostProcessTarget::Frame,
             },
             PostProcess {
+                name: "liquid_shafts".to_string(),
+                shader_code: include_bytes!("../res/shaders/post_process/post_liquid_shafts.frag.spv")
+                    .to_vec(),
+                uniform_data: Arc::new(Mutex::new(())),
+                enabled: Some(post_distortions_enabled.clone()),
+                target: PostProcessTarget::Side { divisor: 4 },
+            },
+            PostProcess {
                 name: "liquid_distortions".to_string(),
                 shader_code: include_bytes!("../res/shaders/post_process/post_distortions.frag.spv").to_vec(),
-                uniform_data: post_distortions_uniforms.clone(),
+                uniform_data: Arc::new(Mutex::new(())),
                 enabled: Some(post_distortions_enabled.clone()),
                 target: PostProcessTarget::Frame,
             },
@@ -506,7 +537,7 @@ impl MainApp {
                 controls: Controls::load(),
             },
             selected_hotbar_slot: 0,
-            post_distortions_uniforms,
+            god_rays_enabled,
             post_distortions_enabled,
             weather_effects: WeatherEffects::new(
                 precipitation_uniforms,
@@ -1683,23 +1714,17 @@ impl MainApp {
             let mut access = curr_state.overworld.access();
 
             let block_pos = BlockPos::from_f64(&(new_player_pos + eye_offset));
-            let mut inside_liquid = false;
-
             if let Some(data) = access.get_block(&block_pos) {
                 let block = registry.get_block(data.block_id()).unwrap();
 
                 vision_obstructed_state
                     .update(!block.transparent() && registry.get_block_model(block.model_id()).is_some());
-
-                inside_liquid = !data.liquid_state().is_empty();
             }
 
+            let liquid_depth = depth_in_liquid(&mut access, new_player_pos + eye_offset);
+            let inside_liquid = liquid_depth.is_some();
             self.post_distortions_enabled
                 .store(inside_liquid, Ordering::Relaxed);
-            if inside_liquid {
-                let mut post_distortions = self.post_distortions_uniforms.lock();
-                post_distortions.inside_water = 1;
-            }
 
             let target_fov = if inside_liquid {
                 self.settings.fov_y * 0.82
@@ -1712,6 +1737,7 @@ impl MainApp {
             curr_state.current_fov_y += (target_fov - curr_state.current_fov_y) * fov_factor;
 
             let mut renderer = ctx.module_mut::<MainRenderer>();
+            renderer.set_camera_liquid_depth(liquid_depth);
             let camera = renderer.active_camera_mut();
             camera.set_fovy(curr_state.current_fov_y);
         }
@@ -1952,10 +1978,12 @@ impl EngineModule for MainApp {
             let (fog_start, fog_end) = fog_range_for_render_distance(self.settings.render_distance);
 
             let mut renderer = ctx.module_mut::<MainRenderer>();
-            renderer.set_sun_direction(
-                day_cycle::sun_direction(persisted.day_time),
-                day_cycle::sun_path_axis(),
-            );
+            let to_sun = day_cycle::sun_direction(persisted.day_time);
+            renderer.set_sun_direction(to_sun, day_cycle::sun_path_axis());
+            // Elsewhere, `post_god_rays.frag` draws nothing
+            let sun_in_front = renderer.active_camera().direction().dot(&to_sun) > 0.0;
+            self.god_rays_enabled
+                .store(sun_in_front && to_sun.y > -0.02, Ordering::Relaxed);
             renderer.set_weather(sky_weather.unwrap_or_default());
             renderer.set_fog_distance(fog_start, fog_end);
         } else {
@@ -1974,7 +2002,11 @@ impl EngineModule for MainApp {
 
         let overworld_renderer = Arc::clone(main_state.lock().overworld_renderer.as_ref().unwrap());
         if let Some(mut or) = overworld_renderer.try_lock() {
-            or.update_scene(&mut ctx.module_mut::<Scene>());
+            or.update_scene(
+                &mut ctx.module_mut::<Scene>(),
+                &ctx.module::<MainRenderer>(),
+                delta_time as f32,
+            );
         }
 
         let outline_target = self.look_at_block_bounds();

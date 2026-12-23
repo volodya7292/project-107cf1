@@ -64,6 +64,8 @@ pub(crate) struct FrameInfo {
     pub(crate) sky_zenith: Vec4,
     pub(crate) sky_horizon_sun: Vec4,
     pub(crate) sky_horizon_away: Vec4,
+    /// `x`: how far the surface of the liquid that the camera is in is above it, 0 outside of liquids.
+    pub(crate) camera_liquid: Vec4,
     pub(crate) prev_proj_view: Mat4,
     /// `.xyz`: current pivot - previous pivot, `.w`: `1.0` if history is valid.
     pub(crate) temporal_reproj: Vec4,

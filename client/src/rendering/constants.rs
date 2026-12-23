@@ -14,6 +14,9 @@ pub const MAX_REMOVALS_PER_FRAME: usize = 24;
 /// Maximum number of visible (non-empty) cluster mesh uploads applied per frame.
 pub const MAX_MESH_UPDATES_PER_FRAME: usize = 12;
 
+/// Time in which new clusters fade in, in seconds.
+pub const CLUSTER_FADE_IN_TIME: f32 = 0.4;
+
 /// Default anisotropic texture filtering level for world materials.
 pub const DEFAULT_MAX_ANISOTROPY: f32 = 8.0;
 

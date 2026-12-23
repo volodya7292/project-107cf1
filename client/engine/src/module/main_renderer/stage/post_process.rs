@@ -1,9 +1,10 @@
 use crate::module::main_renderer::UniformsBlock;
 use crate::module::main_renderer::constants::{BLOOM_BLURRED_MAX_MIPS, BLOOM_BLURRED_MAX_SIZE};
 use crate::module::main_renderer::gpu_types::FrameInfo;
-use crate::module::main_renderer::resource_manager::ResourceManagementScope;
+use crate::module::main_renderer::resource_manager::{OwnedDescriptorSets, ResourceManagementScope};
 use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
+use crate::module::main_renderer::stage::shadow::ShadowStage;
 use crate::module::main_renderer::stage::temporal::TemporalStage;
 use crate::module::main_renderer::stage::{FrameView, RenderStage};
 use common::glm;
@@ -19,9 +20,12 @@ use vk_wrapper::shader::BindingLoc;
 use vk_wrapper::{
     AccessFlags, Attachment, AttachmentColorBlend, AttachmentRef, BindingRes, CmdList, Device, DeviceBuffer,
     Format, Framebuffer, Image, ImageLayout, ImageMod, ImageUsageFlags, ImageView, LoadStore, Pipeline,
-    PipelineOutputInfo, PipelineStageFlags, PrimitiveTopology, RenderPass, Sampler, SamplerFilter,
-    SamplerMipmap, Shader, Subpass, SubpassDependency,
+    PipelineOutputInfo, PipelineSignature, PipelineStageFlags, PrimitiveTopology, RenderPass, Sampler,
+    SamplerFilter, SamplerMipmap, Shader, Subpass, SubpassDependency,
 };
+
+/// Pixels of the frame per pixel of the reflections of liquids along each axis, as in `g_buffer.glsl`.
+const REFLECTION_DIVISOR: u32 = 3;
 
 pub type PostProcessUniformData = Arc<Mutex<dyn UniformsBlock>>;
 
@@ -51,7 +55,9 @@ pub struct PostProcessStage {
     /// Of the post processes that draw to `PostProcessTarget::Side`
     side_process_render_pass: Arc<RenderPass>,
 
+    /// Of the merge and of the reflections that it uses
     merge_render_pass: Arc<RenderPass>,
+    reflections_pipeline: Arc<Pipeline>,
     merge_pipeline: Arc<Pipeline>,
 
     combine_main_overlay_render_pass: Arc<RenderPass>,
@@ -117,29 +123,34 @@ impl PostProcessStage {
                 "quad.vert",
             )
             .unwrap();
-        let merge_pixel_shader = device
-            .create_pixel_shader(
-                include_bytes!("../../../../shaders/build/g_buffer_merge.frag.spv"),
-                "g_buffer_merge.frag",
-            )
-            .unwrap();
-        let merge_signature = device
-            .create_pipeline_signature(&[Arc::clone(&quad_shader), merge_pixel_shader], &[])
-            .unwrap();
-        let merge_pipeline = device
-            .create_graphics_pipeline(
-                vk_wrapper::PipelineOutputInfo::RenderPass {
-                    pass: merge_render_pass.clone(),
-                    subpass: 0,
-                },
-                PrimitiveTopology::TRIANGLE_LIST,
-                Default::default(),
-                Default::default(),
-                &[],
-                &merge_signature,
-                &[],
-            )
-            .unwrap();
+        let create_merge_pipeline = |code, name| {
+            let pixel_shader = device.create_pixel_shader(code, name).unwrap();
+            let signature = device
+                .create_pipeline_signature(&[Arc::clone(&quad_shader), pixel_shader], &[])
+                .unwrap();
+            device
+                .create_graphics_pipeline(
+                    PipelineOutputInfo::RenderPass {
+                        pass: Arc::clone(&merge_render_pass),
+                        subpass: 0,
+                    },
+                    PrimitiveTopology::TRIANGLE_LIST,
+                    Default::default(),
+                    Default::default(),
+                    &[],
+                    &signature,
+                    &[],
+                )
+                .unwrap()
+        };
+        let reflections_pipeline = create_merge_pipeline(
+            include_bytes!("../../../../shaders/build/liquid_reflections.frag.spv").as_slice(),
+            "liquid_reflections.frag",
+        );
+        let merge_pipeline = create_merge_pipeline(
+            include_bytes!("../../../../shaders/build/g_buffer_merge.frag.spv").as_slice(),
+            "g_buffer_merge.frag",
+        );
 
         let combine_main_overlay_render_pass = device
             .create_render_pass(
@@ -422,6 +433,7 @@ impl PostProcessStage {
             custom_process_render_pass,
             side_process_render_pass,
             merge_render_pass,
+            reflections_pipeline,
             merge_pipeline,
             combine_main_overlay_render_pass,
             combine_main_overlay_pipeline,
@@ -481,11 +493,91 @@ impl PostProcessStage {
         }
     }
 
+    /// Binds the scene and what was computed from it, as in `g_buffer.glsl`, to `desc`.
+    fn bind_g_buffer(
+        &self,
+        desc: &OwnedDescriptorSets,
+        signature: &PipelineSignature,
+        resources: &ResourceManagementScope,
+        ctx: &FrameView,
+    ) {
+        let g_framebuffer: Arc<Framebuffer> = resources.get(GBufferStage::RES_FRAMEBUFFER);
+        let attachment = |id, layout| {
+            let image = g_framebuffer.get_image(id).unwrap();
+            BindingRes::Image(Arc::clone(image), None, layout)
+        };
+        let translucency_depths: Arc<DeviceBuffer> = resources.get(DepthStage::RES_TRANSLUCENCY_DEPTHS_IMAGE);
+        let translucency_colors = resources.get_image(DepthStage::RES_TRANSLUCENCY_COLORS_IMAGE);
+        let shadow_mask = resources.get_image(TemporalStage::shadow_mask_name(ctx.temporal_frame));
+
+        let inputs = [
+            attachment(GBufferStage::POSITION_ATTACHMENT_ID, ImageLayout::SHADER_READ),
+            attachment(GBufferStage::ALBEDO_ATTACHMENT_ID, ImageLayout::SHADER_READ),
+            attachment(GBufferStage::SPECULAR_ATTACHMENT_ID, ImageLayout::SHADER_READ),
+            attachment(GBufferStage::EMISSIVE_ATTACHMENT_ID, ImageLayout::SHADER_READ),
+            attachment(GBufferStage::NORMAL_ATTACHMENT_ID, ImageLayout::SHADER_READ),
+            attachment(GBufferStage::DEPTH_ATTACHMENT_ID, ImageLayout::DEPTH_STENCIL_READ),
+            BindingRes::BufferRange(ctx.per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
+            BindingRes::Buffer(translucency_depths.handle()),
+            BindingRes::Image(translucency_colors, None, ImageLayout::GENERAL),
+            BindingRes::Image(shadow_mask, None, ImageLayout::SHADER_READ),
+        ];
+        let inputs = (0..).zip(inputs).map(|(id, input)| (id, 0, input));
+        self.bind_used(desc, signature, inputs);
+    }
+
+    /// Binds those of the `inputs` (by binding and array index) that the shaders of `signature` use.
+    fn bind_used(
+        &self,
+        desc: &OwnedDescriptorSets,
+        signature: &PipelineSignature,
+        inputs: impl IntoIterator<Item = (u32, u32, BindingRes)>,
+    ) {
+        let bindings: Vec<_> = inputs
+            .into_iter()
+            .filter(|(id, _, _)| signature.bindings().contains_key(&BindingLoc::new(0, *id)))
+            .map(|(id, index, input)| desc.create_binding(id, index, input))
+            .collect();
+        unsafe { self.device.update_descriptor_set(desc.get(0), &bindings) };
+    }
+
+    /// What liquids reflect of the scene, at a lower resolution.
+    fn liquid_reflections_stage(
+        &self,
+        cl: &mut CmdList,
+        resources: &ResourceManagementScope,
+        ctx: &FrameView,
+    ) -> Arc<Image> {
+        let size = (
+            ctx.render_size.0.div_ceil(REFLECTION_DIVISOR),
+            ctx.render_size.1.div_ceil(REFLECTION_DIVISOR),
+        );
+        let framebuffer = resources.request("post-reflections-framebuffer", (size,), |(size,), _| {
+            self.merge_render_pass
+                .create_framebuffer(*size, &[(0, ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED))])
+                .unwrap()
+        });
+        let signature = self.reflections_pipeline.signature();
+        let desc = resources.request_descriptors("post-reflections-desc", signature, 0, 1);
+        self.bind_g_buffer(&desc, signature, resources, ctx);
+
+        cl.begin_label("liquid_reflections");
+        cl.begin_render_pass(&self.merge_render_pass, &framebuffer, &[], false);
+        cl.bind_pipeline(&self.reflections_pipeline);
+        cl.bind_graphics_inputs(signature, 0, &[desc.get(0)], &[]);
+        cl.draw(3, 0);
+        cl.end_render_pass();
+        cl.end_label();
+
+        Arc::clone(framebuffer.get_image(0).unwrap())
+    }
+
     fn g_buffer_merge_stage(
         &self,
         cl: &mut CmdList,
         resources: &ResourceManagementScope,
         ctx: &FrameView,
+        reflections: Arc<Image>,
     ) -> Arc<Image> {
         let merge_framebuffer = resources.request(
             Self::RES_MERGE_FRAMEBUFFER,
@@ -499,106 +591,19 @@ impl PostProcessStage {
                     .unwrap()
             },
         );
-        let merge_descriptor =
-            resources.request_descriptors("post-merge-desc", self.merge_pipeline.signature(), 0, 1);
-
-        let g_framebuffer: Arc<Framebuffer> = resources.get(GBufferStage::RES_FRAMEBUFFER);
-
-        let translucency_depths_image: Arc<DeviceBuffer> =
-            resources.get(DepthStage::RES_TRANSLUCENCY_DEPTHS_IMAGE);
-        let translucency_colors_image: Arc<Image> = resources.get(DepthStage::RES_TRANSLUCENCY_COLORS_IMAGE);
-        let shadow_mask_image: Arc<Image> =
-            resources.get_image(TemporalStage::shadow_mask_name(ctx.temporal_frame));
-
-        let g_position = g_framebuffer
-            .get_image(GBufferStage::POSITION_ATTACHMENT_ID)
-            .unwrap();
-        let g_albedo = g_framebuffer
-            .get_image(GBufferStage::ALBEDO_ATTACHMENT_ID)
-            .unwrap();
-        let g_specular = g_framebuffer
-            .get_image(GBufferStage::SPECULAR_ATTACHMENT_ID)
-            .unwrap();
-        let g_emissive = g_framebuffer
-            .get_image(GBufferStage::EMISSIVE_ATTACHMENT_ID)
-            .unwrap();
-        let g_normal = g_framebuffer
-            .get_image(GBufferStage::NORMAL_ATTACHMENT_ID)
-            .unwrap();
-        let g_depth = g_framebuffer
-            .get_image(GBufferStage::DEPTH_ATTACHMENT_ID)
-            .unwrap();
-
+        let signature = self.merge_pipeline.signature();
+        let desc = resources.request_descriptors("post-merge-desc", signature, 0, 1);
+        self.bind_g_buffer(&desc, signature, resources, ctx);
+        let reflections = BindingRes::Image(reflections, None, ImageLayout::SHADER_READ);
         unsafe {
-            self.device.update_descriptor_set(
-                merge_descriptor.get(0),
-                &[
-                    merge_descriptor.create_binding(
-                        0,
-                        0,
-                        BindingRes::Image(Arc::clone(g_position), None, ImageLayout::SHADER_READ),
-                    ),
-                    merge_descriptor.create_binding(
-                        1,
-                        0,
-                        BindingRes::Image(Arc::clone(g_albedo), None, ImageLayout::SHADER_READ),
-                    ),
-                    merge_descriptor.create_binding(
-                        2,
-                        0,
-                        BindingRes::Image(Arc::clone(g_specular), None, ImageLayout::SHADER_READ),
-                    ),
-                    merge_descriptor.create_binding(
-                        3,
-                        0,
-                        BindingRes::Image(Arc::clone(g_emissive), None, ImageLayout::SHADER_READ),
-                    ),
-                    merge_descriptor.create_binding(
-                        4,
-                        0,
-                        BindingRes::Image(Arc::clone(g_normal), None, ImageLayout::SHADER_READ),
-                    ),
-                    merge_descriptor.create_binding(
-                        5,
-                        0,
-                        BindingRes::Image(Arc::clone(g_depth), None, ImageLayout::DEPTH_STENCIL_READ),
-                    ),
-                    merge_descriptor.create_binding(
-                        6,
-                        0,
-                        BindingRes::BufferRange(
-                            ctx.per_frame_ub.handle(),
-                            0..mem::size_of::<FrameInfo>() as u64,
-                        ),
-                    ),
-                    merge_descriptor.create_binding(
-                        7,
-                        0,
-                        BindingRes::Buffer(translucency_depths_image.handle()),
-                    ),
-                    merge_descriptor.create_binding(
-                        8,
-                        0,
-                        BindingRes::Image(Arc::clone(&translucency_colors_image), None, ImageLayout::GENERAL),
-                    ),
-                    merge_descriptor.create_binding(
-                        9,
-                        0,
-                        BindingRes::Image(shadow_mask_image, None, ImageLayout::SHADER_READ),
-                    ),
-                ],
-            )
+            self.device
+                .update_descriptor_set(desc.get(0), &[desc.create_binding(10, 0, reflections)]);
         }
 
         cl.begin_label("g_buffer_merge");
         cl.begin_render_pass(&self.merge_render_pass, &merge_framebuffer, &[], false);
         cl.bind_pipeline(&self.merge_pipeline);
-        cl.bind_graphics_inputs(
-            self.merge_pipeline.signature(),
-            0,
-            &[merge_descriptor.get(0)],
-            &[],
-        );
+        cl.bind_graphics_inputs(signature, 0, &[desc.get(0)], &[]);
         cl.draw(3, 0);
         cl.end_render_pass();
         cl.end_label();
@@ -661,61 +666,32 @@ impl PostProcessStage {
             let resources_desc =
                 resources.request_descriptors(&format!("post_{name}_desc"), pipeline.signature(), 0, 1);
 
-            unsafe {
-                let mut bindings = vec![
-                    resources_desc.create_binding(
-                        0,
-                        0,
-                        BindingRes::Image(Arc::clone(&curr_back_image), None, ImageLayout::SHADER_READ),
-                    ),
-                    resources_desc.create_binding(
-                        1,
-                        0,
-                        BindingRes::Image(Arc::clone(input_position), None, ImageLayout::SHADER_READ),
-                    ),
-                    resources_desc.create_binding(
-                        2,
-                        0,
-                        BindingRes::Image(Arc::clone(input_depth), None, ImageLayout::DEPTH_STENCIL_READ),
-                    ),
-                    resources_desc.create_binding(
-                        3,
-                        0,
-                        BindingRes::BufferRange(
-                            ctx.per_frame_ub.handle(),
-                            0..mem::size_of::<FrameInfo>() as u64,
-                        ),
-                    ),
-                ];
-                if let Some(custom_info_ub) = custom_info_ub {
-                    bindings.push(resources_desc.create_binding(
-                        4,
-                        0,
-                        BindingRes::Buffer(custom_info_ub.handle()),
-                    ));
-                }
-                if let Some(side_images) = &side_images {
-                    for (id, image) in (5..).zip(side_images) {
-                        if pipeline
-                            .signature()
-                            .bindings()
-                            .contains_key(&BindingLoc::new(0, id))
-                        {
-                            bindings.push(resources_desc.create_binding(
-                                id,
-                                0,
-                                BindingRes::Image(
-                                    Arc::clone(image),
-                                    Some(Arc::clone(&self.linear_sampler)),
-                                    ImageLayout::SHADER_READ,
-                                ),
-                            ));
-                        }
-                    }
-                }
-                self.device
-                    .update_descriptor_set(resources_desc.get(0), &bindings);
+            let sampled = |image: &Arc<Image>, layout| BindingRes::Image(Arc::clone(image), None, layout);
+            let mut inputs = vec![
+                (0, 0, sampled(&curr_back_image, ImageLayout::SHADER_READ)),
+                (1, 0, sampled(input_position, ImageLayout::SHADER_READ)),
+                (2, 0, sampled(input_depth, ImageLayout::DEPTH_STENCIL_READ)),
+                (
+                    3,
+                    0,
+                    BindingRes::BufferRange(ctx.per_frame_ub.handle(), 0..mem::size_of::<FrameInfo>() as u64),
+                ),
+            ];
+            if let Some(custom_info_ub) = custom_info_ub {
+                inputs.push((4, 0, BindingRes::Buffer(custom_info_ub.handle())));
             }
+            for (id, image) in (5..).zip(side_images.iter().flatten()) {
+                let sampler = Some(Arc::clone(&self.linear_sampler));
+                inputs.push((
+                    id,
+                    0,
+                    BindingRes::Image(Arc::clone(image), sampler, ImageLayout::SHADER_READ),
+                ));
+            }
+            for (index, map) in (0..).zip(ShadowStage::shadow_maps(resources)) {
+                inputs.push((7, index, sampled(&map, ImageLayout::SHADER_READ)));
+            }
+            self.bind_used(&resources_desc, pipeline.signature(), inputs);
 
             cl.begin_label(&format!("post_{name}"));
             cl.bind_pipeline(pipeline);
@@ -762,29 +738,32 @@ impl PostProcessStage {
                     desc.create_binding(
                         0,
                         0,
-                        BindingRes::Image(Arc::clone(main_source_image), None, ImageLayout::SHADER_READ),
+                        BindingRes::Image(
+                            Arc::clone(main_source_image),
+                            Some(Arc::clone(&self.linear_sampler)),
+                            ImageLayout::SHADER_READ,
+                        ),
                     ),
                     desc.create_binding(
                         1,
                         0,
-                        BindingRes::Image(Arc::clone(g_overlay_albedo), None, ImageLayout::SHADER_READ),
+                        BindingRes::Image(
+                            Arc::clone(g_overlay_albedo),
+                            Some(Arc::clone(&self.linear_sampler)),
+                            ImageLayout::SHADER_READ,
+                        ),
                     ),
                 ],
             );
         }
 
-        let framebuffer = resources.request(
-            "post_combine-main-overlay",
-            (ctx.render_size,),
-            |(render_size,), _| {
-                self.combine_main_overlay_render_pass
-                    .create_framebuffer(
-                        *render_size,
-                        &[(0, ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED))],
-                    )
-                    .unwrap()
-            },
-        );
+        // Bloom scales it down anyway
+        let size = (ctx.render_size.0.div_ceil(2), ctx.render_size.1.div_ceil(2));
+        let framebuffer = resources.request("post_combine-main-overlay", (size,), |(size,), _| {
+            self.combine_main_overlay_render_pass
+                .create_framebuffer(*size, &[(0, ImageMod::AdditionalUsage(ImageUsageFlags::SAMPLED))])
+                .unwrap()
+        });
 
         // Mix source and bloom
         cl.bind_pipeline(&self.combine_main_overlay_pipeline);
@@ -1067,7 +1046,8 @@ impl RenderStage for PostProcessStage {
             .get_image(GBufferStage::OVERLAY_ALBEDO_ATTACHMENT_ID)
             .unwrap();
 
-        let main_source_image = self.g_buffer_merge_stage(cl, resources, ctx);
+        let reflections = self.liquid_reflections_stage(cl, resources, ctx);
+        let main_source_image = self.g_buffer_merge_stage(cl, resources, ctx, reflections);
 
         let main_source_image =
             self.custom_post_processing(cl, resources, ctx, g_position, main_source_image, g_depth);

@@ -6,10 +6,11 @@ use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, Pipel
 use crate::module::main_renderer::resource_manager::{CmdListParams, ResourceManagementScope};
 use crate::module::main_renderer::resources::MaterialPipelineParams;
 use crate::module::main_renderer::stage::{FrameInfoSlot, FrameView, RenderStage, StageRegistry};
-use common::glm::{DVec3, Mat4, Vec3};
+use common::glm::{DVec3, Mat4, Vec3, Vec4};
 use common::rayon;
 use common::rayon::prelude::*;
 use shader_ids::shader_variant;
+use std::ops::Range;
 use std::sync::Arc;
 use vk_wrapper::image::ImageParams;
 use vk_wrapper::sampler::SamplerClamp;
@@ -21,8 +22,7 @@ use vk_wrapper::{
 
 pub(crate) const SHADOW_MAP_SIZE: u32 = 2048;
 /// Half the width of the area around the camera each cascade covers, in blocks.
-/// Three evenly spaced cascades keep near and mid-range shadows sharp and stable.
-const CASCADE_RADII: [f32; N_SHADOW_CASCADES] = [40.0, 192.0];
+pub(crate) const CASCADE_RADII: [f32; N_SHADOW_CASCADES] = [40.0, 192.0];
 /// Casters this far towards the light from the camera still cast shadows into the cascades.
 const REACH_TOWARDS_LIGHT: f32 = 384.0;
 
@@ -86,6 +86,72 @@ pub(crate) fn cascades(
     (matrices, texel_sizes)
 }
 
+/// The space that the camera sees, to leave out casters whose shadow can not be in it.
+pub(crate) struct ShadowReceivers {
+    to_light: Vec3,
+    /// How far towards the light the space begins.
+    begin: f32,
+    /// Directions across the light and the extent of the space along each. A shadow keeps its place
+    /// along them on its whole way.
+    across: [(Vec3, Range<f32>); 8],
+}
+
+impl ShadowReceivers {
+    pub fn new(info: &FrameInfo) -> Self {
+        /// Where no fog limits the view, in blocks.
+        const MAX_DEPTH: f32 = 4096.0;
+
+        let camera = &info.camera;
+        let depth = if info.fog_distance.y > 0.0 {
+            info.fog_distance.y
+        } else {
+            MAX_DEPTH
+        };
+        let eye = camera.pos.xyz();
+        let half_height = (camera.fovy * 0.5).tan() * depth;
+        let half_width = half_height * info.frame_size.x as f32 / info.frame_size.y as f32;
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| {
+            let corner = Vec4::new(x * half_width, y * half_height, -depth, 0.0);
+            eye + (camera.view_inverse * corner).xyz()
+        });
+        let extent = |axis: &Vec3| {
+            let places = corners.iter().chain([&eye]).map(|corner| corner.dot(axis));
+            places.fold(f32::INFINITY..f32::NEG_INFINITY, |range, place| {
+                range.start.min(place)..range.end.max(place)
+            })
+        };
+
+        let to_light = info.light_dir.xyz();
+        // The silhouette of the space, seen from the light, is made of its edges
+        let across = std::array::from_fn(|i| {
+            let start = corners[i % 4];
+            let end = if i < 4 { eye } else { corners[(i + 1) % 4] };
+            let axis = (end - start).normalize().cross(&to_light);
+            let extent = extent(&axis);
+            (axis, extent)
+        });
+        Self {
+            to_light,
+            begin: extent(&to_light).start,
+            across,
+        }
+    }
+
+    /// How far towards the light `pos` is.
+    pub fn place_towards_light(&self, pos: &Vec3) -> f32 {
+        pos.dot(&self.to_light)
+    }
+
+    /// Whether the shadow of what is in the sphere may be seen.
+    pub fn may_see_shadow(&self, center: &Vec3, radius: f32) -> bool {
+        self.place_towards_light(center) + radius >= self.begin
+            && self.across.iter().all(|(axis, extent)| {
+                let place = center.dot(axis);
+                place + radius >= extent.start && place - radius <= extent.end
+            })
+    }
+}
+
 pub struct ShadowStage {
     device: Arc<Device>,
     render_pass: Arc<RenderPass>,
@@ -97,7 +163,7 @@ pub struct ShadowStage {
 }
 
 impl ShadowStage {
-    pub const RES_SHADOW_MAP_PREFIX: &'static str = "shadow_map_";
+    const RES_SHADOW_MAPS: [&'static str; N_SHADOW_CASCADES] = ["shadow_map_0", "shadow_map_1"];
 
     pub fn new(device: &Arc<Device>, registry: &mut StageRegistry) -> Self {
         let render_pass = device
@@ -144,17 +210,18 @@ impl ShadowStage {
         }
     }
 
-    fn shadow_maps(&self, resources: &ResourceManagementScope) -> [Arc<Image>; N_SHADOW_CASCADES] {
-        std::array::from_fn(|i| {
-            resources.request_image(
-                &format!("shadow_map_{i}"),
-                ImageParams::d2(
-                    Format::D32_FLOAT,
-                    ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | ImageUsageFlags::SAMPLED,
-                    (SHADOW_MAP_SIZE, SHADOW_MAP_SIZE),
-                ),
-            )
-        })
+    fn request_shadow_maps(resources: &ResourceManagementScope) -> [Arc<Image>; N_SHADOW_CASCADES] {
+        let params = ImageParams::d2(
+            Format::D32_FLOAT,
+            ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | ImageUsageFlags::SAMPLED,
+            (SHADOW_MAP_SIZE, SHADOW_MAP_SIZE),
+        );
+        Self::RES_SHADOW_MAPS.map(|name| resources.request_image(name, params.clone()))
+    }
+
+    /// The depths seen from the light, one map per cascade.
+    pub fn shadow_maps(resources: &ResourceManagementScope) -> [Arc<Image>; N_SHADOW_CASCADES] {
+        Self::RES_SHADOW_MAPS.map(|name| resources.get_image(name))
     }
 }
 
@@ -188,7 +255,7 @@ impl RenderStage for ShadowStage {
     }
 
     fn prepare(&mut self, resources: &ResourceManagementScope, view: &FrameView) {
-        let maps = self.shadow_maps(resources);
+        let maps = Self::request_shadow_maps(resources);
         let bindings: Vec<_> = maps
             .iter()
             .cloned()
@@ -258,7 +325,8 @@ impl RenderStage for ShadowStage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::glm::Vec4;
+    use crate::module::main_renderer::gpu_types::CameraInfo;
+    use common::glm::{UVec2, Vec2};
 
     /// Shadow texel coordinates of a fixed world point must only shift by whole texels when the
     /// camera moves, and must not shift at all when `camera_pos_pivot` is reset.
@@ -307,5 +375,33 @@ mod tests {
             assert!((cx - bx).abs() < 1e-3, "cascade {i} pivot reset x: {cx} vs {bx}");
             assert!((cy - by).abs() < 1e-3, "cascade {i} pivot reset y: {cy} vs {by}");
         }
+    }
+
+    #[test]
+    fn casters_without_a_visible_shadow_are_left_out() {
+        // Looks along -Z, 90 degrees wide and high; the light comes from the left and above
+        let info = FrameInfo {
+            camera: CameraInfo {
+                view_inverse: Mat4::identity(),
+                fovy: std::f32::consts::FRAC_PI_2,
+                ..Default::default()
+            },
+            frame_size: UVec2::new(100, 100),
+            fog_distance: Vec2::new(80.0, 100.0),
+            light_dir: Vec3::new(-1.0, 1.0, 0.0).normalize().push(0.0),
+            ..Default::default()
+        };
+        let receivers = ShadowReceivers::new(&info);
+        let may_see = |x, y, z| receivers.may_see_shadow(&Vec3::new(x, y, z), 2.0);
+
+        // In view
+        assert!(may_see(0.0, 0.0, -50.0));
+        // Out of view, but the shadow falls into it
+        assert!(may_see(-150.0, 140.0, -50.0));
+        // Behind the camera, and to the side away from the light
+        assert!(!may_see(0.0, 0.0, 10.0));
+        assert!(!may_see(80.0, 40.0, -20.0));
+        // Below everything in view
+        assert!(!may_see(60.0, -160.0, -50.0));
     }
 }

@@ -84,6 +84,8 @@ struct FrameInfo {
     vec4 sky_zenith;
     vec4 sky_horizon_sun;
     vec4 sky_horizon_away;
+    // .x: how far the surface of the liquid that the camera is in is above it, 0 outside of liquids
+    vec4 camera_liquid;
     // Shared temporal reprojection state
     mat4 prev_proj_view; // previous frame's camera.proj_view
     vec4 temporal_reproj; // .xyz: current pivot - previous pivot, .w: 1.0 if history is valid
@@ -107,6 +109,67 @@ float hazeTransmittance(vec4 haze, float dirY, float dist) {
 /// How much of the light of the sky gets through the haze: none at and below the horizon.
 float hazeTransmittanceToSky(vec4 haze, float dirY) {
     return dirY > 0.0 ? exp(-haze.x / (haze.y * dirY)) : 0.0;
+}
+
+/// Noise in 0..1 whose mean over any 3x3 pixels is about the same.
+float interleavedNoise(vec2 pixel) {
+    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+/// Mean of the 3x3 pixels of `image` around `uv`, which evens out `interleavedNoise`. `image` must have
+/// a linear sampler.
+vec4 blurred3x3(sampler2D image, vec2 uv) {
+    vec2 away = 2.0 / 3.0 / vec2(textureSize(image, 0));
+    return 0.25 * (texture(image, uv + away) + texture(image, uv - away)
+        + texture(image, uv + vec2(away.x, -away.y)) + texture(image, uv + vec2(-away.x, away.y)));
+}
+
+// The alpha that a waving liquid surface stores in its translucency layer: `g_buffer_merge.frag`
+// sets its opacity by the depth of the liquid and adds what it reflects. All values are 0..1 and
+// packed so that a surface which is fully there keeps the most precision.
+#define LIQUID_SURFACE_ALPHA 2.0
+
+struct LiquidSurface {
+    /// Share of the sky above it.
+    float openness;
+    /// How much foam covers it.
+    float foam;
+    /// See `writeOutput`.
+    float presenceOpacity;
+    /// The camera sees it from inside of the liquid. Such surfaces have no foam.
+    bool from_below;
+};
+
+float packLiquidSurface(LiquidSurface surface) {
+    vec2 steps = round(clamp(vec2(surface.openness, 1.0 - surface.presenceOpacity), 0.0, 1.0) * vec2(7.0, 15.0));
+    return LIQUID_SURFACE_ALPHA + steps.x + steps.y * 8.0 + (surface.from_below ? 128.0 : 0.0)
+        + clamp(surface.foam, 0.0, 1.0) * 0.9;
+}
+
+LiquidSurface unpackLiquidSurface(float alpha) {
+    alpha -= LIQUID_SURFACE_ALPHA;
+    uint bits = uint(alpha);
+    return LiquidSurface(
+        float(bits & 7u) / 7.0,
+        fract(alpha) / 0.9,
+        1.0 - float((bits >> 3) & 15u) / 15.0,
+        bits >= 128u
+    );
+}
+
+/// Color of the clear sky that a liquid reflects in the direction `dir`.
+vec3 reflectedSky(FrameInfo info, vec3 dir) {
+    vec2 toLight = normalize(info.light_dir.xz + vec2(1e-4));
+    float sunSide = clamp(dot(normalize(dir.xz + vec2(1e-4)), toLight) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 horizon = mix(info.sky_horizon_away.rgb, info.sky_horizon_sun.rgb, sunSide);
+    return mix(horizon, info.sky_zenith.rgb, clamp(dir.y * 1.4, 0.0, 1.0));
+}
+
+/// Share of the light that a liquid reflects towards the eye, 0..1.
+float liquidFresnel(vec3 normal, vec3 toEye) {
+    float grazing = 1.0 - clamp(dot(normal, toEye), 0.0, 1.0);
+    float g2 = grazing * grazing;
+    return 0.04 + 0.62 * (g2 * g2);
 }
 
 vec2 normalToSphericalAngles(vec3 normal) {

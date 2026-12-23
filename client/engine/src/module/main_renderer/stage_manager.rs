@@ -1,10 +1,9 @@
 use crate::module::main_renderer::constants::MAX_FRAMES_IN_FLIGHT;
 use crate::module::main_renderer::frame_ring::{FrameToken, ReleaseQueue};
-use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt, GPUJobExecInfo};
+use crate::module::main_renderer::gpu_executor::{GPUJob, GPUJobDeviceExt};
 use crate::module::main_renderer::gpu_types::FrameInfo;
 use crate::module::main_renderer::resource_manager::ResourceManager;
 use crate::module::main_renderer::stage::{FrameView, RenderStage, StageRegistry};
-use smallvec::smallvec;
 use std::sync::Arc;
 use std::time::Instant;
 use vk_wrapper::{
@@ -80,7 +79,7 @@ impl StageManager {
         infos
     }
 
-    /// Records and submits all stages of a frame. The last submit signals `frame_done` and
+    /// Records all stages of a frame and submits them after `upload`. The last submit signals `frame_done` and
     /// the swapchain image's completion semaphore.
     /// `frame` proves that the previous frame of its slot has finished, so the slot's jobs and
     /// resources are reused without stalling.
@@ -88,6 +87,7 @@ impl StageManager {
         &mut self,
         view: &FrameView,
         frame: &FrameToken,
+        upload: Option<&mut GPUJob>,
         retired: &ReleaseQueue,
         initial_wait_semaphores: &[WaitSemaphore],
         frame_done: SignalSemaphore,
@@ -107,6 +107,15 @@ impl StageManager {
 
             let t0 = Instant::now();
             cl.begin(true).unwrap();
+            // The stage uses what the upload and the previous stages have written
+            cl.barrier_all(
+                PipelineStageFlags::ALL_COMMANDS,
+                PipelineStageFlags::ALL_COMMANDS,
+                AccessFlags::MEMORY_WRITE,
+                AccessFlags::MEMORY_READ | AccessFlags::MEMORY_WRITE,
+                &[],
+                &[],
+            );
             entry.stage.run(cl, &scope, view);
             if present_transfer && i == n_stages - 1 {
                 record_present_transfer_release(device, cl, view.sw_image);
@@ -120,31 +129,17 @@ impl StageManager {
             signal_value: 0,
         };
 
-        let mut exec_infos = Vec::with_capacity(n_stages);
-        let mut prev_stage_done: Option<WaitSemaphore> = None;
-        for entry in &mut self.stages {
-            let job = &mut entry.jobs[slot];
-            let wait_semaphores = match prev_stage_done {
-                None => initial_wait_semaphores.into(),
-                Some(wait) => smallvec![wait],
-            };
-            // Submitted together, so wait for the value the submit is about to signal
-            prev_stage_done = Some(job.wait_semaphore_next());
-            exec_infos.push(GPUJobExecInfo {
-                job,
-                wait_semaphores,
-                signal_semaphores: smallvec![],
-            });
-        }
-        if !present_transfer {
-            let last = exec_infos.last_mut().unwrap();
-            last.signal_semaphores.push(sw_image_done.clone());
-            last.signal_semaphores.push(frame_done.clone());
-        }
+        let signal_semaphores = if present_transfer {
+            vec![]
+        } else {
+            vec![sw_image_done.clone(), frame_done.clone()]
+        };
+        let stage_jobs = self.stages.iter_mut().map(|entry| &mut entry.jobs[slot]);
+        let mut jobs: Vec<_> = upload.into_iter().chain(stage_jobs).collect();
 
         let t0 = Instant::now();
         // Asynchronous: the CPU does not wait for the submitted stages
-        device.run_jobs(&mut exec_infos)?;
+        device.run_jobs(&mut jobs, initial_wait_semaphores, &signal_semaphores)?;
         timings.push(("exec".to_owned(), (Instant::now() - t0).as_secs_f64()));
 
         if let Some(present_jobs) = &mut self.present_transfer_jobs {
@@ -162,11 +157,7 @@ impl StageManager {
             ));
 
             let t0 = Instant::now();
-            device.run_jobs(&mut [GPUJobExecInfo {
-                job,
-                wait_semaphores: smallvec![last_stage_done],
-                signal_semaphores: smallvec![sw_image_done, frame_done],
-            }])?;
+            device.run_jobs(&mut [job], &[last_stage_done], &[sw_image_done, frame_done])?;
             timings.push(("exec".to_owned(), (Instant::now() - t0).as_secs_f64()));
         }
 

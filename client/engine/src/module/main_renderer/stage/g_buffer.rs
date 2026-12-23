@@ -158,10 +158,12 @@ impl GBufferStage {
                     SubpassDependency {
                         src_subpass: 1,
                         dst_subpass: Subpass::EXTERNAL,
-                        src_stage_mask: PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                            | PipelineStageFlags::PIXEL_SHADER,
+                        src_stage_mask: PipelineStageFlags::ALL_GRAPHICS,
                         dst_stage_mask: PipelineStageFlags::PIXEL_SHADER,
-                        src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE | AccessFlags::SHADER_WRITE,
+                        // Storing the depth counts as a write, also after a subpass that only reads it
+                        src_access_mask: AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                            | AccessFlags::SHADER_WRITE,
                         dst_access_mask: AccessFlags::SHADER_READ,
                     },
                 ],
@@ -183,7 +185,7 @@ impl GBufferStage {
                         format: Format::D32_FLOAT,
                         init_layout: ImageLayout::UNDEFINED,
                         final_layout: ImageLayout::DEPTH_STENCIL_READ,
-                        load_store: LoadStore::InitClearFinalStore,
+                        load_store: LoadStore::InitClear,
                     },
                 ],
                 &[Subpass::new()

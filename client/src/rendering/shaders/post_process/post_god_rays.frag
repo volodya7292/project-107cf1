@@ -3,27 +3,24 @@
 #include "../../../../engine/shaders/common.glsl"
 
 // Sun rays: the bright sky around the sun, blurred along the lines towards the sun. Where trees,
-// mountains or clouds hide parts of it, the light falls through the gaps in rays.
+// mountains or clouds hide parts of it, the light falls through the gaps in rays. Drawn at a part of
+// the frame's size, for `post_god_rays_add.frag` to add to the frame.
 
 layout(location = 0) in vec2 inUV;
 
-layout(location = 0) out vec4 outColor;
+layout(location = 0) out vec4 outRays;
 
 /// The scene over the sky; alpha: how much of each pixel is sky (`post_sky.frag`).
 layout(binding = 0) uniform sampler2D previousComposition;
-// Bound to every post process
-layout(binding = 1) uniform sampler2D backPosition;
-layout(binding = 2) uniform sampler2D backDepth;
-
 layout(binding = 3, scalar) uniform FrameInfoBlock {
     FrameInfo info;
 };
 
-#define SAMPLES 48
+#define SAMPLES 24
 /// Part of the way to the sun the samples cover.
 #define REACH 0.92
 /// Light lost per sample: gentle enough that gaps near a hidden sun carry full crepuscular rays.
-#define DECAY 0.98
+#define DECAY 0.96
 /// Direct sun-disc threshold above the ambient sky.
 #define THRESHOLD 1.15
 #define STRENGTH 0.46
@@ -40,8 +37,7 @@ vec3 screenPosOfDirection(vec3 dir) {
 }
 
 void main() {
-    vec4 color = texture(previousComposition, inUV);
-    outColor = color;
+    outRays = vec4(0.0);
 
     vec3 toSun = -info.main_light_dir.xyz;
     vec3 sun = screenPosOfDirection(toSun);
@@ -60,8 +56,8 @@ void main() {
     float radialFade = exp(-pixelDist * 1.15);
 
     vec2 step = (sun.xy - inUV) * (REACH / float(SAMPLES));
-    // Per pixel offset of the samples: no bands, a fine grain instead
-    float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    // Per pixel offset of the samples: no bands, but a grain that the blur evens out
+    float jitter = interleavedNoise(gl_FragCoord.xy);
     vec2 uv = inUV + step * jitter;
 
     // Warm sun-colored corona scattered by open sky around the sun: even when mountains or trees
@@ -84,5 +80,5 @@ void main() {
         weight *= DECAY;
     }
     rays *= STRENGTH * visible * radialFade / float(SAMPLES);
-    outColor = vec4(color.rgb + rays, color.a);
+    outRays = vec4(rays, 0.0);
 }

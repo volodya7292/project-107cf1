@@ -60,6 +60,18 @@ Was die Regeln unter [Gemütlich](#gemütlich) für Pflanzen heißen:
 - **Viel Gras ohne Blüten.** Gras gibt es in mehreren Formen, auch 2 Blöcke hoch. Hohes Gras bildet kleine Gruppen, dazwischen liegt niedriger Bewuchs. Auf grünen Bergen ist tiefes Gras häufiger.
 - **Keine Nadeln.** Flächen, die man fast genau von der Kante sieht, zeichnet der Shader nicht.
 
+## Wasser
+
+- **Ruhig und klar.** Kleine Wellen, längliche und runde Flecken statt Linien (`liquid_wave.glsl`).
+- **Glatt, nicht gepixelt.** Wellen, Schaum und Lichtnetz haben kein Pixelraster und keine Tonstufen, ihre Ränder laufen weich aus. Pixel gehören zu den Blöcken.
+- **Wasser bleibt unter der Kante.** Auch der höchste Wellenberg steigt nicht über die Oberkante der Uferblöcke (`LIQUID_SWELL_HEIGHT`).
+- **Schmaler Schaumsaum am Ufer.** Er wandert langsam vor und zurück, ist am Rand am hellsten und innen durchsichtig. Ein breiter weißer Streifen wirkt wie Schnee.
+- **Flach heißt durchsichtig.** Man sieht den Grund und darauf ein weiches Lichtnetz. Zur Tiefe wird das Wasser ruhig blau, ohne harte Kanten an den Stufen des Grundes.
+- **Spiegelungen sind ein klares Bild, das die Wellen verbiegen.** Es entsteht wie in einem glatten Spiegel. Erst danach verschiebt es vor allem die sanfte Dünung, die kleinen Wellen nur in der Nähe und nur wenig. Bäume bleiben ganz und zerfallen nicht in Inseln oder Streifen. Wo der Bildschirm nichts mehr zeigt und nah vor der Kamera gehen sie in den Himmel über, nie mit einer Kante. Am Ufer, wo der Grund dicht hinter der Oberfläche liegt, steht statt der Spiegelung deckende Wasserfarbe, mit weichem Übergang.
+- **Das Lichtnetz ist fein.** Dünne, weiche Linien, die kommen und gehen, auch unter Wasser. An Wänden ist es schwächer, in der Ferne verschwindet es. Dicke helle Linien wirken aufdringlich.
+- **Unter Wasser ist die Oberfläche eine helle, wellige Decke.** Über dem Kopf ist sie ein Fenster zum Himmel, rundherum ein Spiegel. Lichtstrahlen fallen breit und weich herab, aber nur, wo die Sonne hinkommt. Zur Tiefe werden sie gleichmäßig schwächer, nie in Stufen.
+- **Was man durch Wasser sieht, gehört zum Wasser.** Wolken, Sonne und Mond biegen sich mit den breiten Wellen und sind weich, nie gestochen scharf und nie in Fetzen (`liquid_sight.glsl`).
+
 ## Bäume
 
 Was die Regeln unter [Gemütlich](#gemütlich) für Bäume heißen:
@@ -73,3 +85,12 @@ Was die Regeln unter [Gemütlich](#gemütlich) für Bäume heißen:
 - **Laub steht fest und liegt locker.** Es dreht sich nie zur Kamera, das wirkt unnatürlich. Jeder Laubblock zeigt vier Kissen oder fünf Zweige, die verschieden geneigt sind und in die Nachbarblöcke ragen (`LeafPose` in `leaves.rs`). Flach auf der Krone liegende Kissen wirken zu glatt. Es wird nichts ausgeblendet.
 - **Große Bäume selten.** Sie brauchen Platz und stehen weit auseinander, junge Bäume füllen die Lücken und halten Abstand zu dicken Stämmen.
 - **Ein Farbton pro Baum.** Jeder Baum ist einheitlich dunkler, mittel oder heller, benachbarte ähneln sich.
+
+## Schatten
+
+- **Schatten gehören zum Block.** Wird ein Block entfernt oder gesetzt, ändert sich sein Schatten im selben Bild. Nichts blendet nach.
+- **Weich und ruhig.** Ränder sind leicht weich, ohne Körnung und ohne Flimmern beim Gehen.
+
+## Erscheinen
+
+- **Neue Landschaft blendet ein.** Neue Cluster kommen in 0,4 s weich aus dem Dunst (`CLUSTER_FADE_IN_TIME`), nie auf einen Schlag und nie als Punktraster. Was der Spieler baut, ist sofort da.

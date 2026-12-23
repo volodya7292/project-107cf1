@@ -1,4 +1,5 @@
-float simplexPerlin2D(vec2 P)
+/// Simplex noise in -1..1 (`.x`) and its derivatives (`.yz`).
+vec3 simplexPerlin2DDeriv(vec2 P)
 {
     //  https://github.com/BrianSharpe/Wombat/blob/master/SimplexPerlin2D.glsl
 
@@ -29,7 +30,10 @@ float simplexPerlin2D(vec2 P)
     //  calculate the dotproduct of our 3 corner vectors with 3 random normalized vectors
     vec3 grad_x = vec3( hash_x.x, v1pos_v1hash.z, hash_x.w ) - 0.49999;
     vec3 grad_y = vec3( hash_y.x, v1pos_v1hash.w, hash_y.w ) - 0.49999;
-    vec3 grad_results = inversesqrt( grad_x * grad_x + grad_y * grad_y ) * ( grad_x * vec3( v0.x, v12.xz ) + grad_y * vec3( v0.y, v12.yw ) );
+    vec3 norm = inversesqrt( grad_x * grad_x + grad_y * grad_y );
+    grad_x *= norm;
+    grad_y *= norm;
+    vec3 grad_results = grad_x * vec3( v0.x, v12.xz ) + grad_y * vec3( v0.y, v12.yw );
 
     //	Normalization factor to scale the final result to a strict 1.0->-1.0 range
     //	http://briansharpe.wordpress.com/2012/01/13/simplex-noise/#comment-36
@@ -38,6 +42,17 @@ float simplexPerlin2D(vec2 P)
     //	evaluate and return
     vec3 m = vec3( v0.x, v12.xz ) * vec3( v0.x, v12.xz ) + vec3( v0.y, v12.yw ) * vec3( v0.y, v12.yw );
     m = max(0.5 - m, 0.0);
-    m = m*m;
-    return dot(m*m, grad_results) * FINAL_NORMALIZATION;
+    vec3 m2 = m*m;
+    vec3 m4 = m2*m2;
+    vec3 falloff = 8.0 * m2 * m * grad_results;
+    vec2 deriv = vec2(
+        dot(falloff, vec3( v0.x, v12.xz )) - dot(m4, grad_x),
+        dot(falloff, vec3( v0.y, v12.yw )) - dot(m4, grad_y)
+    );
+    return vec3(dot(m4, grad_results), deriv * SIMPLEX_TRI_HEIGHT) * FINAL_NORMALIZATION;
+}
+
+float simplexPerlin2D(vec2 P)
+{
+    return simplexPerlin2DDeriv(P).x;
 }

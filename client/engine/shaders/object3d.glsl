@@ -72,105 +72,7 @@ layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_TRANSPARENCY_COLORS, rgba1
 #if !ENGINE_PIXEL_SHADER_OVERLAY_OUTPUT && RENDER_DEPTH_ONLY == 0
 layout(set = SET_GENERAL_PER_FRAME, binding = BINDING_SHADOW_MAPS) uniform sampler2D shadowMaps[SHADOW_CASCADES];
 
-/// Every texel near the lookup counts, with a weight that falls
-/// smoothly with its distance. The weights follow the lookup continuously, and a texel that flips while
-/// the light moves changes the result only by its small weight.
-/// Weights at 0, 1, 2, ... texels from the lookup, linear in between; the kernel is
-/// 2 * SHADOW_FILTER_RADIUS + 1 texels wide.
-#define SHADOW_FILTER_RADIUS 2
-#if SHADOW_FILTER_RADIUS == 2
-const float SHADOW_FILTER_WEIGHTS[SHADOW_FILTER_RADIUS + 2] = float[](4.0, 3.0, 1.0, 0.0);
-#define SHADOW_FILTER_SUM 12.0
-#else
-const float SHADOW_FILTER_WEIGHTS[SHADOW_FILTER_RADIUS + 2] = float[](16.0, 12.0, 5.0, 1.0, 0.0);
-#define SHADOW_FILTER_SUM 52.0
-#endif
-#define SHADOW_FILTER_TEXELS (2 * SHADOW_FILTER_RADIUS + 2)
-/// Part of a cascade, from its border inwards (in uv), over which the next cascade fades in
-#define SHADOW_CASCADE_BLEND 0.08
-
-/// Filter weight of the texel `k` texels after the one at or before the lookup, which is `s` texels after it
-float shadowFilterWeight(int k, float s) {
-    return k >= 1 ? mix(SHADOW_FILTER_WEIGHTS[k - 1], SHADOW_FILTER_WEIGHTS[k], 1.0 - s)
-                  : mix(SHADOW_FILTER_WEIGHTS[-k], SHADOW_FILTER_WEIGHTS[1 - k], s);
-}
-
-/// Filtered fraction of the light reaching `p` (shadow map uv and depth) in cascade `cascade`.
-/// `depthSlope` is the change of the receiver's depth per uv: each texel is compared with the depth
-/// the receiving surface has under it, so wide kernels do not shadow sloped surfaces themselves.
-float shadowFiltered(int cascade, vec3 p, vec2 depthSlope) {
-    vec2 size = vec2(textureSize(shadowMaps[cascade], 0));
-    // Texel coordinates with the texel centers on whole numbers
-    vec2 t = p.xy * size - 0.5;
-    vec2 base = floor(t);
-    vec2 s = t - base;
-
-    float wx[SHADOW_FILTER_TEXELS];
-    float wy[SHADOW_FILTER_TEXELS];
-    for (int k = 0; k < SHADOW_FILTER_TEXELS; k++) {
-        wx[k] = shadowFilterWeight(k - SHADOW_FILTER_RADIUS, s.x);
-        wy[k] = shadowFilterWeight(k - SHADOW_FILTER_RADIUS, s.y);
-    }
-    vec2 depthStep = depthSlope / size;
-
-    float lit = 0.0;
-    for (int j = 0; j < SHADOW_FILTER_TEXELS; j += 2) {
-        for (int i = 0; i < SHADOW_FILTER_TEXELS; i += 2) {
-            // Texels (i, j) to (i + 1, j + 1), gathered at the corner they share
-            vec2 texel = base + vec2(i - SHADOW_FILTER_RADIUS, j - SHADOW_FILTER_RADIUS);
-            vec4 depths = textureGather(shadowMaps[cascade], (texel + 1.0) / size, 0);
-            // Gathered as (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)
-            float receiver = p.z + dot(depthStep, texel - t);
-            vec4 receivers = receiver + vec4(depthStep.y, depthStep.x + depthStep.y, depthStep.x, 0.0);
-            vec4 weights = vec4(wx[i] * wy[j + 1], wx[i + 1] * wy[j + 1], wx[i + 1] * wy[j], wx[i] * wy[j]);
-            // Reversed depth: larger is nearer to the light
-            lit += dot(weights, step(depths, receivers));
-        }
-    }
-    return lit / (SHADOW_FILTER_SUM * SHADOW_FILTER_SUM);
-}
-
-/// How much of the direct light (`info.light_dir`) reaches `pos`: 0 in shadow, 1 lit, between at
-/// the soft edges. `normal` faces the light: the lookups move off the surface, so it does not shadow itself.
-float directLightVisibility(vec3 pos, vec3 normal) {
-    vec3 helper = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 tangent = normalize(cross(normal, helper));
-    vec3 bitangent = cross(normal, tangent);
-
-    // Each cascade fades into the next one at its border, the last one into full light
-    float visibility = 0.0;
-    float remaining = 1.0;
-    for (int i = 0; i < SHADOW_CASCADES && remaining > 0.0; i++) {
-        float texel = info.shadow_texel_sizes[i];
-        vec3 p = pos + normal * (1.5 * texel) + info.light_dir.xyz * texel;
-        mat4 toShadow = info.shadow_cascades[i];
-        vec4 clip = toShadow * vec4(p, 1.0);
-        // The viewport flips y
-        vec2 uv = vec2(clip.x, -clip.y) * 0.5 + 0.5;
-        vec2 border = min(uv, 1.0 - uv);
-        float inside = min(border.x, border.y);
-        if (inside <= 0.01 || clip.z <= 0.0) {
-            continue;
-        }
-
-        // Shadow map offsets (uv, depth) of one block along the surface, and from them the change
-        // of the surface's depth per uv. Surfaces almost along the light get a limited slope:
-        // they receive almost no light anyway.
-        vec3 du = (toShadow * vec4(tangent, 0.0)).xyz * vec3(0.5, -0.5, 1.0);
-        vec3 dv = (toShadow * vec4(bitangent, 0.0)).xyz * vec3(0.5, -0.5, 1.0);
-        float uvPerBlock = 1.0 / (texel * float(textureSize(shadowMaps[i], 0).x));
-        float minDet = 0.1 * uvPerBlock * uvPerBlock;
-        float det = du.x * dv.y - dv.x * du.y;
-        det = det >= 0.0 ? max(det, minDet) : min(det, -minDet);
-        vec2 depthSlope = vec2(du.z * dv.y - dv.z * du.y, dv.z * du.x - du.z * dv.x) / det;
-
-        float weight = smoothstep(0.01, SHADOW_CASCADE_BLEND, inside);
-        visibility += remaining * weight * shadowFiltered(i, vec3(uv, clip.z), depthSlope);
-        remaining *= 1.0 - weight;
-    }
-    // Outside of all cascades
-    return visibility + remaining;
-}
+#include "shadow_maps.glsl"
 #else
 float directLightVisibility(vec3 pos, vec3 normal) {
     return 1.0;
@@ -228,7 +130,7 @@ void writeOutputAlbedo(vec4 albedo) {
     // note: z is reversed
     if (currDepth < depthsArray[coordIdx + lastLayerIdx * sliceSize]) {
         // The fragment falls behind closest depths => perform tail-blending
-        outAlbedo = albedo;
+        outAlbedo = vec4(albedo.rgb, min(albedo.a, 1.0));
         return;
     }
 
@@ -297,10 +199,11 @@ void writeClosestDepths() {
 void writeClosestDepths() {}
 #endif
 
-void writeOutput(vec3 position, vec4 albedo, vec4 specular, vec3 emission, vec3 normal) {
+/// `presenceOpacity`: how much of the surface is there, 0..1. The sky takes the place of the rest, as in fog.
+void writeOutput(vec3 position, float presenceOpacity, vec4 albedo, vec4 specular, vec3 emission, vec3 normal) {
 #if RENDER_DEPTH_ONLY == 0
 #if RENDER_GBUFFER_TRANSPARENCY == 0
-    outPosition = vec4(position, 1.0);
+    outPosition = vec4(position, presenceOpacity);
     outSpecular = specular;
     outEmission = vec4(emission, 1.0);
     outNormal = vec4(normalToSphericalAngles(normal), 0.0, 0.0);

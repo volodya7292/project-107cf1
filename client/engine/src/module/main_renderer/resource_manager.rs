@@ -300,7 +300,7 @@ impl ResourceManagementScope<'_> {
             &[device_buffer
                 .barrier()
                 .src_access_mask(AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(AccessFlags::SHADER_READ)],
+                .dst_access_mask(AccessFlags::UNIFORM_READ)],
         );
 
         device_buffer

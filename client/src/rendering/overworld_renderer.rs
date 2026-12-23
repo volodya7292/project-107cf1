@@ -1,7 +1,7 @@
 use crate::client::overworld::raw_cluster_mesher::{ClusterMeshBuilder, ClusterMeshes};
 use crate::rendering::constants::{
-    IMMEDIATE_MESH_UPDATE_RADIUS_SQ, MAX_IN_FLIGHT_MESH_BUILDS, MAX_MESH_UPDATES_PER_FRAME,
-    MAX_REMOVALS_PER_FRAME,
+    CLUSTER_FADE_IN_TIME, IMMEDIATE_MESH_UPDATE_RADIUS_SQ, MAX_IN_FLIGHT_MESH_BUILDS,
+    MAX_MESH_UPDATES_PER_FRAME, MAX_REMOVALS_PER_FRAME,
 };
 use crate::resource_mapping::ResourceMapping;
 use base::execution;
@@ -21,14 +21,16 @@ use common::rayon::prelude::*;
 use common::threading::SafeThreadPool;
 use common::tokio::sync::Notify;
 use common::types::{HashMap, HashSet};
+use common::utils::smoothstep;
 use common::{MO_ACQUIRE, MO_RELEASE, glm};
-use engine::ecs::component::{MeshRenderConfigC, TransformC, VertexMeshC};
-use engine::module::main_renderer::VertexMeshObject;
+use engine::ecs::component::{MeshRenderConfigC, TransformC, UniformDataC, VertexMeshC};
+use engine::module::main_renderer::{MainRenderer, VertexMeshObject};
 use engine::module::scene::{ObjectEntityId, Scene};
 use engine::vkw;
 use entity_data::EntityId;
 use smallvec::SmallVec;
 use std::collections::hash_map;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -47,6 +49,8 @@ pub struct OverworldRenderer {
     to_update_meshes: Arc<Mutex<HashMap<ClusterPos, ClusterMeshes>>>,
 
     entities: HashMap<ClusterPos, ClusterEntities>,
+    /// New clusters in `entities`, and for how many seconds each has been fading in.
+    fading_in: HashMap<ClusterPos, f32>,
     r_clusters: HashMap<ClusterPos, RCluster>,
     last_stream_pos: DVec3,
 }
@@ -89,6 +93,15 @@ struct PendingUpdate {
 struct RCluster {
     build_mesh_task: Option<Task<()>>,
     finish_event: Arc<BooleanFlag>,
+    /// It has had a mesh, even if an empty one: what is built there from now on does not fade in.
+    known: bool,
+}
+
+/// Uniforms of `cluster.vert` after the model matrix.
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct ClusterUniforms {
+    presence_opacity: f32,
 }
 
 #[derive(Default)]
@@ -100,9 +113,20 @@ struct ClusterEntities {
 
 impl ClusterEntities {
     fn remove(&self, scene: &mut Scene) {
-        scene.remove_object(&self.opaque);
-        scene.remove_object(&self.cutout);
-        scene.remove_object(&self.translucent);
+        for object in self.all() {
+            scene.remove_object(object);
+        }
+    }
+
+    fn all(&self) -> [&ObjectEntityId<VertexMeshObject>; 3] {
+        [&self.opaque, &self.cutout, &self.translucent]
+    }
+
+    fn set_presence_opacity(&self, scene: &mut Scene, presence_opacity: f32) {
+        for object in self.all() {
+            let uniforms = ClusterUniforms { presence_opacity };
+            scene.object(object).get_mut::<UniformDataC>().copy_from(uniforms);
+        }
     }
 }
 
@@ -147,6 +171,7 @@ impl OverworldRenderer {
             to_build_meshes: HashMap::with_capacity(8192),
             to_update_meshes: Arc::new(Mutex::new(HashMap::with_capacity(1024))),
             entities: HashMap::with_capacity(8192),
+            fading_in: HashMap::with_capacity(1024),
             r_clusters: HashMap::with_capacity(8192),
             last_stream_pos: DVec3::zeros(),
         }
@@ -160,6 +185,7 @@ impl OverworldRenderer {
                 RCluster {
                     build_mesh_task: None,
                     finish_event: Default::default(),
+                    known: false,
                 },
             );
             self.to_remove.remove(pos);
@@ -329,7 +355,8 @@ impl OverworldRenderer {
         }
     }
 
-    /// Cluster meshes that are waiting to be built, being built or not in the scene yet.
+    /// Cluster meshes that are waiting to be built, being built, not in the scene or not fully
+    /// visible yet.
     pub fn pending_meshes(&self) -> usize {
         let building = self
             .r_clusters
@@ -341,10 +368,27 @@ impl OverworldRenderer {
                     .is_some_and(|task| !task.is_finished())
             })
             .count();
-        self.to_build_meshes.len() + building + self.to_update_meshes.lock().len()
+        self.to_build_meshes.len() + building + self.to_update_meshes.lock().len() + self.fading_in.len()
     }
 
-    pub fn update_scene(&mut self, scene: &mut Scene) {
+    /// New clusters fade in from when all their meshes are on the GPU.
+    fn update_fading(&mut self, scene: &mut Scene, renderer: &MainRenderer, delta_time: f32) {
+        self.fading_in.retain(|pos, elapsed| {
+            let Some(entities) = self.entities.get(pos) else {
+                return false;
+            };
+            if entities.all().iter().all(|object| renderer.has_mesh(object)) {
+                *elapsed += delta_time;
+                let presence_opacity = smoothstep((*elapsed / CLUSTER_FADE_IN_TIME).min(1.0));
+                entities.set_presence_opacity(scene, presence_opacity);
+            }
+            *elapsed < CLUSTER_FADE_IN_TIME
+        });
+    }
+
+    pub fn update_scene(&mut self, scene: &mut Scene, renderer: &MainRenderer, delta_time: f32) {
+        self.update_fading(scene, renderer, delta_time);
+
         let mut to_update_mesh = self.to_update_meshes.lock();
 
         // Remove objects (budgeted per frame to avoid p99 spikes)
@@ -379,6 +423,9 @@ impl OverworldRenderer {
         }
         for pos in empty_keys {
             to_update_mesh.remove(&pos);
+            if let Some(r_cl) = self.r_clusters.get_mut(&pos) {
+                r_cl.known = true;
+            }
             if let Some(entities) = self.entities.remove(&pos) {
                 entities.remove(scene);
             }
@@ -396,6 +443,10 @@ impl OverworldRenderer {
                 continue;
             };
 
+            let is_new = self
+                .r_clusters
+                .get_mut(&pos)
+                .is_some_and(|r_cl| !mem::replace(&mut r_cl.known, true));
             let entities = self.entities.entry(pos).or_insert_with(|| {
                 let transform_comp = TransformC::new().with_position(glm::convert(*pos.get()));
                 let render_config_opaque = MeshRenderConfigC::new(self.cluster_opaque_mat_pipeline, false);
@@ -411,25 +462,25 @@ impl OverworldRenderer {
                         .unwrap()
                 };
 
-                ClusterEntities {
+                let entities = ClusterEntities {
                     opaque: add(render_config_opaque),
                     cutout: add(render_config_cutout),
                     translucent: add(render_config_translucent),
+                };
+                if is_new {
+                    self.fading_in.insert(pos, 0.0);
+                } else {
+                    entities.set_presence_opacity(scene, 1.0);
                 }
+                entities
             });
 
-            {
-                let mut entry = scene.entry(&entities.opaque);
-                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.opaque.raw());
-            }
-            {
-                let mut entry = scene.entry(&entities.cutout);
-                *entry.get_mut_checked::<VertexMeshC>().unwrap() = VertexMeshC::new(&meshes.cutout.raw());
-            }
-            {
-                let mut entry = scene.entry(&entities.translucent);
-                *entry.get_mut_checked::<VertexMeshC>().unwrap() =
-                    VertexMeshC::new(&meshes.translucent.raw());
+            for (object, mesh) in [
+                (&entities.opaque, &meshes.opaque),
+                (&entities.cutout, &meshes.cutout),
+                (&entities.translucent, &meshes.translucent),
+            ] {
+                *scene.object(object).get_mut::<VertexMeshC>() = VertexMeshC::new(&mesh.raw());
             }
         }
     }

@@ -22,69 +22,57 @@ layout(binding = 8, scalar) uniform FrameInfoBlock {
 };
 
 #define GOLDEN_ANGLE 2.39996323
-#define BLOCKER_SAMPLES 8
-#define PCF_SAMPLES 12
-#define SUN_PENUMBRA_SCALE 0.018
+/// Few lookups at places that turn from frame to frame: the history adds them up to a soft edge.
+#define SHADOW_SAMPLES 4
+/// Lookups where there is no history
+#define FIRST_SHADOW_SAMPLES 16
+/// How far around the point they are, in texels of the shadow map
+#define SHADOW_SAMPLE_RADIUS 2.5
 #define SHADOW_CASCADE_BLEND 0.08
 #define MAX_HISTORY 10.0
+/// The history of a point away from soft edges is wrong if it differs by more than this. At the rim of
+/// a soft edge, the lookups can miss it: there the history differs less.
+#define CASTER_CHANGE 0.25
 
-float sampleCascadePCSS(
-    int cascade,
-    vec3 uvDepth,
-    vec2 depthSlope,
-    float texel,
-    float depthRange,
-    float angleOffset
-) {
-    vec2 mapSize = vec2(textureSize(shadowMaps[cascade], 0));
-    float uvPerBlock = 1.0 / (texel * mapSize.x);
+/// A shadow at a point. `certain`: everything around the point is lit, or nothing is.
+struct Shadow {
+    float visibility;
+    bool certain;
+};
 
-    float searchUV = min(0.45, 7.0 * texel) * uvPerBlock;
-    float blockerSum = 0.0;
-    float blockers = 0.0;
-    for (int k = 0; k < BLOCKER_SAMPLES; k++) {
-        float r = sqrt((float(k) + 0.5) / float(BLOCKER_SAMPLES)) * searchUV;
+/// The light that arrives at `uvDepth` in `cascade`. `depthSlope`: change of the surface's depth per uv.
+Shadow sampleCascade(int cascade, vec3 uvDepth, vec2 depthSlope, float angleOffset, int samples) {
+    // Of the texels that `textureGather` returns, from the first one of the four
+    const vec2 GATHERED[4] = vec2[4](vec2(0.0, 1.0), vec2(1.0, 1.0), vec2(1.0, 0.0), vec2(0.0, 0.0));
+    vec2 size = vec2(textureSize(shadowMaps[cascade], 0));
+    float visibility = 0.0;
+    float litTexels = 0.0;
+    for (int k = 0; k < samples; k++) {
+        float r = sqrt((float(k) + 0.5) / float(samples)) * SHADOW_SAMPLE_RADIUS;
         float theta = float(k) * GOLDEN_ANGLE + angleOffset;
-        vec2 off = vec2(cos(theta), sin(theta)) * r;
-        float sampleDepth = texture(shadowMaps[cascade], uvDepth.xy + off).r;
-        float receiver = uvDepth.z + dot(depthSlope, off);
-        if (sampleDepth > receiver) {
-            blockerSum += sampleDepth;
-            blockers += 1.0;
+        vec2 place = uvDepth.xy * size + vec2(cos(theta), sin(theta)) * r - 0.5;
+        vec2 first = floor(place);
+        vec2 part = place - first;
+
+        vec4 surface;
+        for (int i = 0; i < 4; i++) {
+            surface[i] = uvDepth.z + dot(depthSlope, (first + GATHERED[i] + 0.5) / size - uvDepth.xy);
         }
+        // In the middle of the four texels, it can not round to others
+        vec4 lit = step(textureGather(shadowMaps[cascade], (first + 1.0) / size, 0), surface);
+        visibility += mix(mix(lit.w, lit.z, part.x), mix(lit.x, lit.y, part.x), part.y);
+        litTexels += dot(lit, vec4(1.0));
     }
-    if (blockers <= 0.0) {
-        return 1.0;
-    }
-
-    float avgBlocker = blockerSum / blockers;
-    float blockerDist = max(avgBlocker - uvDepth.z, 0.0) * depthRange;
-    float penumbraBlocks = clamp(
-        blockerDist * SUN_PENUMBRA_SCALE,
-        1.5 * texel,
-        min(0.55, 8.0 * texel)
-    );
-    float filterUV = penumbraBlocks * uvPerBlock;
-
-    float lit = 0.0;
-    for (int k = 0; k < PCF_SAMPLES; k++) {
-        float r = sqrt((float(k) + 0.5) / float(PCF_SAMPLES)) * filterUV;
-        float theta = float(k) * GOLDEN_ANGLE + angleOffset + 1.0472;
-        vec2 off = vec2(cos(theta), sin(theta)) * r;
-        float sampleDepth = texture(shadowMaps[cascade], uvDepth.xy + off).r;
-        float receiver = uvDepth.z + dot(depthSlope, off);
-        lit += step(sampleDepth, receiver);
-    }
-    return lit / float(PCF_SAMPLES);
+    return Shadow(visibility / float(samples), litTexels == 0.0 || litTexels == 4.0 * float(samples));
 }
 
-float evaluateDirectShadow(vec3 pos, vec3 normal, bool isFoliage, float angleOffset) {
+Shadow evaluateDirectShadow(vec3 pos, vec3 normal, bool isFoliage, float angleOffset, int samples) {
     vec3 toLight = info.light_dir.xyz;
     vec3 helper = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 tangent = normalize(cross(normal, helper));
     vec3 bitangent = cross(normal, tangent);
 
-    float visibility = 0.0;
+    Shadow shadow = Shadow(0.0, true);
     float remaining = 1.0;
     for (int i = 0; i < SHADOW_CASCADES && remaining > 0.0; i++) {
         float texel = info.shadow_texel_sizes[i];
@@ -111,19 +99,14 @@ float evaluateDirectShadow(vec3 pos, vec3 normal, bool isFoliage, float angleOff
             depthSlope = vec2(du.z * dv.y - dv.z * du.y, dv.z * du.x - du.z * dv.x) / det;
         }
 
-        float depthRange = 1.0 / max(length(vec3(toShadow[0][2], toShadow[1][2], toShadow[2][2])), 1e-6);
         float weight = smoothstep(0.01, SHADOW_CASCADE_BLEND, inside);
-        visibility += remaining * weight * sampleCascadePCSS(
-            i,
-            vec3(uv, clip.z),
-            depthSlope,
-            texel,
-            depthRange,
-            angleOffset
-        );
+        Shadow inCascade = sampleCascade(i, vec3(uv, clip.z), depthSlope, angleOffset, samples);
+        shadow.visibility += remaining * weight * inCascade.visibility;
+        shadow.certain = shadow.certain && inCascade.certain;
         remaining *= 1.0 - weight;
     }
-    return visibility + remaining;
+    shadow.visibility += remaining;
+    return shadow;
 }
 
 void main() {
@@ -141,12 +124,9 @@ void main() {
     bool isFoliage = direct.a > 0.5;
     vec3 shadowNormal = dot(normal, info.light_dir.xyz) >= 0.0 ? normal : -normal;
 
-    float angleOffset = temporalNoise(gl_FragCoord.xy, info.temporal_frame.x) * (2.0 * M_PI);
-    float currentVis = evaluateDirectShadow(worldPos, shadowNormal, isFoliage, angleOffset);
-
-    float outVis = currentVis;
-    float outLen = 1.0;
-
+    // The shadow of the last frames there, if they show the same place
+    float histVis = 0.0;
+    float histLen = 0.0;
     if (info.temporal_reproj.w > 0.5) {
         vec4 reproj = temporalReproject(worldPos, info);
         if (
@@ -182,15 +162,28 @@ void main() {
             }
 
             if (sumW > 0.01) {
-                float histVis = sumVis / sumW;
-                float histLen = min(sumLen / sumW + 1.0, MAX_HISTORY);
-                float fastChange = smoothstep(0.18, 0.55, abs(currentVis - histVis));
-                float alpha = mix(max(1.0 / histLen, 0.12), 0.45, fastChange);
-                outVis = mix(histVis, currentVis, alpha);
-                outLen = mix(histLen, 2.0, fastChange);
+                histVis = sumVis / sumW;
+                histLen = sumLen / sumW;
             }
         }
     }
 
-    outShadowHistory = vec2(outVis, outLen);
+    float angleOffset = temporalNoise(gl_FragCoord.xy, info.temporal_frame.x) * (2.0 * M_PI);
+    if (histLen < 1.0) {
+        Shadow first = evaluateDirectShadow(worldPos, shadowNormal, isFoliage, angleOffset, FIRST_SHADOW_SAMPLES);
+        outShadowHistory = vec2(first.visibility, float(FIRST_SHADOW_SAMPLES / SHADOW_SAMPLES));
+        return;
+    }
+    Shadow current = evaluateDirectShadow(worldPos, shadowNormal, isFoliage, angleOffset, SHADOW_SAMPLES);
+    float change = abs(current.visibility - histVis);
+    if (current.certain && change > CASTER_CHANGE) {
+        // No soft edge is near that could explain the difference: a caster has come or gone
+        outShadowHistory = vec2(current.visibility, 1.0);
+        return;
+    }
+    histLen = min(histLen + 1.0, MAX_HISTORY);
+    // More than the lookups at a soft edge differ from frame to frame
+    float fastChange = smoothstep(0.55, 0.95, change);
+    float alpha = mix(max(1.0 / histLen, 0.12), 0.45, fastChange);
+    outShadowHistory = vec2(mix(histVis, current.visibility, alpha), mix(histLen, 2.0, fastChange));
 }

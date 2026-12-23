@@ -5,7 +5,7 @@
 #define ENGINE_PIXEL_SHADER
 #include "../../../engine/shaders/object3d.glsl"
 #include "../../../engine/shaders/clouds.glsl"
-#include "liquid_wave.glsl"
+#include "../../../engine/shaders/liquid_wave.glsl"
 #include "shared_constants.h"
 
 layout(location = 0) in Output {
@@ -19,6 +19,7 @@ layout(location = 0) in Output {
     flat uint ao_corners;
     vec3 light;
     vec3 sky_light;
+    flat float presenceOpacity;
 } vs_in;
 
 vec2 triplan_coord2;
@@ -26,13 +27,13 @@ vec2 triplan_coord2;
 // Ambient occlusion in 0..1. Block faces blend the levels of their 4 corners over the whole quad
 // with smooth weights: corners fade out softly, and neither the diagonal of the quad nor the
 // borders between blocks show as creases. Other quads use their per-vertex value.
-float ambientOcclusion() {
+float ambientOcclusion(vec2 quadUV) {
     if (vs_in.ao_corners == 0u) {
         return vs_in.ao;
     }
     uint c = vs_in.ao_corners;
     vec4 levels = vec4(uvec4(c, c >> 2, c >> 4, c >> 6) & 3u) / 3.0;
-    vec2 f = smoothstep(0.0, 1.0, clamp(vs_in.ao_quad_uv, 0.0, 1.0));
+    vec2 f = smoothstep(0.0, 1.0, clamp(quadUV, 0.0, 1.0));
     return mix(mix(levels.x, levels.y, f.x), mix(levels.z, levels.w, f.x), f.y);
 }
 
@@ -229,12 +230,16 @@ void main() {
     }
 #endif
 
-    // Liquid surfaces: shade with smooth swell + organic isotropic ripples
+    // Liquid surfaces: a smooth swell with small ripples on it, and foam at the shore
     bool waving = (flags & MATERIAL_FLAG_WAVES) != 0u && N.y > 0.5;
-    float waveHeight = 0.0;
+    bool fromBelow = waving && dot(viewRayDir, N) > 0.0;
+    float crest = 0.0;
+    float foam = 0.0;
     if (waving) {
-        vec2 wavePos = vs_in.world_pos.xz + vec2(info.origin_block.xz & 1023);
-        waveHeight = liquidSurfaceHeight(wavePos, info.time, dist);
+        vec2 wavePos = liquidWavePos(vs_in.world_pos, info.origin_block, info.origin_offset);
+        crest = liquidCrest(wavePos, info.time, dist);
+        float shore = 1.0 - ambientOcclusion(vs_in.ao_quad_uv);
+        foam = liquidFoam(wavePos, shore, info.time, dist);
         vec2 slope = liquidWaveSlope(wavePos, info.time, dist);
         N = normalize(vec3(-slope.x, 1.0, -slope.y));
     }
@@ -244,7 +249,9 @@ void main() {
     float lambert = foliage && !rooted ? leafLight(NdotL) : max(NdotL, 0.0);
 
     // Smooth voxel ambient occlusion for rich corner/crevice depth without crushing darks
-    float openness = rooted ? rootOcclusion(vs_in.ao * float(PLANT_HEIGHT_RANGE)) : ambientOcclusion();
+    // (liquid surfaces hold their distance from the shore instead)
+    float openness = waving ? 1.0
+        : rooted ? rootOcclusion(vs_in.ao * float(PLANT_HEIGHT_RANGE)) : ambientOcclusion(vs_in.ao_quad_uv);
     float ao = mix(0.45, 1.0, pow(clamp(openness, 1e-4, 1.0), 1.2));
 
     // Direct light of the sun or moon. Closed caves get none, also where no shadow cascade reaches.
@@ -275,7 +282,7 @@ void main() {
 
     vec4 outAlbedo = vec4(max(diffuse, 0.0), mat.diffuse.a);
     vec4 outDirect = vec4(max(directUnshadowed, 0.0), foliage ? 1.0 : 0.0);
-    writeOutput(vs_in.world_pos, outAlbedo, outDirect, emission, N);
+    writeOutput(vs_in.world_pos, vs_in.presenceOpacity, outAlbedo, outDirect, emission, N);
 #else
     float lit = 0.0;
     if (lambert > 0.0 && open > 0.0) {
@@ -288,30 +295,29 @@ void main() {
     vec3 totalLight = max(direct + ambient, caveFloor) + blockLight;
     vec3 diffuse = mat.diffuse.rgb * totalLight;
 
-    if (waving) {
-        // Gentle crest tinting and a soft, cozy sunlight shimmer
-        diffuse *= 1.0 + 0.65 * waveHeight;
-        vec3 refl = reflect(viewRayDir, N);
-        float specDot = max(dot(refl, toLight), 0.0);
+    if (fromBelow) {
+        // The light shines through the waves, which scatter the view of the sun
+        vec3 through = normalize(viewRayDir + 1.6 * vec3(N.x, 0.0, N.z));
+        float toSun = max(dot(through, toLight), 0.0);
+        diffuse = mix(diffuse * (1.4 + 2.5 * crest), LIQUID_FOAM_COLOR * totalLight, 0.4 * foam);
+        diffuse += info.light_color.rgb * (pow(toSun, 20.0) * 0.25 + pow(toSun, 240.0) * 1.5) * lit * open;
+        foam = 0.0;
+    } else if (waving) {
+        // Crests are a little lighter than troughs, and the sun shimmers on them
+        diffuse *= 1.0 + crest;
+        float specDot = max(dot(reflect(viewRayDir, N), toLight), 0.0);
         float softGlint = pow(specDot, 36.0) * 0.20;
         float crispGlint = pow(specDot, 160.0) * 0.45 * (1.0 - smoothstep(25.0, 95.0, dist));
         diffuse += info.light_color.rgb * (softGlint + crispGlint) * lit * open;
+        diffuse = mix(diffuse, LIQUID_FOAM_COLOR * totalLight, foam);
+    } else if (mat.diffuse.a < 0.99) {
+        vec3 sky = reflectedSky(info, reflect(viewRayDir, N)) * max(vs_in.sky_light, vec3(0.08));
+        diffuse = mix(diffuse, sky, liquidFresnel(N, -viewRayDir) * open);
     }
 
-    // Natural sky Fresnel reflection on translucent water surfaces
-    if (mat.diffuse.a < 0.99) {
-        vec3 viewDir = -viewRayDir;
-        vec3 refl = reflect(viewRayDir, N);
-        float oneMinusNdv = clamp(1.0 - max(dot(N, viewDir), 0.0), 0.0, 1.0);
-        float f2 = oneMinusNdv * oneMinusNdv;
-        float fresnel = 0.04 + 0.52 * (f2 * f2);
-        float sunSide = clamp(dot(normalize(vec2(refl.x, refl.z) + vec2(1e-4)), normalize(vec2(toLight.x, toLight.z) + vec2(1e-4))) * 0.5 + 0.5, 0.0, 1.0);
-        vec3 horizon = mix(info.sky_horizon_away.rgb, info.sky_horizon_sun.rgb, sunSide);
-        vec3 skyRefl = mix(horizon, info.sky_zenith.rgb, clamp(refl.y * 1.4, 0.0, 1.0));
-        diffuse = mix(diffuse, skyRefl * max(vs_in.sky_light, vec3(0.08)), fresnel * open);
-    }
-
-    vec4 outAlbedo = vec4(max(diffuse, 0.0), mat.diffuse.a);
-    writeOutput(vs_in.world_pos, outAlbedo, mat.specular, emission, N);
+    float alpha = waving ? packLiquidSurface(LiquidSurface(skyLevel, foam, vs_in.presenceOpacity, fromBelow))
+        : mat.diffuse.a * vs_in.presenceOpacity;
+    vec4 outAlbedo = vec4(max(diffuse, 0.0), alpha);
+    writeOutput(vs_in.world_pos, vs_in.presenceOpacity, outAlbedo, mat.specular, emission, N);
 #endif
 }

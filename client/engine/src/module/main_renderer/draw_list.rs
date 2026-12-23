@@ -7,6 +7,7 @@ use crate::module::main_renderer::gpu_types::{N_SHADOW_CASCADES, compose_descrip
 use crate::module::main_renderer::material_pipeline::{MaterialPipelineSet, PipelineKindId};
 use crate::module::main_renderer::mesh_streamer::MeshStreamer;
 use crate::module::main_renderer::resources::{GENERAL_OBJECT_DESCRIPTOR_IDX, Renderable, RendererResources};
+use crate::module::main_renderer::stage::shadow::ShadowReceivers;
 use crate::module::main_renderer::stage::{FrameInfoSlot, FrameView};
 use crate::module::main_renderer::vertex_mesh::{RawVertexMesh, VertexMeshCmdList};
 use common::glm::{Vec3, Vec4};
@@ -65,12 +66,12 @@ pub(crate) struct DrawList<'a> {
     pub main: Vec<DrawItem<'a>>,
     pub world_overlay: Vec<DrawItem<'a>>,
     pub overlay: Vec<DrawItem<'a>>,
-    /// Solid meshes of the main layer inside each shadow cascade, also those the camera does not see.
+    /// Solid meshes of the main layer inside each shadow cascade whose shadow the camera may see.
     pub shadow_casters: [Vec<DrawItem<'a>>; N_SHADOW_CASCADES],
 }
 
 impl<'a> DrawList<'a> {
-    /// `frustum`, `shadow_frusta` and `camera_pos` are relative to the camera origin;
+    /// `frustum`, `shadow_frusta`, `shadow_receivers` and `camera_pos` are relative to the camera origin;
     /// `fog_end <= 0.0` disables the fog cull.
     pub fn build(
         storage: &EntityStorage,
@@ -79,6 +80,7 @@ impl<'a> DrawList<'a> {
         meshes: &'a MeshStreamer,
         frustum: &Frustum,
         shadow_frusta: &[Frustum; N_SHADOW_CASCADES],
+        shadow_receivers: &ShadowReceivers,
         camera_pos: Vec3,
         fog_end: f32,
     ) -> Self {
@@ -110,8 +112,9 @@ impl<'a> DrawList<'a> {
                             && (center - camera_pos).norm_squared() >= max_dist * max_dist)
                             && frustum.is_sphere_visible(&center, radius);
                     }
+                    let shadow_visible = casts_shadow && shadow_receivers.may_see_shadow(&center, radius);
                     for (in_cascade, cascade) in in_cascades.iter_mut().zip(shadow_frusta) {
-                        *in_cascade &= cascade.is_sphere_visible(&center, radius);
+                        *in_cascade = shadow_visible && cascade.is_sphere_visible(&center, radius);
                     }
                 }
                 if !visible && !in_cascades.contains(&true) {
@@ -153,6 +156,11 @@ impl<'a> DrawList<'a> {
                 RenderLayer::WorldOverlay => list.world_overlay.push(item),
                 RenderLayer::Overlay => list.overlay.push(item),
             }
+        }
+        // What is next to the light hides most of what is behind it
+        for casters in &mut list.shadow_casters {
+            let place = |item: &DrawItem| shadow_receivers.place_towards_light(&item.sphere.xyz());
+            casters.sort_unstable_by(|a, b| place(b).total_cmp(&place(a)));
         }
         list
     }

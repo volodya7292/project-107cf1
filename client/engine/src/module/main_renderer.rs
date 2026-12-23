@@ -57,7 +57,7 @@ use crate::module::main_renderer::stage::depth::DepthStage;
 use crate::module::main_renderer::stage::g_buffer::GBufferStage;
 use crate::module::main_renderer::stage::post_process::PostProcessStage;
 pub use crate::module::main_renderer::stage::post_process::PostProcessTarget;
-use crate::module::main_renderer::stage::shadow::{self, ShadowStage};
+use crate::module::main_renderer::stage::shadow::{self, ShadowReceivers, ShadowStage};
 use crate::module::main_renderer::stage::temporal::TemporalStage;
 use crate::module::main_renderer::stage::{CaptureTarget, FrameView, RenderStage, StageRegistry};
 use crate::module::main_renderer::stage_manager::StageManager;
@@ -145,6 +145,7 @@ pub struct MainRenderer {
     /// The axis the sun turns around over the day.
     sun_path_axis: Vec3,
     fog_distance: Vec2,
+    camera_liquid_depth: Option<f32>,
 
     last_timings: RendererTimings,
     /// A capture of the next frame was requested; the value is `CaptureTarget::hide_ui`.
@@ -337,6 +338,7 @@ impl MainRenderer {
             weather: SkyWeather::default(),
             sun_path_axis: Vec3::z(),
             fog_distance: Vec2::zeros(),
+            camera_liquid_depth: None,
             last_timings: Default::default(),
             capture_request: None,
             captured_frame: None,
@@ -382,6 +384,11 @@ impl MainRenderer {
     /// Sets the clouds and lightning of the sky; they also change the light.
     pub fn set_weather(&mut self, weather: SkyWeather) {
         self.weather = weather;
+    }
+
+    /// Tells what the camera is in; `None` outside of liquids.
+    pub fn set_camera_liquid_depth(&mut self, depth: Option<f32>) {
+        self.camera_liquid_depth = depth;
     }
 
     /// The position the rendered coordinates are relative to; it moves when the camera gets far away.
@@ -808,6 +815,7 @@ impl MainRenderer {
             sky_zenith: light.sky_zenith.push(0.0),
             sky_horizon_sun: light.sky_horizon_sun.push(0.0),
             sky_horizon_away: light.sky_horizon_away.push(0.0),
+            camera_liquid: Vec4::new(self.camera_liquid_depth.unwrap_or(0.0), 0.0, 0.0, 0.0),
             prev_proj_view: self.prev_proj_view,
             temporal_reproj,
             temporal_frame: U32Vec4::new(self.temporal_frame, 0, 0, 0),
@@ -827,8 +835,8 @@ impl MainRenderer {
         let mut timings = RenderTimings::default();
         let t0 = Instant::now();
 
-        let main_frame_info = self.main_frame_info();
         let scene = ctx.module_mut::<Scene>();
+        let main_frame_info = self.main_frame_info();
         let surface_size = self.presenter.surface_size();
 
         let t_draw0 = Instant::now();
@@ -841,6 +849,7 @@ impl MainRenderer {
             &main_frame_info
                 .shadow_cascades
                 .map(|cascade| Frustum::new(&cascade)),
+            &ShadowReceivers::new(&main_frame_info),
             self.relative_camera_pos,
             self.fog_distance.y,
         );
@@ -875,15 +884,12 @@ impl MainRenderer {
         }));
 
         // Writes into resources shared by all frames (atlases, glyphs, frame infos) stay ordered after
-        // earlier frames' reads: the upload waits on the GPU for the previous frame, which finishes after
-        // all frames before it (one queue, increasing timeline values), and this frame's render waits for it.
+        // earlier frames' reads: the frame's submit, which starts with the upload, waits on the GPU for the
+        // previous frame, which finishes after all frames before it (one queue, increasing timeline values).
         let prev_frame_wait = self.frame_ring.prev_frame_wait();
-        if let Some(wait) = self
+        let upload = self
             .uploader
-            .upload(&self.device, &buffer_updates, prev_frame_wait)
-        {
-            self.frame_ring.add_render_wait(frame, wait);
-        }
+            .record(&self.device, frame, &buffer_updates, prev_frame_wait);
         let upload_time = (Instant::now() - t_upload0).as_secs_f64();
         update_timings.uniform_buffers_update += upload_time;
         update_timings.total += upload_time;
@@ -894,6 +900,7 @@ impl MainRenderer {
             .execute(
                 &view,
                 frame,
+                upload,
                 self.frame_ring.retired(frame),
                 &initial_waits,
                 frame_done,
@@ -917,6 +924,11 @@ impl MainRenderer {
         // The upload counts as update time
         timings.total = (t1 - t0).as_secs_f64() - upload_time;
         timings
+    }
+
+    /// Whether the mesh of `entity` is on the GPU and drawn.
+    pub fn has_mesh(&self, entity: &EntityId) -> bool {
+        self.meshes.resident(entity).is_some()
     }
 
     /// Meshes that wait for their upload to the GPU and are not drawn yet.

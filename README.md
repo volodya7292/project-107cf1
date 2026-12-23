@@ -8,6 +8,7 @@ A voxel game engine and sandbox built from scratch in Rust with a custom Vulkan 
 - Custom Vulkan 1.3 rendering backend with modern GPU-driven techniques
 - Deferred shading with G-buffer
 - Sun and moon light with colors derived from the atmospheric sky model; day and night sky with a moon
+- Water with screen-space effects
 - Cascaded shadow maps, sharp at contact and softer with distance; sparkling materials
 - Bloom, tonemapping, and post-processing pipeline
 - GPU frustum culling and depth pyramid occlusion
