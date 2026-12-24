@@ -22,6 +22,14 @@ struct InFlight {
     meshes: HashMap<EntityId, Arc<RawVertexMesh>>,
 }
 
+/// A mesh that becomes resident in this frame's [MeshStreamer::commit].
+enum Arrival {
+    /// Copied in the previous frame and acquired in this one.
+    Acquired(Arc<RawVertexMesh>),
+    /// Copied by the staging uploader in this frame, if it has data.
+    Immediate(Arc<RawVertexMesh>),
+}
+
 /// Streams the vertex meshes of entities to the GPU and owns the meshes used for drawing.
 ///
 /// A mesh is Queued → InFlight(slot) → Resident: the nearest queued meshes are copied on the transfer
@@ -32,9 +40,7 @@ pub(crate) struct MeshStreamer {
     jobs: [TransferJob; MAX_FRAMES_IN_FLIGHT],
     queued: HashMap<EntityId, Arc<RawVertexMesh>>,
     in_flight: Option<InFlight>,
-    immediate: HashMap<EntityId, Arc<RawVertexMesh>>,
-    /// Acquired or immediately uploaded in this frame, resident after [Self::commit].
-    arrived: HashMap<EntityId, Arc<RawVertexMesh>>,
+    arrived: HashMap<EntityId, Arrival>,
     resident: HashMap<EntityId, Arc<RawVertexMesh>>,
 }
 
@@ -51,7 +57,6 @@ impl MeshStreamer {
             }),
             queued: HashMap::with_capacity(1024),
             in_flight: None,
-            immediate: HashMap::default(),
             arrived: HashMap::with_capacity(1024),
             resident: HashMap::with_capacity(1024),
         }
@@ -83,7 +88,12 @@ impl MeshStreamer {
                 .values()
                 .map(|mesh| DeferredRelease::Mesh(Arc::clone(mesh))),
         );
-        self.arrived.extend(in_flight.meshes);
+        self.arrived.extend(
+            in_flight
+                .meshes
+                .into_iter()
+                .map(|(entity, mesh)| (entity, Arrival::Acquired(mesh))),
+        );
         Some(jobs.acquire.wait_semaphore())
     }
 
@@ -91,9 +101,8 @@ impl MeshStreamer {
     pub fn set(&mut self, entity: EntityId, mesh: Arc<RawVertexMesh>, immediate: bool) {
         if immediate || mesh.staging_buffer.is_none() {
             self.queued.remove(&entity);
-            self.immediate.insert(entity, mesh);
+            self.arrived.insert(entity, Arrival::Immediate(mesh));
         } else {
-            self.immediate.remove(&entity);
             self.queued.insert(entity, mesh);
         }
     }
@@ -104,11 +113,10 @@ impl MeshStreamer {
             retired.push(DeferredRelease::Mesh(mesh));
         }
         self.queued.remove(entity);
-        self.immediate.remove(entity);
         self.arrived.remove(entity);
     }
 
-    /// Makes the arrived and immediate meshes of entities that still have a mesh component resident.
+    /// Makes the arrived meshes of entities that still have a mesh component resident.
     /// Pushes the staging copies of the immediate meshes; replaced meshes are retired.
     pub fn commit(
         &mut self,
@@ -116,25 +124,28 @@ impl MeshStreamer {
         retired: &ReleaseQueue,
         buffer_updates: &mut Vec<BufferUpdate>,
     ) {
-        for (entity, mesh) in self.immediate.drain() {
-            if let Some(staging_buffer) = &mesh.staging_buffer {
-                retired.push(DeferredRelease::Mesh(Arc::clone(&mesh)));
-                buffer_updates.push(BufferUpdate::Copy(BufferCopy {
-                    src_buffer: staging_buffer.handle(),
-                    dst_buffer: mesh.buffer.as_ref().unwrap().handle(),
-                    src_offset: 0,
-                    dst_offset: 0,
-                    size: staging_buffer.size(),
-                }));
+        for (entity, arrival) in self.arrived.drain() {
+            if !has_mesh(&entity) {
+                continue;
             }
-            self.arrived.insert(entity, mesh);
-        }
-
-        for (entity, mesh) in self.arrived.drain() {
-            if has_mesh(&entity) {
-                if let Some(old_mesh) = self.resident.insert(entity, mesh) {
-                    retired.push(DeferredRelease::Mesh(old_mesh));
+            let mesh = match arrival {
+                Arrival::Acquired(mesh) => mesh,
+                Arrival::Immediate(mesh) => {
+                    if let Some(staging_buffer) = &mesh.staging_buffer {
+                        retired.push(DeferredRelease::Mesh(Arc::clone(&mesh)));
+                        buffer_updates.push(BufferUpdate::Copy(BufferCopy {
+                            src_buffer: staging_buffer.handle(),
+                            dst_buffer: mesh.buffer.as_ref().unwrap().handle(),
+                            src_offset: 0,
+                            dst_offset: 0,
+                            size: staging_buffer.size(),
+                        }));
+                    }
+                    mesh
                 }
+            };
+            if let Some(old_mesh) = self.resident.insert(entity, mesh) {
+                retired.push(DeferredRelease::Mesh(old_mesh));
             }
         }
     }
